@@ -1383,6 +1383,7 @@ public:
 		RID blas;
 	};
 
+	bool acceleration_structure_is_valid(RID p_acceleration_structure) const { return acceleration_structure_owner.owns(p_acceleration_structure); } // Realism fork
 	Error blas_build(RID p_blas);
 	Error tlas_build(RID p_tlas, Span<AccelerationStructureInstance> p_instances);
 

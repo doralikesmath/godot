@@ -2308,6 +2308,12 @@ static MTL::AttributeFormat _rt_vertex_format(RDD::DataFormat p_format) {
 			return MTL::AttributeFormatHalf2;
 		case RDD::DATA_FORMAT_R16G16B16A16_SNORM:
 			return MTL::AttributeFormatShort4Normalized;
+		case RDD::DATA_FORMAT_R16G16B16A16_UNORM: // Godot's compressed vertex positions (unorm16 in the surface AABB).
+			return MTL::AttributeFormatUShort4Normalized;
+		case RDD::DATA_FORMAT_R8G8B8A8_UNORM:
+			return MTL::AttributeFormatUChar4Normalized;
+		case RDD::DATA_FORMAT_R8G8B8A8_SNORM:
+			return MTL::AttributeFormatChar4Normalized;
 		default:
 			return MTL::AttributeFormatInvalid;
 	}
