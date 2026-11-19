@@ -101,6 +101,7 @@ void CompilerMSL::add_msl_resource_binding(const MSLResourceBinding &binding)
 		case SPIRType::Half:
 		case SPIRType::Float:
 		case SPIRType::Double:
+		case SPIRType::AccelerationStructure: // Godot realism fork: a TLAS takes a buffer-type argument slot.
 			ADD_ARG_IDX_TO_BINDING_NUM_LOOKUP(buffer);
 			break;
 		case SPIRType::Image:
