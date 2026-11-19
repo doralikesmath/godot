@@ -78,6 +78,29 @@
 #define RECORD_PIPELINE_STATISTICS_PATH "./pipelines.csv"
 #endif
 
+// Realism fork: opt-out of ray queries for on-device A/B, with `--realism-no-ray-query` on the command line
+// (an Android intent's command_line_params) or the REALISM_NO_RAY_QUERY environment variable.
+static bool _realism_ray_query_disabled() {
+	OS *os = OS::get_singleton();
+	if (os == nullptr) {
+		return false;
+	}
+	if (os->has_environment("REALISM_NO_RAY_QUERY")) {
+		return true;
+	}
+	for (const String &arg : os->get_cmdline_args()) {
+		if (arg == "--realism-no-ray-query") {
+			return true;
+		}
+	}
+	for (const String &arg : os->get_cmdline_user_args()) {
+		if (arg == "--realism-no-ray-query") {
+			return true;
+		}
+	}
+	return false;
+}
+
 /*****************/
 /**** GENERIC ****/
 /*****************/
@@ -585,6 +608,11 @@ Error RenderingDeviceDriverVulkan::_initialize_device_extensions() {
 	_register_requested_device_extension(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_NV_RAY_TRACING_VALIDATION_EXTENSION_NAME, false);
+	// Realism fork (audit R1): stock Godot never requests ray queries, so SUPPORTS_RAY_QUERY was always false on
+	// Vulkan. The fork's ray-traced features (rt_shadows, rt_gi) are ray-query compute passes, e.g. on Adreno 7xx.
+	if (!_realism_ray_query_disabled()) {
+		_register_requested_device_extension(VK_KHR_RAY_QUERY_EXTENSION_NAME, false);
+	}
 	_register_requested_device_extension(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, false);
 
 	// We don't actually use this extension, but some runtime components on some platforms
@@ -916,6 +944,7 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 		VkPhysicalDeviceRayTracingPipelineFeaturesKHR raytracing_pipeline_features = {};
 		VkPhysicalDeviceSynchronization2FeaturesKHR sync_2_features = {};
 		VkPhysicalDeviceRayTracingValidationFeaturesNV raytracing_validation_features = {};
+		VkPhysicalDeviceRayQueryFeaturesKHR ray_query_features = {}; // Realism fork (R1).
 
 		const bool use_1_2_features = physical_device_properties.apiVersion >= VK_API_VERSION_1_2;
 		if (use_1_2_features) {
@@ -998,6 +1027,12 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 			raytracing_validation_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_VALIDATION_FEATURES_NV;
 			raytracing_validation_features.pNext = next_features;
 			next_features = &raytracing_validation_features;
+		}
+
+		if (enabled_device_extension_names.has(VK_KHR_RAY_QUERY_EXTENSION_NAME)) {
+			ray_query_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+			ray_query_features.pNext = next_features;
+			next_features = &ray_query_features;
 		}
 
 		if (enabled_device_extension_names.has(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME)) {
@@ -1093,6 +1128,11 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 		if (enabled_device_extension_names.has(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME)) {
 			raytracing_capabilities.raytracing_pipeline_support = raytracing_pipeline_features.rayTracingPipeline;
 			raytracing_capabilities.validation = raytracing_validation_features.rayTracingValidation;
+		}
+
+		// Realism fork (R1): ray queries need acceleration structures, which need buffer device addresses.
+		if (enabled_device_extension_names.has(VK_KHR_RAY_QUERY_EXTENSION_NAME)) {
+			ray_query_support = ray_query_features.rayQuery && acceleration_structure_capabilities.acceleration_structure_support && buffer_device_address_support;
 		}
 	}
 
@@ -1439,6 +1479,15 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 		raytracing_validation_features.pNext = create_info_next;
 		raytracing_validation_features.rayTracingValidation = raytracing_capabilities.validation;
 		create_info_next = &raytracing_validation_features;
+	}
+
+	// Realism fork (R1): enable ray queries when the device has them.
+	VkPhysicalDeviceRayQueryFeaturesKHR ray_query_features = {};
+	if (ray_query_support) {
+		ray_query_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+		ray_query_features.pNext = create_info_next;
+		ray_query_features.rayQuery = VK_TRUE;
+		create_info_next = &ray_query_features;
 	}
 
 	VkPhysicalDeviceVulkan11Features vulkan_1_1_features = {};
@@ -1883,6 +1932,8 @@ Error RenderingDeviceDriverVulkan::initialize(uint32_t p_device_index, uint32_t 
 #endif
 
 	shader_container_format.set_debug_info_enabled(Engine::get_singleton()->is_generate_spirv_debug_info_enabled());
+
+	_realism_print_rt_status();
 
 #if RECORD_PIPELINE_STATISTICS
 	pipeline_statistics.file_access = FileAccess::open(RECORD_PIPELINE_STATISTICS_PATH, FileAccess::WRITE);
@@ -6281,8 +6332,57 @@ static_assert(ENUM_MEMBERS_EQUAL(RDD::ACCELERATION_STRUCTURE_LOW_MEMORY_BIT, VK_
 static_assert(ENUM_MEMBERS_EQUAL(RDD::ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT, VK_GEOMETRY_OPAQUE_BIT_KHR));
 static_assert(ENUM_MEMBERS_EQUAL(RDD::ACCELERATION_STRUCTURE_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT, VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR));
 
+bool RenderingDeviceDriverVulkan::_realism_as_vertex_format_supported(DataFormat p_format) {
+	if (p_format >= DATA_FORMAT_MAX) {
+		return false;
+	}
+	uint8_t &cached = realism_as_vertex_format_support[p_format];
+	if (cached == 0) {
+		VkFormatProperties properties = {};
+		vkGetPhysicalDeviceFormatProperties(physical_device, RD_TO_VK_FORMAT[p_format], &properties);
+		cached = (properties.bufferFeatures & VK_FORMAT_FEATURE_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR) ? 1 : 2;
+	}
+	return cached == 1;
+}
+
+void RenderingDeviceDriverVulkan::_realism_print_rt_status() {
+	// One line for logcat, read by the on-device checklist (docs/rt-android.md).
+	String reason;
+	if (_realism_ray_query_disabled()) {
+		reason = "disabled_by_flag";
+	} else if (!enabled_device_extension_names.has(VK_KHR_RAY_QUERY_EXTENSION_NAME)) {
+		reason = "no_VK_KHR_ray_query";
+	} else if (!acceleration_structure_capabilities.acceleration_structure_support) {
+		reason = "no_acceleration_structure";
+	} else if (!buffer_device_address_support) {
+		reason = "no_buffer_device_address";
+	} else if (!ray_query_support) {
+		reason = "rayQuery_feature_false";
+	} else {
+		reason = "ok";
+	}
+	const bool as = acceleration_structure_capabilities.acceleration_structure_support;
+	print_line(vformat("REALISM vulkan rt: device=\"%s\" api=%d.%d ray_query=%s reason=%s acceleration_structure=%s rt_pipeline=%s as_vertex_unorm16=%s as_vertex_float3=%s",
+			String::utf8(physical_device_properties.deviceName), VK_API_VERSION_MAJOR(physical_device_properties.apiVersion), VK_API_VERSION_MINOR(physical_device_properties.apiVersion),
+			ray_query_support ? "on" : "off", reason, as ? "yes" : "no", raytracing_capabilities.raytracing_pipeline_support ? "yes" : "no",
+			as ? (_realism_as_vertex_format_supported(DATA_FORMAT_R16G16B16A16_UNORM) ? "yes" : "no") : "n/a",
+			as ? (_realism_as_vertex_format_supported(DATA_FORMAT_R32G32B32_SFLOAT) ? "yes" : "no") : "n/a"));
+}
+
 RDD::AccelerationStructureID RenderingDeviceDriverVulkan::blas_create(VectorView<AccelerationStructureGeometry> p_geometries, BitField<AccelerationStructureFlagBits> p_flags) {
 #if VULKAN_RAYTRACING_ENABLED
+	// Realism fork: refuse vertex formats the device can't build from (a clean RD error instead of a device loss).
+	for (uint32_t i = 0; i < p_geometries.size(); i++) {
+		const DataFormat format = p_geometries[i].vertex_format;
+		if (!_realism_as_vertex_format_supported(format)) {
+			if (!realism_as_vertex_format_reported[format]) {
+				realism_as_vertex_format_reported[format] = true;
+				ERR_PRINT(vformat("Vulkan: vertex format %d can't be used to build acceleration structures on this device (no VK_FORMAT_FEATURE_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR). Build the BLAS from R32G32B32_SFLOAT positions instead.", int(format)));
+			}
+			return AccelerationStructureID();
+		}
+	}
+
 	AccelerationStructureInfo *accel_info = VersatileResource::allocate<AccelerationStructureInfo>(resources_allocator);
 
 	accel_info->geometries.resize(p_geometries.size());
