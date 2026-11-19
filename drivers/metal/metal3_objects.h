@@ -505,6 +505,7 @@ public:
 	void begin() override;
 	void commit() override;
 	void end() override;
+	void encode_acceleration_structure_build(MTL::AccelerationStructure *p_as, MTL::AccelerationStructureDescriptor *p_desc, MTL::Buffer *p_scratch, Span<MTL::Resource *const> p_read_resources) override; // Realism fork.
 
 	void bind_pipeline(RDD::PipelineID p_pipeline) override;
 

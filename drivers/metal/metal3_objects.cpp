@@ -112,6 +112,17 @@ void MDCommandBuffer::end() {
 	}
 }
 
+void MDCommandBuffer::encode_acceleration_structure_build(MTL::AccelerationStructure *p_as, MTL::AccelerationStructureDescriptor *p_desc, MTL::Buffer *p_scratch, Span<MTL::Resource *const> p_read_resources) {
+	// Realism fork: acceleration structures are built in their own short-lived encoder.
+	end();
+	MTL::AccelerationStructureCommandEncoder *enc = command_buffer()->accelerationStructureCommandEncoder();
+	if (p_read_resources.size() > 0) {
+		enc->useResources((const MTL::Resource *const *)p_read_resources.ptr(), p_read_resources.size(), MTL::ResourceUsageRead);
+	}
+	enc->buildAccelerationStructure(p_as, p_desc, p_scratch, 0);
+	enc->endEncoding();
+}
+
 void MDCommandBuffer::commit() {
 	end();
 	if (use_barriers) {
@@ -1752,6 +1763,16 @@ void MDCommandBuffer::_bind_uniforms_direct(MDUniformSet *p_set, MDShader *p_sha
 				}
 				NS::Range texture_range = { indexes.texture, count };
 				p_enc.set(objects, texture_range);
+			} break;
+			case RDD::UNIFORM_TYPE_ACCELERATION_STRUCTURE: { // Realism fork.
+				const RDM::AccelerationStructureInfo *accel = (const RDM::AccelerationStructureInfo *)uniform.ids[0].id;
+				if (p_enc.mode == DirectEncoder::COMPUTE) {
+					static_cast<MTL::ComputeCommandEncoder *>(p_enc.encoder)->setAccelerationStructure(accel->as.get(), indexes.buffer);
+				} else {
+					MTL::RenderCommandEncoder *re = static_cast<MTL::RenderCommandEncoder *>(p_enc.encoder);
+					re->setVertexAccelerationStructure(accel->as.get(), indexes.buffer);
+					re->setFragmentAccelerationStructure(accel->as.get(), indexes.buffer);
+				}
 			} break;
 			default: {
 				DEV_ASSERT(false);

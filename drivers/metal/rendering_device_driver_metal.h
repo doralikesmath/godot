@@ -186,6 +186,32 @@ public:
 
 #pragma mark - Memory
 
+#pragma mark - Raytracing (realism fork)
+
+public:
+	// One BLAS (primitive descriptor) or TLAS (instance descriptor with indirect instances, which
+	// reference BLASes by MTLResourceID). The descriptor is kept and re-used for the build command.
+	struct AccelerationStructureInfo {
+		NS::SharedPtr<MTL::AccelerationStructure> as;
+		NS::SharedPtr<MTL::AccelerationStructureDescriptor> desc;
+		uint64_t scratch_size = 0;
+		bool is_tlas = false;
+	};
+
+private:
+	GODOT_CLANG_WARNING_PUSH_AND_IGNORE("-Wunguarded-availability")
+	// Every live acceleration structure, attached to the main queue: BLASes that a TLAS references
+	// only through instance descriptors stay resident without per-dispatch useResource calls.
+	NS::SharedPtr<MTL::ResidencySet> accel_residency_set;
+	GODOT_CLANG_WARNING_POP
+	bool accel_residency_dirty = false;
+	LocalVector<MTL::AccelerationStructure *> live_blas; // Hazard tracking for TLAS builds.
+
+	AccelerationStructureID _accel_create(MTL::AccelerationStructureDescriptor *p_desc, bool p_tlas);
+	void _accel_residency(MTL::AccelerationStructure *p_as, bool p_add);
+	void _accel_residency_commit();
+	bool _supports_ray_query() const;
+
 #pragma mark - Buffers
 
 public:

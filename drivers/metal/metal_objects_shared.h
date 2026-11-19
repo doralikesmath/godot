@@ -35,6 +35,8 @@
 #include "drivers/metal/pixel_formats.h"
 #include "drivers/metal/sha256_digest.h"
 
+#include "core/templates/span.h"
+
 #include <CoreFoundation/CoreFoundation.h>
 
 #include <memory>
@@ -681,6 +683,11 @@ public:
 	virtual void begin() = 0;
 	virtual void commit() = 0;
 	virtual void end() = 0;
+
+	// Realism fork: encodes one acceleration-structure build in its own encoder (ends any open
+	// encoder first). p_read_resources are declared with useResources (hazard tracking for BLASes
+	// that a TLAS references only through instance descriptors).
+	virtual void encode_acceleration_structure_build(MTL::AccelerationStructure *p_as, MTL::AccelerationStructureDescriptor *p_desc, MTL::Buffer *p_scratch, Span<MTL::Resource *const> p_read_resources) = 0;
 
 	virtual void bind_pipeline(RDD::PipelineID p_pipeline) = 0;
 	void encode_push_constant_data(RDD::ShaderID p_shader, VectorView<uint32_t> p_data);
