@@ -8,6 +8,7 @@
 
 #include "core/config/project_settings.h"
 #include "core/os/os.h"
+#include "servers/rendering/rendering_server.h"
 
 Realism *Realism::singleton = nullptr;
 
@@ -105,6 +106,36 @@ float Realism::get_param(const StringName &p_name, float p_default) const {
 	return v ? *v : p_default;
 }
 
+void Realism::set_stat(const StringName &p_name, double p_value) {
+	MutexLock lock(stats_mutex);
+	stats_values[p_name] = p_value;
+}
+
+Dictionary Realism::get_stats() const {
+	MutexLock lock(stats_mutex);
+	Dictionary d;
+	for (const KeyValue<StringName, double> &E : stats_values) {
+		d[E.key] = E.value;
+	}
+	return d;
+}
+
+void Realism::set_frame_profiling(bool p_enable) {
+	RenderingServer::get_singleton()->set_frame_profiling_enabled(p_enable);
+}
+
+Array Realism::get_frame_profile() const {
+	Array a;
+	for (const RenderingServerTypes::FrameProfileArea &area : RenderingServer::get_singleton()->get_frame_profile()) {
+		Dictionary d;
+		d["name"] = area.name;
+		d["gpu_msec"] = area.gpu_msec;
+		d["cpu_msec"] = area.cpu_msec;
+		a.push_back(d);
+	}
+	return a;
+}
+
 String Realism::get_status() const {
 	String s = "features=";
 	const uint32_t mask = get_feature_mask();
@@ -132,6 +163,9 @@ void Realism::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_param", "name", "value"), &Realism::set_param);
 	ClassDB::bind_method(D_METHOD("get_param", "name", "default"), &Realism::get_param, DEFVAL(0.0f));
 	ClassDB::bind_method(D_METHOD("get_status"), &Realism::get_status);
+	ClassDB::bind_method(D_METHOD("get_stats"), &Realism::get_stats);
+	ClassDB::bind_method(D_METHOD("set_frame_profiling", "enable"), &Realism::set_frame_profiling);
+	ClassDB::bind_method(D_METHOD("get_frame_profile"), &Realism::get_frame_profile);
 
 	BIND_ENUM_CONSTANT(FEATURE_PROOF_PASS);
 	BIND_ENUM_CONSTANT(FEATURE_RT_SHADOWS);

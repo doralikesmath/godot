@@ -46,6 +46,8 @@ private:
 	std::atomic<int32_t> debug_view{ DEBUG_VIEW_NONE };
 	mutable Mutex params_mutex;
 	HashMap<StringName, float> params;
+	mutable Mutex stats_mutex;
+	HashMap<StringName, double> stats_values; // Written by the renderer each frame (e.g. RT scene stats).
 
 	static uint32_t _parse_features(const String &p_value);
 
@@ -70,6 +72,12 @@ public:
 	float get_param(const StringName &p_name, float p_default = 0.0f) const;
 
 	String get_status() const; // One line, for logs.
+
+	// Measurements: renderer-published stats, and the GPU/CPU frame profile (RENDER_TIMESTAMP areas).
+	void set_stat(const StringName &p_name, double p_value);
+	Dictionary get_stats() const;
+	void set_frame_profiling(bool p_enable);
+	Array get_frame_profile() const;
 
 	Realism();
 	~Realism();
