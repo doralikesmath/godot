@@ -208,9 +208,20 @@ private:
 	LocalVector<MTL::AccelerationStructure *> live_blas; // Hazard tracking for TLAS builds.
 
 	AccelerationStructureID _accel_create(MTL::AccelerationStructureDescriptor *p_desc, bool p_tlas);
-	void _accel_residency(MTL::AccelerationStructure *p_as, bool p_add);
+	void _accel_residency(MTL::Allocation *p_alloc, bool p_add);
 	void _accel_residency_commit();
 	bool _supports_ray_query() const;
+
+	// Realism fork: GPU timestamps. Apple GPUs sample counters only at stage (encoder) boundaries, so a
+	// timestamp is a tiny blit encoder whose end-of-encoder sample lands in an MTLCounterSampleBuffer.
+	struct TimestampPool {
+		NS::SharedPtr<MTL::CounterSampleBuffer> buffer;
+		uint32_t count = 0;
+	};
+	MTL::CounterSet *timestamp_counter_set = nullptr;
+	NS::SharedPtr<MTL::Buffer> timestamp_scratch;
+	int timestamp_support = -1; // -1 unknown, 0 no, 1 yes.
+	bool _timestamps_init();
 
 #pragma mark - Buffers
 

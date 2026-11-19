@@ -282,6 +282,10 @@ RID RealismRT::render_sun_shadows(const Ref<RenderSceneBuffersRD> &p_rb, RID p_d
 	MaterialStorage *mat_storage = MaterialStorage::get_singleton();
 	const Realism *realism = Realism::get_singleton();
 	const Size2i size = p_rb->get_internal_size();
+	if (Realism *rs = Realism::get_singleton()) {
+		rs->set_stat("rt_width", size.x);
+		rs->set_stat("rt_height", size.y);
+	}
 
 	FrameUBO ubo;
 	MaterialStorage::store_camera(p_projection.inverse(), ubo.inv_projection);

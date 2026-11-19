@@ -123,6 +123,27 @@ void MDCommandBuffer::encode_acceleration_structure_build(MTL::AccelerationStruc
 	enc->endEncoding();
 }
 
+void MDCommandBuffer::encode_timestamp(MTL::CounterSampleBuffer *p_buffer, uint32_t p_index, MTL::Buffer *p_scratch) {
+	// Realism fork: Apple GPUs sample counters only at encoder (stage) boundaries. A timestamp is a
+	// 4-byte fill in its own blit encoder, sampled at the end of that encoder; with explicit barriers it
+	// first waits for all prior work, so the sample reads like a bottom-of-pipe timestamp. An encoder
+	// with no work at the end of a command buffer is dropped by Metal, hence the fill.
+	end();
+	NS::SharedPtr<MTL::BlitPassDescriptor> pass = NS::TransferPtr(MTL::BlitPassDescriptor::alloc()->init());
+	MTL::BlitPassSampleBufferAttachmentDescriptor *att = pass->sampleBufferAttachments()->object(0);
+	att->setSampleBuffer(p_buffer);
+	att->setStartOfEncoderSampleIndex(MTL::CounterDontSample);
+	att->setEndOfEncoderSampleIndex(p_index);
+	MTL::BlitCommandEncoder *enc = command_buffer()->blitCommandEncoder(pass.get());
+	if (use_barriers) {
+		GODOT_CLANG_WARNING_PUSH_AND_IGNORE("-Wunguarded-availability")
+		enc->barrierAfterQueueStages(MTL::StageAll, MTL::StageBlit);
+		GODOT_CLANG_WARNING_POP
+	}
+	enc->fillBuffer(p_scratch, NS::Range(0, 4), 0);
+	enc->endEncoding();
+}
+
 void MDCommandBuffer::commit() {
 	end();
 	if (use_barriers) {

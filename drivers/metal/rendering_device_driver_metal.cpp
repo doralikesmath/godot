@@ -2330,7 +2330,7 @@ static MTL::AccelerationStructureUsage _rt_usage(BitField<RDD::AccelerationStruc
 	return usage;
 }
 
-void RenderingDeviceDriverMetal::_accel_residency(MTL::AccelerationStructure *p_as, bool p_add) {
+void RenderingDeviceDriverMetal::_accel_residency(MTL::Allocation *p_as, bool p_add) {
 	if (__builtin_available(macos 15.0, ios 18.0, tvos 18.0, visionos 2.0, *)) {
 		if (accel_residency_set.get() == nullptr) {
 			NS::SharedPtr<MTL::ResidencySetDescriptor> rs_desc = NS::TransferPtr(MTL::ResidencySetDescriptor::alloc()->init());
@@ -2532,16 +2532,92 @@ void RenderingDeviceDriverMetal::command_trace_rays(CommandBufferID p_cmd_buffer
 
 // ----- TIMESTAMP -----
 
+bool RenderingDeviceDriverMetal::_timestamps_init() {
+	if (timestamp_support >= 0) {
+		return timestamp_support == 1;
+	}
+	timestamp_support = 0;
+	if (OS::get_singleton()->get_environment("REALISM_NO_GPU_TIMESTAMPS") == "1") {
+		return false;
+	}
+	if (!device->supportsCounterSampling(MTL::CounterSamplingPointAtStageBoundary)) {
+		print_verbose("Metal: counter sampling at stage boundaries unsupported; GPU timestamps disabled.");
+		return false;
+	}
+	NS::Array *sets = device->counterSets();
+	for (NS::UInteger i = 0; sets != nullptr && i < sets->count(); i++) {
+		MTL::CounterSet *set = sets->object<MTL::CounterSet>(i);
+		if (set->name()->isEqualToString(MTL::CommonCounterSetTimestamp)) {
+			timestamp_counter_set = set;
+			break;
+		}
+	}
+	if (timestamp_counter_set == nullptr) {
+		print_verbose("Metal: no timestamp counter set; GPU timestamps disabled.");
+		return false;
+	}
+	timestamp_scratch = NS::TransferPtr(device->newBuffer(256, MTL::ResourceStorageModePrivate));
+	timestamp_scratch->setLabel(MTLSTR("Godot timestamp scratch"));
+	_accel_residency(timestamp_scratch.get(), true);
+	_accel_residency_commit();
+	timestamp_support = 1;
+	print_verbose("Metal: GPU timestamps through stage-boundary counter sampling.");
+	return true;
+}
+
 RDD::QueryPoolID RenderingDeviceDriverMetal::timestamp_query_pool_create(uint32_t p_query_count) {
-	return QueryPoolID(1);
+	TimestampPool *pool = memnew(TimestampPool);
+	pool->count = p_query_count;
+	if (p_query_count > 0 && _timestamps_init()) {
+		NS::SharedPtr<MTL::CounterSampleBufferDescriptor> desc = NS::TransferPtr(MTL::CounterSampleBufferDescriptor::alloc()->init());
+		desc->setCounterSet(timestamp_counter_set);
+		desc->setStorageMode(MTL::StorageModeShared);
+		desc->setSampleCount(p_query_count);
+		desc->setLabel(MTLSTR("Godot timestamps"));
+		NS::Error *error = nullptr;
+		pool->buffer = NS::TransferPtr(device->newCounterSampleBuffer(desc.get(), &error));
+		if (pool->buffer.get() == nullptr) {
+			WARN_PRINT_ONCE(vformat("Metal: couldn't create a timestamp sample buffer of %d samples; GPU timestamps read as zero.", p_query_count));
+		}
+	}
+	return QueryPoolID(pool);
 }
 
 void RenderingDeviceDriverMetal::timestamp_query_pool_free(QueryPoolID p_pool_id) {
+	TimestampPool *pool = (TimestampPool *)p_pool_id.id;
+	memdelete(pool);
 }
 
 void RenderingDeviceDriverMetal::timestamp_query_pool_get_results(QueryPoolID p_pool_id, uint32_t p_query_count, uint64_t *r_results) {
-	// Metal doesn't support timestamp queries, so we just clear the buffer.
+	TimestampPool *pool = (TimestampPool *)p_pool_id.id;
 	bzero(r_results, p_query_count * sizeof(uint64_t));
+	if (pool == nullptr || pool->buffer.get() == nullptr || p_query_count == 0) {
+		return;
+	}
+	uint32_t count = MIN(p_query_count, pool->count);
+	NS::SharedPtr<NS::AutoreleasePool> ar = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+	NS::Data *data = pool->buffer->resolveCounterRange(NS::Range(0, count));
+	if (data == nullptr) {
+		return;
+	}
+	const uint64_t *values = (const uint64_t *)data->mutableBytes();
+	uint32_t n = MIN(count, uint32_t(data->length() / sizeof(uint64_t)));
+	// Samples are in nanoseconds on Apple GPUs (device.sampleTimestamps advances GPU and CPU-ns clocks
+	// identically). A dropped sample (error value or 0) repeats its neighbour so intervals read 0, not garbage.
+	uint64_t prev = 0;
+	for (uint32_t i = 0; i < n; i++) {
+		uint64_t v = values[i];
+		if (v == 0 || v == MTL::CounterErrorValue) {
+			v = prev;
+		}
+		r_results[i] = v;
+		prev = v;
+	}
+	for (uint32_t i = n; i-- > 0;) {
+		if (r_results[i] == 0 && i + 1 < n) {
+			r_results[i] = r_results[i + 1];
+		}
+	}
 }
 
 uint64_t RenderingDeviceDriverMetal::timestamp_query_result_to_time(uint64_t p_result) {
@@ -2552,6 +2628,12 @@ void RenderingDeviceDriverMetal::command_timestamp_query_pool_reset(CommandBuffe
 }
 
 void RenderingDeviceDriverMetal::command_timestamp_write(CommandBufferID p_cmd_buffer, QueryPoolID p_pool_id, uint32_t p_index) {
+	TimestampPool *pool = (TimestampPool *)p_pool_id.id;
+	if (pool == nullptr || pool->buffer.get() == nullptr || p_index >= pool->count) {
+		return;
+	}
+	MDCommandBufferBase *cb = (MDCommandBufferBase *)(p_cmd_buffer.id);
+	cb->encode_timestamp(pool->buffer.get(), p_index, timestamp_scratch.get());
 }
 
 #pragma mark - Labels
