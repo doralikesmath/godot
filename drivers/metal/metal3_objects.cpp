@@ -123,12 +123,19 @@ void MDCommandBuffer::encode_acceleration_structure_build(MTL::AccelerationStruc
 	enc->endEncoding();
 }
 
-void MDCommandBuffer::encode_timestamp(MTL::CounterSampleBuffer *p_buffer, uint32_t p_index, MTL::Buffer *p_scratch) {
+void MDCommandBuffer::encode_timestamp(MTL::CounterSampleBuffer *p_buffer, uint32_t p_index, MTL::Buffer *p_scratch, MTL::Event *p_event, uint64_t p_event_value) {
 	// Realism fork: Apple GPUs sample counters only at encoder (stage) boundaries. A timestamp is a
-	// 4-byte fill in its own blit encoder, sampled at the end of that encoder; with explicit barriers it
-	// first waits for all prior work, so the sample reads like a bottom-of-pipe timestamp. An encoder
-	// with no work at the end of a command buffer is dropped by Metal, hence the fill.
+	// 4-byte fill in its own blit encoder, sampled at the end of that encoder. Encoders that share no
+	// resource overlap freely under automatic hazard tracking, so an event signal + wait in the command
+	// buffer first drains all prior work (and holds back later work): the sample then reads like a
+	// bottom-of-pipe timestamp and sections between two timestamps measure their own work. With
+	// explicit barriers a queue barrier does the same. An encoder with no work at the end of a command
+	// buffer is dropped by Metal, hence the fill.
 	end();
+	if (p_event != nullptr) {
+		command_buffer()->encodeSignalEvent(p_event, p_event_value);
+		command_buffer()->encodeWait(p_event, p_event_value);
+	}
 	NS::SharedPtr<MTL::BlitPassDescriptor> pass = NS::TransferPtr(MTL::BlitPassDescriptor::alloc()->init());
 	MTL::BlitPassSampleBufferAttachmentDescriptor *att = pass->sampleBufferAttachments()->object(0);
 	att->setSampleBuffer(p_buffer);

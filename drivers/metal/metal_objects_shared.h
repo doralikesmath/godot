@@ -688,7 +688,7 @@ public:
 	// encoder first). p_read_resources are declared with useResources (hazard tracking for BLASes
 	// that a TLAS references only through instance descriptors).
 	virtual void encode_acceleration_structure_build(MTL::AccelerationStructure *p_as, MTL::AccelerationStructureDescriptor *p_desc, MTL::Buffer *p_scratch, Span<MTL::Resource *const> p_read_resources) = 0;
-	virtual void encode_timestamp(MTL::CounterSampleBuffer *p_buffer, uint32_t p_index, MTL::Buffer *p_scratch) = 0; // Realism fork.
+	virtual void encode_timestamp(MTL::CounterSampleBuffer *p_buffer, uint32_t p_index, MTL::Buffer *p_scratch, MTL::Event *p_event, uint64_t p_event_value) = 0; // Realism fork.
 
 	virtual void bind_pipeline(RDD::PipelineID p_pipeline) = 0;
 	void encode_push_constant_data(RDD::ShaderID p_shader, VectorView<uint32_t> p_data);

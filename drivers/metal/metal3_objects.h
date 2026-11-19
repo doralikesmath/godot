@@ -506,7 +506,7 @@ public:
 	void commit() override;
 	void end() override;
 	void encode_acceleration_structure_build(MTL::AccelerationStructure *p_as, MTL::AccelerationStructureDescriptor *p_desc, MTL::Buffer *p_scratch, Span<MTL::Resource *const> p_read_resources) override; // Realism fork.
-	void encode_timestamp(MTL::CounterSampleBuffer *p_buffer, uint32_t p_index, MTL::Buffer *p_scratch) override; // Realism fork.
+	void encode_timestamp(MTL::CounterSampleBuffer *p_buffer, uint32_t p_index, MTL::Buffer *p_scratch, MTL::Event *p_event, uint64_t p_event_value) override; // Realism fork.
 
 	void bind_pipeline(RDD::PipelineID p_pipeline) override;
 

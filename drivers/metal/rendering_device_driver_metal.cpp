@@ -2559,6 +2559,7 @@ bool RenderingDeviceDriverMetal::_timestamps_init() {
 	timestamp_scratch = NS::TransferPtr(device->newBuffer(256, MTL::ResourceStorageModePrivate));
 	timestamp_scratch->setLabel(MTLSTR("Godot timestamp scratch"));
 	_accel_residency(timestamp_scratch.get(), true);
+	timestamp_event = NS::TransferPtr(device->newEvent());
 	_accel_residency_commit();
 	timestamp_support = 1;
 	print_verbose("Metal: GPU timestamps through stage-boundary counter sampling.");
@@ -2633,7 +2634,7 @@ void RenderingDeviceDriverMetal::command_timestamp_write(CommandBufferID p_cmd_b
 		return;
 	}
 	MDCommandBufferBase *cb = (MDCommandBufferBase *)(p_cmd_buffer.id);
-	cb->encode_timestamp(pool->buffer.get(), p_index, timestamp_scratch.get());
+	cb->encode_timestamp(pool->buffer.get(), p_index, timestamp_scratch.get(), timestamp_event.get(), ++timestamp_event_value);
 }
 
 #pragma mark - Labels

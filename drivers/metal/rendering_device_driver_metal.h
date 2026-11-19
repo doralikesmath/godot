@@ -220,6 +220,8 @@ private:
 	};
 	MTL::CounterSet *timestamp_counter_set = nullptr;
 	NS::SharedPtr<MTL::Buffer> timestamp_scratch;
+	NS::SharedPtr<MTL::Event> timestamp_event; // Orders each timestamp after all prior work.
+	uint64_t timestamp_event_value = 0;
 	int timestamp_support = -1; // -1 unknown, 0 no, 1 yes.
 	bool _timestamps_init();
 
