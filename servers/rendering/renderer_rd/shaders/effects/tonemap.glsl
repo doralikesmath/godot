@@ -84,6 +84,11 @@ layout(push_constant, std430) uniform Params {
 	float luminance_multiplier;
 
 	vec4 tonemapper_params;
+
+	uint realism_debug_view; // Realism fork: Realism::DebugView (0 = off).
+	float realism_param0;
+	float realism_param1;
+	float realism_param2;
 }
 params;
 
@@ -949,6 +954,21 @@ void main() {
 	if (bool(params.flags & FLAG_USE_8_BIT_DEBANDING)) {
 		// Divide by 255 to align to 8-bit quantization.
 		color.rgb += screen_space_dither(gl_FragCoord.xy, 255.0);
+	}
+
+	// Realism fork: debug views over the final tonemapped color (Realism::DebugView).
+	if (params.realism_debug_view == 1u) {
+		// Proof of the patch round trip: display luminance only.
+		color.rgb = vec3(dot(color.rgb, vec3(0.2126, 0.7152, 0.0722)));
+	} else if (params.realism_debug_view == 2u) {
+		// False-color luminance (exposure check): blue = dark, green = mid, red = bright, white = clipped.
+		float l = clamp(dot(color.rgb, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+		vec3 ramp = l < 0.25 ? mix(vec3(0.0, 0.0, 0.3), vec3(0.0, 0.3, 1.0), l / 0.25)
+				: l < 0.5	 ? mix(vec3(0.0, 0.3, 1.0), vec3(0.0, 0.9, 0.2), (l - 0.25) / 0.25)
+				: l < 0.75	 ? mix(vec3(0.0, 0.9, 0.2), vec3(1.0, 0.9, 0.0), (l - 0.5) / 0.25)
+				: l < 0.98	 ? mix(vec3(1.0, 0.9, 0.0), vec3(1.0, 0.1, 0.0), (l - 0.75) / 0.23)
+							 : vec3(1.0);
+		color.rgb = ramp;
 	}
 
 	frag_color = color;

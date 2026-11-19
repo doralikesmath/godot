@@ -122,6 +122,9 @@ private:
 		float luminance_multiplier; //  4 - 96
 
 		float tonemapper_params[4]; //  16 - 112
+
+		uint32_t realism_debug_view; //  4 - 116  (realism fork: Realism::DebugView, 0 = off)
+		float realism_params[3]; //  12 - 128  (realism fork: per-view parameters)
 	};
 
 	struct TonemapPushConstantMobile {

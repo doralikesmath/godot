@@ -30,6 +30,7 @@
 
 #include "tone_mapper.h"
 
+#include "servers/rendering/realism.h"
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
@@ -167,6 +168,15 @@ void ToneMapper::tonemapper(RID p_source_color, RID p_dst_framebuffer, const Ton
 	}
 	tonemap.push_constant.pixel_size[0] = 1.0 / p_settings.texture_size.x;
 	tonemap.push_constant.pixel_size[1] = 1.0 / p_settings.texture_size.y;
+
+	// Realism fork: debug view over the final color (the proof pass maps to the grayscale view).
+	if (const Realism *realism = Realism::get_singleton()) {
+		uint32_t view = uint32_t(realism->get_debug_view());
+		if (view == Realism::DEBUG_VIEW_NONE && realism->is_feature_enabled(Realism::FEATURE_PROOF_PASS)) {
+			view = Realism::DEBUG_VIEW_PROOF_GRAYSCALE;
+		}
+		tonemap.push_constant.realism_debug_view = view;
+	}
 
 	tonemap.push_constant.flags |= p_settings.convert_to_srgb ? TONEMAP_FLAG_CONVERT_TO_SRGB : 0;
 

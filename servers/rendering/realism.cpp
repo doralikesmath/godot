@@ -1,0 +1,156 @@
+/**************************************************************************/
+/*  realism.cpp                                                           */
+/**************************************************************************/
+/*  Realism POC fork: runtime switches for the patched rendering features. */
+/**************************************************************************/
+
+#include "realism.h"
+
+#include "core/config/project_settings.h"
+#include "core/os/os.h"
+
+Realism *Realism::singleton = nullptr;
+
+static const char *_feature_names[] = { "proof_pass", "rt_shadows", "rt_reflections", "rt_gi" };
+static constexpr uint32_t FEATURE_NAME_COUNT = sizeof(_feature_names) / sizeof(_feature_names[0]);
+
+uint32_t Realism::_parse_features(const String &p_value) {
+	// "proof_pass,rt_shadows" or a numeric bitmask ("5", "0x5").
+	String v = p_value.strip_edges();
+	if (v.is_empty()) {
+		return 0;
+	}
+	if (v.is_valid_int()) {
+		return uint32_t(v.to_int());
+	}
+	if (v.begins_with("0x") && v.substr(2).is_valid_hex_number(false)) {
+		return uint32_t(v.substr(2).hex_to_int());
+	}
+	uint32_t mask = 0;
+	for (const String &name : v.split(",", false)) {
+		const String n = name.strip_edges();
+		for (uint32_t i = 0; i < FEATURE_NAME_COUNT; i++) {
+			if (n == _feature_names[i]) {
+				mask |= 1u << i;
+			}
+		}
+	}
+	return mask;
+}
+
+void Realism::register_project_settings() {
+	GLOBAL_DEF("rendering/realism/proof_pass", false);
+	GLOBAL_DEF("rendering/realism/rt_shadows", false);
+	GLOBAL_DEF("rendering/realism/rt_reflections", false);
+	GLOBAL_DEF("rendering/realism/rt_gi", false);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/realism/debug_view", PROPERTY_HINT_ENUM, "None,Proof Grayscale,False Color Luminance"), 0);
+}
+
+void Realism::load_settings() {
+	uint32_t mask = 0;
+	ProjectSettings *ps = ProjectSettings::get_singleton();
+	if (ps) {
+		for (uint32_t i = 0; i < FEATURE_NAME_COUNT; i++) {
+			if (bool(GLOBAL_GET(String("rendering/realism/") + _feature_names[i]))) {
+				mask |= 1u << i;
+			}
+		}
+		debug_view.store(int32_t(GLOBAL_GET("rendering/realism/debug_view")), std::memory_order_relaxed);
+	}
+	OS *os = OS::get_singleton();
+	if (os) {
+		if (os->has_environment("REALISM_FEATURES")) {
+			mask = _parse_features(os->get_environment("REALISM_FEATURES"));
+		}
+		if (os->has_environment("REALISM_DEBUG_VIEW")) {
+			set_debug_view(DebugView(os->get_environment("REALISM_DEBUG_VIEW").to_int()));
+		}
+		if (os->has_environment("REALISM_PARAMS")) {
+			for (const String &kv : os->get_environment("REALISM_PARAMS").split(",", false)) {
+				if (kv.contains("=")) {
+					set_param(StringName(kv.get_slicec('=', 0).strip_edges()), kv.get_slicec('=', 1).to_float());
+				}
+			}
+		}
+	}
+	features.store(mask, std::memory_order_relaxed);
+	if (mask != 0 || get_debug_view() != DEBUG_VIEW_NONE) {
+		print_line("Realism: " + get_status());
+	}
+}
+
+void Realism::set_feature_enabled(Feature p_feature, bool p_enabled) {
+	ERR_FAIL_INDEX(int(p_feature), int(FEATURE_MAX));
+	const uint32_t bit = 1u << uint32_t(p_feature);
+	if (p_enabled) {
+		features.fetch_or(bit, std::memory_order_relaxed);
+	} else {
+		features.fetch_and(~bit, std::memory_order_relaxed);
+	}
+}
+
+void Realism::set_debug_view(DebugView p_view) {
+	ERR_FAIL_INDEX(int(p_view), int(DEBUG_VIEW_MAX));
+	debug_view.store(int32_t(p_view), std::memory_order_relaxed);
+}
+
+void Realism::set_param(const StringName &p_name, float p_value) {
+	MutexLock lock(params_mutex);
+	params[p_name] = p_value;
+}
+
+float Realism::get_param(const StringName &p_name, float p_default) const {
+	MutexLock lock(params_mutex);
+	const float *v = params.getptr(p_name);
+	return v ? *v : p_default;
+}
+
+String Realism::get_status() const {
+	String s = "features=";
+	const uint32_t mask = get_feature_mask();
+	bool any = false;
+	for (uint32_t i = 0; i < FEATURE_NAME_COUNT; i++) {
+		if (mask & (1u << i)) {
+			s += String(any ? "," : "") + _feature_names[i];
+			any = true;
+		}
+	}
+	if (!any) {
+		s += "none";
+	}
+	s += " debug_view=" + itos(get_debug_view());
+	return s;
+}
+
+void Realism::_bind_methods() {
+	ClassDB::bind_method(D_METHOD("set_feature_enabled", "feature", "enabled"), &Realism::set_feature_enabled);
+	ClassDB::bind_method(D_METHOD("is_feature_enabled", "feature"), &Realism::is_feature_enabled);
+	ClassDB::bind_method(D_METHOD("get_feature_mask"), &Realism::get_feature_mask);
+	ClassDB::bind_method(D_METHOD("set_feature_mask", "mask"), &Realism::set_feature_mask);
+	ClassDB::bind_method(D_METHOD("set_debug_view", "view"), &Realism::set_debug_view);
+	ClassDB::bind_method(D_METHOD("get_debug_view"), &Realism::get_debug_view);
+	ClassDB::bind_method(D_METHOD("set_param", "name", "value"), &Realism::set_param);
+	ClassDB::bind_method(D_METHOD("get_param", "name", "default"), &Realism::get_param, DEFVAL(0.0f));
+	ClassDB::bind_method(D_METHOD("get_status"), &Realism::get_status);
+
+	BIND_ENUM_CONSTANT(FEATURE_PROOF_PASS);
+	BIND_ENUM_CONSTANT(FEATURE_RT_SHADOWS);
+	BIND_ENUM_CONSTANT(FEATURE_RT_REFLECTIONS);
+	BIND_ENUM_CONSTANT(FEATURE_RT_GI);
+	BIND_ENUM_CONSTANT(FEATURE_MAX);
+
+	BIND_ENUM_CONSTANT(DEBUG_VIEW_NONE);
+	BIND_ENUM_CONSTANT(DEBUG_VIEW_PROOF_GRAYSCALE);
+	BIND_ENUM_CONSTANT(DEBUG_VIEW_FALSE_COLOR_LUMINANCE);
+	BIND_ENUM_CONSTANT(DEBUG_VIEW_MAX);
+}
+
+Realism::Realism() {
+	singleton = this;
+}
+
+Realism::~Realism() {
+	if (singleton == this) {
+		singleton = nullptr;
+	}
+}

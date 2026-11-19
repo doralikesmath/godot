@@ -1,0 +1,79 @@
+/**************************************************************************/
+/*  realism.h                                                             */
+/**************************************************************************/
+/*  Realism POC fork: runtime switches for the patched rendering features. */
+/**************************************************************************/
+
+#pragma once
+
+#include "core/object/class_db.h"
+#include "core/object/object.h"
+#include "core/os/mutex.h"
+#include "core/templates/hash_map.h"
+
+#include <atomic>
+
+// One place that every realism patch reads its switches from, so each feature can be A/B'd
+// against stock by flipping a flag:
+//  - project settings  rendering/realism/*  (read once at startup),
+//  - environment       REALISM_FEATURES=<comma list or bitmask>, REALISM_DEBUG_VIEW=<int>,
+//                      REALISM_PARAMS="name=value,..."  (override the settings; for test scripts),
+//  - script API        the `Realism` engine singleton (runtime changes from the app).
+// The renderer reads the atomics on the render thread; writes come from the main thread.
+class Realism : public Object {
+	GDCLASS(Realism, Object);
+
+	static Realism *singleton;
+
+public:
+	enum Feature {
+		FEATURE_PROOF_PASS = 0, // Scaffold round trip: grayscale in the tonemap pass.
+		FEATURE_RT_SHADOWS = 1, // Reserved: ray-traced shadows (Metal ray query).
+		FEATURE_RT_REFLECTIONS = 2, // Reserved: ray-traced reflections.
+		FEATURE_RT_GI = 3, // Reserved: ray-traced dynamic GI.
+		FEATURE_MAX = 32,
+	};
+
+	enum DebugView {
+		DEBUG_VIEW_NONE = 0,
+		DEBUG_VIEW_PROOF_GRAYSCALE = 1, // Tonemapped luminance only (proves the hook is live).
+		DEBUG_VIEW_FALSE_COLOR_LUMINANCE = 2, // Exposure heat map of the tonemapped image.
+		DEBUG_VIEW_MAX,
+	};
+
+private:
+	std::atomic<uint32_t> features{ 0 };
+	std::atomic<int32_t> debug_view{ DEBUG_VIEW_NONE };
+	mutable Mutex params_mutex;
+	HashMap<StringName, float> params;
+
+	static uint32_t _parse_features(const String &p_value);
+
+protected:
+	static void _bind_methods();
+
+public:
+	static Realism *get_singleton() { return singleton; }
+
+	static void register_project_settings();
+	void load_settings(); // Project settings, then environment overrides.
+
+	void set_feature_enabled(Feature p_feature, bool p_enabled);
+	bool is_feature_enabled(Feature p_feature) const { return (features.load(std::memory_order_relaxed) >> uint32_t(p_feature)) & 1u; }
+	uint32_t get_feature_mask() const { return features.load(std::memory_order_relaxed); }
+	void set_feature_mask(uint32_t p_mask) { features.store(p_mask, std::memory_order_relaxed); }
+
+	void set_debug_view(DebugView p_view);
+	DebugView get_debug_view() const { return DebugView(debug_view.load(std::memory_order_relaxed)); }
+
+	void set_param(const StringName &p_name, float p_value);
+	float get_param(const StringName &p_name, float p_default = 0.0f) const;
+
+	String get_status() const; // One line, for logs.
+
+	Realism();
+	~Realism();
+};
+
+VARIANT_ENUM_CAST(Realism::Feature);
+VARIANT_ENUM_CAST(Realism::DebugView);
