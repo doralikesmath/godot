@@ -170,6 +170,9 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 	// positions of Godot's compressed meshes are optional and may be missing on mobile GPUs.
 	uint8_t realism_as_vertex_format_support[DATA_FORMAT_MAX] = {};
 	bool realism_as_vertex_format_reported[DATA_FORMAT_MAX] = {};
+	// Realism fork: the RT trace shader indexes its alpha-mask texture array with nonuniformEXT, a Vulkan 1.2
+	// descriptor-indexing feature that stock Godot never enables (it only checks it on macOS).
+	bool realism_nonuniform_sampled_image_support = false;
 	bool pipeline_cache_control_support = false;
 	bool device_fault_support = false;
 	bool framebuffer_depth_resolve = false;

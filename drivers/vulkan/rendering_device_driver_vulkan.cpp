@@ -1050,6 +1050,7 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 #ifdef MACOS_ENABLED
 			ERR_FAIL_COND_V_MSG(!device_features_vk_1_2.shaderSampledImageArrayNonUniformIndexing, ERR_CANT_CREATE, "Your GPU doesn't support shaderSampledImageArrayNonUniformIndexing which is required to use the Vulkan-based renderers in Godot.");
 #endif
+			realism_nonuniform_sampled_image_support = device_features_vk_1_2.shaderSampledImageArrayNonUniformIndexing; // Realism fork.
 			if (enabled_device_extension_names.has(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME)) {
 				shader_capabilities.shader_float16_is_supported = device_features_vk_1_2.shaderFloat16;
 				shader_capabilities.shader_int8_is_supported = device_features_vk_1_2.shaderInt8;
@@ -1488,6 +1489,17 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 		ray_query_features.pNext = create_info_next;
 		ray_query_features.rayQuery = VK_TRUE;
 		create_info_next = &ray_query_features;
+	}
+
+	// Realism fork: non-uniform indexing of sampled-image arrays (the RT trace pass picks an alpha-mask texture per
+	// hit). Godot chains the individual 1.2 feature structs rather than VkPhysicalDeviceVulkan12Features, so this one
+	// can be chained too.
+	VkPhysicalDeviceDescriptorIndexingFeatures descriptor_indexing_features = {};
+	if (ray_query_support && realism_nonuniform_sampled_image_support) {
+		descriptor_indexing_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
+		descriptor_indexing_features.pNext = create_info_next;
+		descriptor_indexing_features.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+		create_info_next = &descriptor_indexing_features;
 	}
 
 	VkPhysicalDeviceVulkan11Features vulkan_1_1_features = {};
@@ -2016,6 +2028,13 @@ RDD::BufferID RenderingDeviceDriverVulkan::buffer_create(uint64_t p_size, BitFie
 	create_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
 	create_info.size = p_size;
 	create_info.usage = p_usage & ~BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT;
+	// Realism fork: RealismRT builds its BLASes directly on the meshes' vertex and index buffers, as on Metal. Vulkan
+	// only allows that for buffers created with device-address and build-input usages, which mesh storage doesn't
+	// request, so add them to every vertex/index buffer while ray queries are on (VMA already allocates with
+	// VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT whenever buffer device addresses are supported).
+	if (ray_query_support && (p_usage.has_flag(BUFFER_USAGE_VERTEX_BIT) || p_usage.has_flag(BUFFER_USAGE_INDEX_BIT))) {
+		create_info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+	}
 	create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
 	VmaMemoryUsage vma_usage = VMA_MEMORY_USAGE_UNKNOWN;
@@ -6362,11 +6381,12 @@ void RenderingDeviceDriverVulkan::_realism_print_rt_status() {
 		reason = "ok";
 	}
 	const bool as = acceleration_structure_capabilities.acceleration_structure_support;
-	print_line(vformat("REALISM vulkan rt: device=\"%s\" api=%d.%d ray_query=%s reason=%s acceleration_structure=%s rt_pipeline=%s as_vertex_unorm16=%s as_vertex_float3=%s",
+	print_line(vformat("REALISM vulkan rt: device=\"%s\" api=%d.%d ray_query=%s reason=%s acceleration_structure=%s rt_pipeline=%s as_vertex_unorm16=%s as_vertex_float3=%s nonuniform_sampled=%s",
 			String::utf8(physical_device_properties.deviceName), VK_API_VERSION_MAJOR(physical_device_properties.apiVersion), VK_API_VERSION_MINOR(physical_device_properties.apiVersion),
 			ray_query_support ? "on" : "off", reason, as ? "yes" : "no", raytracing_capabilities.raytracing_pipeline_support ? "yes" : "no",
 			as ? (_realism_as_vertex_format_supported(DATA_FORMAT_R16G16B16A16_UNORM) ? "yes" : "no") : "n/a",
-			as ? (_realism_as_vertex_format_supported(DATA_FORMAT_R32G32B32_SFLOAT) ? "yes" : "no") : "n/a"));
+			as ? (_realism_as_vertex_format_supported(DATA_FORMAT_R32G32B32_SFLOAT) ? "yes" : "no") : "n/a",
+			realism_nonuniform_sampled_image_support ? "yes" : "no"));
 }
 
 RDD::AccelerationStructureID RenderingDeviceDriverVulkan::blas_create(VectorView<AccelerationStructureGeometry> p_geometries, BitField<AccelerationStructureFlagBits> p_flags) {
