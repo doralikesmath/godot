@@ -53,6 +53,11 @@ The stock editor and the installed export templates are never replaced.
 | `6392079` | Measurement | done | `Realism.set_stat/get_stats` (renderer counters) and `set_frame_profiling(on)/get_frame_profile()` (RS frame profile: `{name, gpu_msec, cpu_msec}`, times from the frame start). |
 | `4b8775d` | RT sun shadows | done | Feature `rt_shadows`, Forward+ only (see **RT shadows** below). |
 | `f0e95ae` | Metal GPU timestamps | done | The stock Metal driver zero-fills every timestamp, so all GPU times read 0 on macOS. Apple GPUs sample counters only at encoder (stage) boundaries, so a timestamp is a 4-byte blit fill in its own encoder, after a barrier on all prior queue stages; its end-of-encoder sample goes into an `MTLCounterSampleBuffer`. Results are in ns. `REALISM_NO_GPU_TIMESTAMPS=1` restores the zeros. RealismRT stats gain `rt_width/rt_height`. |
+| `06e4916` | REALISM.md | done | Patches up to f0e95ae, RT shadows design. |
+| `a1a7956` | RT shadows | done | Penumbra-aware denoise: the trace also returns blocker distance × sun angle as a penumbra width in pixels, and the à-trous taps get a Gaussian weight with sigma = that width (`rt_denoise_scale`; 0 = the old geometric-only filter). On thin sun streaks the penumbra goes from 3.70 px to 1.42 px (Cycles: 2.02). |
+| `3a2d6ff` | Metal GPU timestamps | done | Each timestamp first drains prior work with an MTLEvent signal and wait; without it, under automatic hazard tracking a section read ~0 ms. This costs a GPU drain per timestamp, but only while profiling or measuring. |
+| `eedb738` | RT shadows | done | Masked surfaces (alpha-tested or discarding) become non-opaque BLAS geometry, and each candidate hit runs an alpha program on the interpolated UV. Program 1 is texture alpha (StandardMaterial3D, the app's foliage shader); program 2 is the perforated-sheet holes. UVs and indices are read back once per surface. In the house: 176 masked surfaces, 328k triangles, 13 textures, 0 unrecognised. |
+| `e9da7c1` | RT shadows | done | `rt_normal_bias` defaults to 3 mm (was 2 cm); the 2 cm offset blacked out sun streaks on the slat wall and sheer. Adds a debug blocker probe: `rt_probe_x/y` params → `rt_probe_*` stats, mapped to a node by `godot/tools/rt_probe.gd`. |
 
 **Switches** (each defaults to off, which is stock behaviour):
 - **Project settings:** `rendering/realism/{proof_pass,rt_shadows,rt_reflections,rt_gi}` (bool), `rendering/realism/debug_view` (0 none, 1 proof grayscale, 2 false-color luminance).
@@ -74,8 +79,18 @@ The stock editor and the installed export templates are never replaced.
 - **Opaque pass.** The opaque pass reads the mask (set 1 binding 37, scene flag bit 8) as the shadow of the first directional light with `shadow_opacity > 0`, in place of its shadow map. Other lights keep their shadow maps.
 - **Limits.** Single view only (no XR) and Forward+ only. Mobile and Compatibility are untouched.
 - **Area lights.** Not yet: AreaLight3D (LTC) visibility is the next step.
-- **Params** (`Realism.set_param` or `REALISM_PARAMS`): `rt_spp` (1), `rt_normal_bias` (0.02 m), `rt_temporal_alpha` (0.15), `rt_sun_angle_deg` (0.6).
-- **Stats** (`Realism.get_stats()`): `rt_instances`, `rt_tlas_instances`, `rt_blas_count`, `rt_blas_built`, `rt_skipped_surfaces`, `rt_tlas_rebuilt`, `rt_scene_update_cpu_ms`, `rt_frames`, `rt_width`, `rt_height`.
+- **Masked surfaces** (`eedb738`): alpha-tested and discard materials trace through holes and leaves. Blended ones (glass, sheers, curtains) let the sun through, while the opaque pass still shades them with the shadow map. A discard shader with no recognised program is traced opaque and counted in `rt_masked_unknown`.
+- **Params** (`Realism.set_param` or `REALISM_PARAMS`): `rt_spp` (1), `rt_normal_bias` (0.003 m), `rt_temporal_alpha` (0.15), `rt_sun_angle_deg` (0.6), `rt_denoise_scale` (1; 0 = geometric filter), `rt_probe_x`/`rt_probe_y` (-1; debug).
+- **Stats** (`Realism.get_stats()`): `rt_instances`, `rt_tlas_instances`, `rt_blas_count`, `rt_blas_built`, `rt_skipped_surfaces`, `rt_masked_surfaces`, `rt_masked_unknown`, `rt_masked_triangles`, `rt_masked_textures`, `rt_tlas_rebuilt`, `rt_scene_update_cpu_ms`, `rt_frames`, `rt_width`, `rt_height`, `rt_probe_*`.
+- **Measured** on an M5 at `e9da7c1`, living_sun, uncapped, exclusive GPU. Scored against direct-sun Cycles (no neighbours).
+  - **GPU cost:** the RT section takes 3.5 ms at 1280×720 with 1 spp, 5.4 ms with 4 spp, and 10.1 ms at 1920×1080. The directional shadow map (3.7 ms) is still rendered, for the transparent pass.
+  - **Moving furniture** (40 meshes, TLAS rebuilt every frame) adds 0.47 ms GPU. Scene-update CPU goes from 0.51 ms to 0.68 ms.
+  - **Accuracy:** over 17 regions of 4 views, sunlit IoU is 0.702 with RT vs 0.682 with the shadow map; FLIP 0.222 vs 0.218; mean penumbra error 3.17 px vs 3.19 px.
+  - **Biggest wins:** the kitchen floor patch (IoU 0.36 → 0.76) and the living-room sheer (0.78 → 0.86).
+  - **Loss:** the dining patch (0.71 → 0.56). The probe traces it to 1 mm self-hits on the coplanar floor/plinth, and to a door leaf that the shadow map leaves out.
+  - **Full-frame FLIP** is the same within ±0.007.
+  - **Walk tests** with RT on: architect 20/20, S2 20/20, S4 19/19.
+- **Caster set differs from the shadow map.** Godot's shadow map only takes casters on the camera's visible layers and the light's `shadow_caster_mask`; RT takes every caster in the scenario. The app hides other floors through the camera cull mask, so RT shades with geometry (soffits, door leaves) that the shadow map skips. This is still open: match Godot (a layer filter) or stay physical (all casters, as in Cycles).
 - **GPU cost.** The profile markers `Realism RT Shadows` → `Realism RT Shadows End` bracket it; `godot/tools/rt_perf.gd` measures it in the app.
 
 **Writing a ray-query shader:** GLSL with `#extension GL_EXT_ray_query : require`, `uniform accelerationStructureEXT tlas` bound as `RenderingDevice.UNIFORM_TYPE_ACCELERATION_STRUCTURE`, and opaque geometry (`ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT`). Leave instance `hit_sbt_range` empty. `rayQueryGetIntersectionInstanceCustomIndexEXT` returns the instance `id`.
