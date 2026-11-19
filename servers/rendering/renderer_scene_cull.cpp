@@ -35,6 +35,7 @@
 #include "core/math/geometry_3d.h"
 #include "core/object/callable_mp.h"
 #include "core/object/worker_thread_pool.h"
+#include "servers/rendering/realism.h"
 #include "servers/rendering/rendering_light_culler.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_default.h"
@@ -3700,6 +3701,26 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 	if (p_viewport.is_valid()) {
 		occluders_tex = RSG::viewport->viewport_get_occluder_debug_texture(p_viewport);
 		prev_camera_data = RSG::viewport->viewport_get_prev_camera_data(p_viewport);
+	}
+
+	// Realism fork: ray-traced shadows need every shadow caster, not only what this camera sees.
+	if (p_reflection_probe.is_null() && Realism::get_singleton() && Realism::get_singleton()->is_feature_enabled(Realism::FEATURE_RT_SHADOWS)) {
+		thread_local LocalVector<RendererSceneRender::RealismRTInstance> rt_instances;
+		rt_instances.clear();
+		for (SelfList<Instance> *E = scenario->instances.first(); E; E = E->next()) {
+			Instance *ins = E->self();
+			if (ins->base_type != RSE::INSTANCE_MESH || !ins->visible || ins->cast_shadows == RSE::SHADOW_CASTING_SETTING_OFF || ins->mesh_instance.is_valid() || ins->transparency > 0.0f) {
+				continue; // Skinned / blend-shape meshes (mesh_instance) are not supported yet.
+			}
+			RendererSceneRender::RealismRTInstance ri;
+			ri.mesh = ins->base;
+			ri.transform = ins->transform;
+			ri.material_override = ins->material_override;
+			ri.materials = ins->materials;
+			ri.instance = ins->self;
+			rt_instances.push_back(ri);
+		}
+		scene_render->realism_set_rt_instances(rt_instances);
 	}
 
 	RENDER_TIMESTAMP("Render 3D Scene");

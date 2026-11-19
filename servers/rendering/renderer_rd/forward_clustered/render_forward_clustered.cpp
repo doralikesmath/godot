@@ -38,6 +38,7 @@
 #include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
+#include "servers/rendering/realism.h"
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server_default.h"
 #include "servers/rendering/storage/ltc_lut.gen.h"
@@ -1701,6 +1702,25 @@ void RenderForwardClustered::_process_sss(Ref<RenderSceneBuffersRD> p_render_buf
 	}
 }
 
+void RenderForwardClustered::realism_set_rt_instances(const LocalVector<RealismRTInstance> &p_instances) {
+	// Realism fork: the scene cull hands over every shadow caster before render_scene().
+	if (realism_rt == nullptr) {
+		realism_rt = memnew(RendererRD::RealismRT);
+	}
+	realism_rt->set_instances(p_instances);
+}
+
+bool RenderForwardClustered::_realism_rt_shadows_active(bool p_is_reflection_probe, const Ref<RenderSceneBuffersRD> &p_rb) {
+	const Realism *realism = Realism::get_singleton();
+	if (p_is_reflection_probe || realism == nullptr || !realism->is_feature_enabled(Realism::FEATURE_RT_SHADOWS) || realism_rt == nullptr) {
+		return false;
+	}
+	if (p_rb.is_null() || p_rb->get_view_count() != 1) {
+		return false; // POC: single view. MSAA is fine: the trace reads the resolved depth/normals.
+	}
+	return realism_rt->is_supported();
+}
+
 void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Color &p_default_bg_color) {
 	scene_state.used_uniform_buffer_count = 0;
 
@@ -1717,6 +1737,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		rb_data = rb->get_custom_data(RB_SCOPE_FORWARD_CLUSTERED);
 	}
 	bool is_reflection_probe = p_render_data->reflection_probe.is_valid();
+	const bool realism_rt_shadows = rb_data.is_valid() && _realism_rt_shadows_active(is_reflection_probe, rb);
+	realism_rt_mask = RID();
 
 	static const int texture_multisamples[RSE::VIEWPORT_MSAA_MAX] = { 1, 2, 4, 8 };
 
@@ -1932,10 +1954,11 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 					using_ssil ||
 					ce_needs_normal_roughness ||
 					get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_NORMAL_BUFFER ||
-					scene_state.used_normal_texture) {
+					scene_state.used_normal_texture ||
+					realism_rt_shadows) {
 				depth_pass_mode = PASS_MODE_DEPTH_NORMAL_ROUGHNESS;
 			}
-		} else if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_NORMAL_BUFFER || scene_state.used_normal_texture) {
+		} else if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_NORMAL_BUFFER || scene_state.used_normal_texture || realism_rt_shadows) {
 			depth_pass_mode = PASS_MODE_DEPTH_NORMAL_ROUGHNESS;
 		}
 
@@ -2181,6 +2204,20 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	}
 	_pre_opaque_render(p_render_data, using_ssao, using_ssil, using_ssr, using_sdfgi || using_voxelgi, normal_roughness_views, rb_data.is_valid() && rb_data->has_voxelgi() ? rb_data->get_voxelgi() : RID());
 
+	if (realism_rt_shadows && rb_data->has_normal_roughness()) {
+		// Realism fork: ray-traced sun visibility mask (trace + temporal + denoise).
+		RENDER_TIMESTAMP("Realism RT Shadows");
+		RD::get_singleton()->draw_command_begin_label("Realism RT Shadows");
+		const RenderSceneDataRD *sd = p_render_data->scene_data;
+		Projection prev_correction;
+		prev_correction.set_depth_correction(sd->flip_y);
+		prev_correction.add_jitter_offset(sd->prev_taa_jitter);
+		realism_rt_mask = realism_rt->render_sun_shadows(rb, rb->get_depth_texture(0), rb_data->get_normal_roughness(0), p_render_data->directional_light_count,
+				sd->get_cam_projection(), sd->cam_transform, prev_correction * sd->prev_cam_projection, sd->prev_cam_transform);
+		RD::get_singleton()->draw_command_end_label();
+		RENDER_TIMESTAMP("Realism RT Shadows End");
+	}
+
 	if (current_cluster_builder) {
 		base_specialization.cluster_has_area_light = current_cluster_builder->get_cluster_count_by_type(ClusterBuilderRD::ELEMENT_TYPE_AREA_LIGHT) != 0;
 	}
@@ -2195,7 +2232,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	// Shadow pass can change the base uniform set samplers.
 	_update_render_base_uniform_set();
 
+	p_render_data->scene_data->realism_flags = realism_rt_mask.is_valid() ? RenderSceneDataRD::REALISM_FLAG_RT_SHADOW : 0;
 	uint32_t opaque_pass_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, true, using_motion_pass);
+	p_render_data->scene_data->realism_flags = 0; // Transparent / other passes keep the shadow map.
 
 	RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE, p_render_data, radiance_texture, samplers, opaque_pass_uniform_buffer_index, true);
 
@@ -3761,6 +3800,15 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		u.append_id(texture);
 		uniforms.push_back(u);
 	}
+	{
+		// Realism fork: ray-traced sun visibility mask (white = lit) for the opaque passes.
+		RD::Uniform u;
+		u.binding = 37;
+		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		const bool use_mask = realism_rt_mask.is_valid() && (p_render_list == RENDER_LIST_OPAQUE || p_render_list == RENDER_LIST_MOTION);
+		u.append_id(use_mask ? realism_rt_mask : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE));
+		uniforms.push_back(u);
+	}
 
 	return UniformSetCacheRD::get_singleton()->get_cache_vec(scene_shader.default_shader_rd, RENDER_PASS_UNIFORM_SET, uniforms);
 }
@@ -5246,6 +5294,10 @@ RenderForwardClustered::RenderForwardClustered() {
 }
 
 RenderForwardClustered::~RenderForwardClustered() {
+	if (realism_rt != nullptr) {
+		memdelete(realism_rt);
+		realism_rt = nullptr;
+	}
 	if (ss_effects != nullptr) {
 		memdelete(ss_effects);
 		ss_effects = nullptr;

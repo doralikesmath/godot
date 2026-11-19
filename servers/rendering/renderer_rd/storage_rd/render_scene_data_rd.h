@@ -42,6 +42,8 @@ class RenderSceneDataRD : public RenderSceneData {
 public:
 	bool calculate_motion_vectors = false;
 
+	uint32_t realism_flags = 0; // Realism fork: OR'ed into the UBO flags of the next update_ubo().
+	static constexpr uint32_t REALISM_FLAG_RT_SHADOW = 1u << 8; // == SCENE_DATA_FLAGS_REALISM_RT_SHADOW
 	Transform3D cam_transform;
 	Projection cam_projection;
 	Vector2 taa_jitter;
@@ -111,6 +113,7 @@ private:
 		SCENE_DATA_FLAGS_USE_UV2_MATERIAL = 1 << 5,
 		SCENE_DATA_FLAGS_USE_PANCAKE_SHADOWS = 1 << 6,
 		SCENE_DATA_FLAGS_IN_SHADOW_PASS = 1 << 7, // Only used by Forward+ renderer.
+		SCENE_DATA_FLAGS_REALISM_RT_SHADOW = 1 << 8, // Realism fork: sun visibility comes from the RT shadow mask (opaque pass).
 		SCENE_DATA_FLAGS_MAX
 	};
 

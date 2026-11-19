@@ -36,6 +36,7 @@
 #include "servers/rendering/renderer_rd/effects/fsr2.h"
 #include "servers/rendering/renderer_rd/effects/motion_vectors_store.h"
 #include "servers/rendering/renderer_rd/effects/ss_effects.h"
+#include "servers/rendering/renderer_rd/forward_clustered/realism_rt.h"
 #include "servers/rendering/renderer_rd/effects/taa.h"
 #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
@@ -800,6 +801,18 @@ protected:
 	/* Rendering */
 
 	virtual void _render_scene(RenderDataRD *p_render_data, const Color &p_default_bg_color) override;
+
+	// Realism fork: ray-traced shadows (rt_shadows). Created on first use; never touched otherwise.
+	RendererRD::RealismRT *realism_rt = nullptr;
+	LocalVector<RealismRTInstance> realism_rt_pending;
+	RID realism_rt_mask; // Valid only between the RT pass and the end of this frame's opaque pass.
+	bool _realism_rt_shadows_active(bool p_is_reflection_probe, const Ref<RenderSceneBuffersRD> &p_rb);
+
+public:
+	virtual void realism_set_rt_instances(const LocalVector<RealismRTInstance> &p_instances) override;
+	const RendererRD::RealismRT::Stats *realism_rt_get_stats() const { return realism_rt ? &realism_rt->get_stats() : nullptr; }
+
+protected:
 	virtual void _render_buffers_debug_draw(const RenderDataRD *p_render_data) override;
 
 	virtual void _render_material(const Transform3D &p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, const PagedArray<RenderGeometryInstance *> &p_instances, RID p_framebuffer, const Rect2i &p_region, float p_exposure_normalization) override;

@@ -472,6 +472,15 @@ public:
 		return s->format;
 	}
 
+	// Realism fork: the position stream and base index buffer, for building ray-tracing BLASes.
+	_FORCE_INLINE_ void mesh_surface_get_rt_geometry(void *p_surface, RID &r_vertex_buffer, uint32_t &r_vertex_count, RID &r_index_buffer, uint32_t &r_index_count) const {
+		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
+		r_vertex_buffer = s->vertex_buffer;
+		r_vertex_count = s->vertex_count;
+		r_index_buffer = s->index_buffer;
+		r_index_count = s->index_count;
+	}
+
 	_FORCE_INLINE_ Vector4 mesh_surface_get_uv_scale(void *p_surface) {
 		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
 		return s->uv_scale;

@@ -2321,6 +2321,7 @@ void fragment_shader(in SceneData scene_data) {
 		if (shadowmask_mode != LIGHTMAP_SHADOWMASK_MODE_ONLY) {
 #endif // USE_LIGHTMAP
 
+		bool realism_rt_used = false; // Realism fork: the RT mask replaces one light's shadow (the sun).
 #ifdef USE_VERTEX_LIGHTING
 			// Only process the first light's shadow for vertex lighting.
 			for (uint i = 0; i < 1; i++) {
@@ -2544,6 +2545,13 @@ void fragment_shader(in SceneData scene_data) {
 
 #undef BIAS_FUNC
 				} // shadows
+
+				// Realism fork: ray-traced visibility for the first shadowed directional light (opaque
+				// pass only; the transparent pass keeps the shadow map).
+				if (bool(scene_data.flags & SCENE_DATA_FLAGS_REALISM_RT_SHADOW) && !realism_rt_used && directional_lights.data[i].shadow_opacity > 0.001) {
+					shadow = texelFetch(sampler2D(realism_rt_shadow_mask, SAMPLER_NEAREST_CLAMP), ivec2(gl_FragCoord.xy), 0).r;
+					realism_rt_used = true;
+				}
 
 				if (i < 4) {
 					shadow0 |= uint(clamp(shadow * 255.0, 0.0, 255.0)) << (i * 8);
