@@ -25,7 +25,10 @@ public:
 		uint32_t tlas_instances = 0; // Surfaces in the TLAS.
 		uint32_t blas_count = 0; // Cached BLASes.
 		uint32_t blas_built = 0; // Built this frame.
-		uint32_t skipped_surfaces = 0; // Non-opaque / non-triangle / unsupported surfaces.
+		uint32_t skipped_surfaces = 0; // Blended / non-triangle / unsupported surfaces.
+		uint32_t masked_surfaces = 0; // Alpha-tested / discard surfaces traced with an alpha program.
+		uint32_t masked_unknown = 0; // Discard surfaces with no recognised alpha program (traced opaque).
+		uint32_t masked_triangles = 0; // Triangles in the masked UV/index buffers.
 		bool tlas_rebuilt = false;
 		uint64_t scene_update_usec = 0; // CPU time of the scene update (BLAS + TLAS recording).
 		uint64_t frames = 0;
@@ -60,6 +63,33 @@ private:
 		float prev_world_to_clip[16];
 	};
 
+	// Alpha-tested ("masked") surfaces: the trace runs an alpha program on every candidate hit, from UVs
+	// kept in storage buffers (read back once per surface). Programs:
+	enum AlphaProgram {
+		ALPHA_PROGRAM_TEXTURE = 1, // texture alpha (or red) * multiplier >= threshold (StandardMaterial3D, foliage)
+		ALPHA_PROGRAM_PERFORATED = 2, // round/square holes on a UV grid (the app's perforated.gdshader)
+	};
+	enum SurfaceClass {
+		SURFACE_OPAQUE,
+		SURFACE_MASKED,
+		SURFACE_SKIP, // Blended (glass, sheers): lets the sun through.
+	};
+	struct MaskedRecord { // std430, 48 bytes; mirrors the shader.
+		uint32_t idx_offset = 0;
+		uint32_t uv_offset = 0;
+		uint32_t program = 0;
+		uint32_t tex_index = 0;
+		float p0[4] = {};
+		float p1[4] = {};
+	};
+	struct MaskedGeometry {
+		uint32_t idx_offset = 0;
+		uint32_t uv_offset = 0;
+		bool valid = false;
+	};
+	static constexpr uint32_t MAX_MASK_TEXTURES = 64;
+	static constexpr uint32_t OPAQUE_INSTANCE_ID = 0x7FFFFF;
+
 	struct BLASEntry {
 		RID blas;
 		uint64_t last_used_frame = 0;
@@ -79,12 +109,26 @@ private:
 	bool tlas_valid = false;
 	LocalVector<RD::AccelerationStructureInstance> tlas_instances;
 
+	HashMap<uint64_t, MaskedGeometry> masked_geometry; // Key: surface vertex/index buffer hash.
+	HashMap<uint64_t, uint32_t> masked_record_index; // Key: geometry key ^ material.
+	LocalVector<uint32_t> masked_idx;
+	LocalVector<float> masked_uv; // Pairs.
+	LocalVector<MaskedRecord> masked_records;
+	LocalVector<RID> masked_textures; // RenderingServer texture RIDs, resolved to RD textures every frame.
+	HashMap<RID, uint32_t> masked_texture_index;
+	RID masked_idx_buffer;
+	RID masked_uv_buffer;
+	RID masked_record_buffer;
+	bool masked_dirty = true;
+
 	LocalVector<RendererSceneRender::RealismRTInstance> instances;
 	uint64_t frame_counter = 0;
 	Stats stats;
 
-	bool _surface_is_opaque(RID p_material) const;
-	RID _get_surface_blas(void *p_surface, uint64_t p_format, Transform3D &r_decode_xform);
+	SurfaceClass _classify_material(RID p_material, MaskedRecord &r_record, RID &r_texture) const;
+	RID _get_surface_blas(void *p_surface, uint64_t p_format, bool p_opaque, Transform3D &r_decode_xform, uint64_t &r_key);
+	bool _get_masked_geometry(uint64_t p_key, RID p_mesh, int p_surface, MaskedGeometry &r_geometry);
+	void _upload_masked();
 	void _update_scene();
 	void _ensure_buffers(const Ref<RenderSceneBuffersRD> &p_rb);
 

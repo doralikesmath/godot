@@ -19,6 +19,7 @@
 
 #ifdef MODE_TRACE
 #extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : enable
 #endif
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
@@ -94,6 +95,59 @@ params;
 #ifdef MODE_TRACE
 layout(set = 1, binding = 0) uniform accelerationStructureEXT tlas;
 layout(rgba16f, set = 1, binding = 1) uniform restrict writeonly image2D out_visibility;
+
+// Masked (alpha-tested / perforated) surfaces: non-opaque BLAS geometry whose instance custom index
+// selects a record; every candidate hit runs the record's alpha program on the interpolated UV.
+#define OPAQUE_INSTANCE_ID 0x7FFFFFu
+#define MAX_MASK_TEXTURES 64
+#define ALPHA_PROGRAM_TEXTURE 1u
+#define ALPHA_PROGRAM_PERFORATED 2u
+
+struct MaskedRecord {
+	uint idx_offset;
+	uint uv_offset;
+	uint program;
+	uint tex_index;
+	vec4 p0; // texture: threshold, uv scale xy, uv offset x | perforated: pitch, radius, square
+	vec4 p1; // texture: uv offset y, alpha multiplier, 1 = red channel
+};
+
+layout(set = 1, binding = 2, std430) restrict readonly buffer MaskIndices {
+	uint data[];
+}
+mask_idx;
+
+layout(set = 1, binding = 3, std430) restrict readonly buffer MaskUVs {
+	vec2 data[];
+}
+mask_uv;
+
+layout(set = 1, binding = 4, std430) restrict readonly buffer MaskRecords {
+	MaskedRecord data[];
+}
+mask_rec;
+
+layout(set = 1, binding = 5) uniform texture2D mask_textures[MAX_MASK_TEXTURES];
+layout(set = 1, binding = 6) uniform sampler mask_sampler;
+
+bool masked_hit_blocks(uint rec_i, uint prim, vec2 bary, bool front) {
+	MaskedRecord r = mask_rec.data[rec_i];
+	uint base = r.idx_offset + prim * 3u;
+	vec2 uv = mask_uv.data[r.uv_offset + mask_idx.data[base]] * (1.0 - bary.x - bary.y) +
+			mask_uv.data[r.uv_offset + mask_idx.data[base + 1u]] * bary.x +
+			mask_uv.data[r.uv_offset + mask_idx.data[base + 2u]] * bary.y;
+	if (r.program == ALPHA_PROGRAM_PERFORATED) {
+		// Same holes as perforated.gdshader (back faces shift the grid by half a pitch).
+		vec2 g = uv / r.p0.x + (front ? vec2(0.0) : vec2(0.5));
+		vec2 f = fract(g) - 0.5;
+		float d = r.p0.z > 0.5 ? max(abs(f.x), abs(f.y)) : length(f);
+		return d >= r.p0.y / r.p0.x;
+	}
+	uv = uv * r.p0.yz + vec2(r.p0.w, r.p1.x);
+	vec4 t = textureLod(sampler2D(mask_textures[nonuniformEXT(r.tex_index)], mask_sampler), uv, 0.0);
+	float a = (r.p1.z > 0.5 ? t.r : t.a) * r.p1.y;
+	return a >= r.p0.x;
+}
 #endif
 
 #ifdef MODE_TEMPORAL
@@ -172,8 +226,16 @@ void main() {
 			float phi = 6.28318530718 * u2;
 			vec3 dir = normalize(L + (t * (r * cos(phi)) + b * (r * sin(phi))) * tan_half);
 			rayQueryEXT rq;
-			rayQueryInitializeEXT(rq, tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0xFF, origin, 0.0005, dir, 2000.0);
+			rayQueryInitializeEXT(rq, tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0xFF, origin, 0.0005, dir, 2000.0);
 			while (rayQueryProceedEXT(rq)) {
+				// Only masked geometry is non-opaque, so every candidate runs its alpha program.
+				if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+					uint rec_i = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+					if (rec_i == OPAQUE_INSTANCE_ID ||
+							masked_hit_blocks(rec_i, uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false)), rayQueryGetIntersectionBarycentricsEXT(rq, false), rayQueryGetIntersectionFrontFaceEXT(rq, false))) {
+						rayQueryConfirmIntersectionEXT(rq);
+					}
+				}
 			}
 			if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
 				hits++;

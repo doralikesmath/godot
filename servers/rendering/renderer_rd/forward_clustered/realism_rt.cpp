@@ -12,6 +12,8 @@
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
+#include "servers/rendering/rendering_server.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 
 using namespace RendererRD;
@@ -70,6 +72,11 @@ RealismRT::~RealismRT() {
 	if (frame_ubo.is_valid()) {
 		rd->free_rid(frame_ubo);
 	}
+	for (RID b : { masked_idx_buffer, masked_uv_buffer, masked_record_buffer }) {
+		if (b.is_valid()) {
+			rd->free_rid(b);
+		}
+	}
 	if (initialized && shader_version.is_valid()) {
 		shader.version_free(shader_version);
 	}
@@ -79,25 +86,148 @@ void RealismRT::set_instances(const LocalVector<RendererSceneRender::RealismRTIn
 	instances = p_instances;
 }
 
-bool RealismRT::_surface_is_opaque(RID p_material) const {
+RealismRT::SurfaceClass RealismRT::_classify_material(RID p_material, MaskedRecord &r_record, RID &r_texture) const {
 	if (p_material.is_null()) {
-		return true; // Default material.
+		return SURFACE_OPAQUE; // Default material.
 	}
-	MaterialStorage::MaterialData *md = MaterialStorage::get_singleton()->material_get_data(p_material, MaterialStorage::SHADER_TYPE_3D);
+	MaterialStorage *mst = MaterialStorage::get_singleton();
+	MaterialStorage::MaterialData *md = mst->material_get_data(p_material, MaterialStorage::SHADER_TYPE_3D);
 	if (md == nullptr) {
-		return true;
+		return SURFACE_OPAQUE;
 	}
 	using RendererSceneRenderImplementation::SceneShaderForwardClustered;
 	SceneShaderForwardClustered::MaterialData *fmd = static_cast<SceneShaderForwardClustered::MaterialData *>(md);
 	if (fmd->shader_data == nullptr) {
-		return true;
+		return SURFACE_OPAQUE;
 	}
-	// Glass and other blended surfaces let the sun through; alpha-scissor foliage is skipped too
-	// (no any-hit alpha test yet).
-	return !fmd->shader_data->uses_alpha_pass() && !fmd->shader_data->uses_alpha_clip;
+	const SceneShaderForwardClustered::ShaderData *sd = fmd->shader_data;
+	if (sd->uses_alpha_pass()) {
+		return SURFACE_SKIP; // Glass and other blended surfaces let the sun through.
+	}
+	if (!sd->uses_alpha_clip && !sd->uses_discard) {
+		return SURFACE_OPAQUE;
+	}
+	// Alpha-tested or discarding: recognise the alpha program from the material's parameters.
+	auto param = [&](const char *p_name) -> Variant { return mst->material_get_param(p_material, StringName(p_name)); };
+	Variant pitch = param("pitch");
+	Variant radius = param("radius");
+	if (pitch.get_type() == Variant::FLOAT && radius.get_type() == Variant::FLOAT) {
+		r_record.program = ALPHA_PROGRAM_PERFORATED;
+		r_record.p0[0] = MAX(float(pitch), 1e-4f);
+		r_record.p0[1] = float(radius);
+		r_record.p0[2] = bool(param("square")) ? 1.0f : 0.0f;
+		return SURFACE_MASKED;
+	}
+	RID tex;
+	bool red = false;
+	Variant v_opacity = param("opacity_tex");
+	Variant v_albedo = param("albedo_tex");
+	Variant v_std = param("texture_albedo");
+	if (v_opacity.get_type() == Variant::RID && bool(param("has_opacity"))) {
+		tex = v_opacity;
+		red = true;
+	} else if (v_albedo.get_type() == Variant::RID) {
+		tex = v_albedo; // foliage.gdshader: ALPHA = albedo_tex.a, scissor 0.5
+	} else if (v_std.get_type() == Variant::RID) {
+		tex = v_std; // StandardMaterial3D
+	}
+	if (tex.is_null()) {
+		return SURFACE_OPAQUE; // Unknown discard logic: trace it opaque (counted in masked_unknown).
+	}
+	r_record.program = ALPHA_PROGRAM_TEXTURE;
+	Variant th = param("alpha_scissor_threshold");
+	r_record.p0[0] = th.get_type() == Variant::FLOAT ? float(th) : 0.5f;
+	Variant sc = param("uv1_scale");
+	Variant of = param("uv1_offset");
+	Vector3 scale = sc.get_type() == Variant::VECTOR3 ? Vector3(sc) : Vector3(1, 1, 1);
+	Vector3 offset = of.get_type() == Variant::VECTOR3 ? Vector3(of) : Vector3();
+	r_record.p0[1] = scale.x;
+	r_record.p0[2] = scale.y;
+	r_record.p0[3] = offset.x;
+	r_record.p1[0] = offset.y;
+	Variant alb = param("albedo");
+	r_record.p1[1] = alb.get_type() == Variant::COLOR ? Color(alb).a : 1.0f;
+	r_record.p1[2] = red ? 1.0f : 0.0f;
+	r_texture = tex;
+	return SURFACE_MASKED;
 }
 
-RID RealismRT::_get_surface_blas(void *p_surface, uint64_t p_format, Transform3D &r_decode_xform) {
+bool RealismRT::_get_masked_geometry(uint64_t p_key, RID p_mesh, int p_surface, MaskedGeometry &r_geometry) {
+	MaskedGeometry *g = masked_geometry.getptr(p_key);
+	if (g) {
+		r_geometry = *g;
+		return g->valid;
+	}
+	// One synchronous read-back per surface: decode UVs and indices on the CPU.
+	MaskedGeometry ng;
+	const MeshStorage *cms = MeshStorage::get_singleton();
+	RenderingServerTypes::SurfaceData sd = cms->mesh_get_surface(p_mesh, p_surface);
+	Array arrays = RenderingServer::get_singleton()->mesh_create_arrays_from_surface_data(sd);
+	if (arrays.size() == RSE::ARRAY_MAX) {
+		PackedVector2Array uv = arrays[RSE::ARRAY_TEX_UV];
+		PackedInt32Array idx = arrays[RSE::ARRAY_INDEX];
+		PackedVector3Array pos = arrays[RSE::ARRAY_VERTEX];
+		if (!uv.is_empty() && uv.size() == pos.size()) {
+			ng.idx_offset = masked_idx.size();
+			ng.uv_offset = masked_uv.size() / 2;
+			if (idx.is_empty()) {
+				for (int i = 0; i < pos.size(); i++) {
+					masked_idx.push_back(uint32_t(i));
+				}
+			} else {
+				for (int i = 0; i < idx.size(); i++) {
+					masked_idx.push_back(uint32_t(idx[i]));
+				}
+			}
+			for (int i = 0; i < uv.size(); i++) {
+				masked_uv.push_back(uv[i].x);
+				masked_uv.push_back(uv[i].y);
+			}
+			ng.valid = true;
+			masked_dirty = true;
+			stats.masked_triangles = masked_idx.size() / 3;
+		}
+	}
+	masked_geometry.insert(p_key, ng);
+	r_geometry = ng;
+	return ng.valid;
+}
+
+void RealismRT::_upload_masked() {
+	if (!masked_dirty && masked_idx_buffer.is_valid()) {
+		return;
+	}
+	RD *rd = RD::get_singleton();
+	for (RID *b : { &masked_idx_buffer, &masked_uv_buffer, &masked_record_buffer }) {
+		if (b->is_valid()) {
+			rd->free_rid(*b);
+			*b = RID();
+		}
+	}
+	// Never empty: the trace always binds them.
+	Vector<uint8_t> idx, uv, rec;
+	idx.resize(MAX(masked_idx.size(), 3u) * 4);
+	memset(idx.ptrw(), 0, idx.size());
+	if (masked_idx.size()) {
+		memcpy(idx.ptrw(), masked_idx.ptr(), masked_idx.size() * 4);
+	}
+	uv.resize(MAX(masked_uv.size(), 2u) * 4);
+	memset(uv.ptrw(), 0, uv.size());
+	if (masked_uv.size()) {
+		memcpy(uv.ptrw(), masked_uv.ptr(), masked_uv.size() * 4);
+	}
+	rec.resize(MAX(masked_records.size(), 1u) * sizeof(MaskedRecord));
+	memset(rec.ptrw(), 0, rec.size());
+	if (masked_records.size()) {
+		memcpy(rec.ptrw(), masked_records.ptr(), masked_records.size() * sizeof(MaskedRecord));
+	}
+	masked_idx_buffer = rd->storage_buffer_create(idx.size(), idx);
+	masked_uv_buffer = rd->storage_buffer_create(uv.size(), uv);
+	masked_record_buffer = rd->storage_buffer_create(rec.size(), rec);
+	masked_dirty = false;
+}
+
+RID RealismRT::_get_surface_blas(void *p_surface, uint64_t p_format, bool p_opaque, Transform3D &r_decode_xform, uint64_t &r_key) {
 	MeshStorage *ms = MeshStorage::get_singleton();
 	if (ms->mesh_surface_get_primitive(p_surface) != RSE::PRIMITIVE_TRIANGLES || (p_format & RSE::ARRAY_FLAG_USE_2D_VERTICES)) {
 		return RID();
@@ -123,6 +253,10 @@ RID RealismRT::_get_surface_blas(void *p_surface, uint64_t p_format, Transform3D
 
 	uint64_t key = _fnv64(14695981039346656037ull, &vb, sizeof(RID));
 	key = _fnv64(key, &ib, sizeof(RID));
+	r_key = key; // Geometry key (shared by the opaque and masked BLAS of a surface).
+	if (!p_opaque) {
+		key = _fnv64(key, "masked", 6);
+	}
 	BLASEntry *e = blas_cache.getptr(key);
 	if (e) {
 		if (e->blas.is_null() || RD::get_singleton()->acceleration_structure_is_valid(e->blas)) {
@@ -133,7 +267,9 @@ RID RealismRT::_get_surface_blas(void *p_surface, uint64_t p_format, Transform3D
 	}
 
 	RD::AccelerationStructureGeometry g;
-	g.flags = RD::ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT;
+	if (p_opaque) {
+		g.flags = RD::ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT; // Masked geometry reports candidate hits.
+	}
 	g.vertex_buffer = vb;
 	g.vertex_offset = 0;
 	g.vertex_stride = compressed ? 8 : 12;
@@ -166,6 +302,8 @@ void RealismRT::_update_scene() {
 	stats.instances = instances.size();
 	stats.blas_built = 0;
 	stats.skipped_surfaces = 0;
+	stats.masked_surfaces = 0;
+	stats.masked_unknown = 0;
 	stats.tlas_rebuilt = false;
 	tlas_instances.clear();
 
@@ -185,23 +323,74 @@ void RealismRT::_update_scene() {
 			if (mat.is_null()) {
 				mat = ms->mesh_surface_get_material(ri.mesh, s);
 			}
-			if (!_surface_is_opaque(mat)) {
+			MaskedRecord rec;
+			RID mask_tex;
+			SurfaceClass cls = _classify_material(mat, rec, mask_tex);
+			if (cls == SURFACE_SKIP) {
 				stats.skipped_surfaces++;
 				continue;
 			}
+			uint32_t id = OPAQUE_INSTANCE_ID;
 			Transform3D decode;
-			RID blas = _get_surface_blas(surface, ms->mesh_surface_get_format(surface), decode);
+			uint64_t gkey = 0;
+			RID blas;
+			if (cls == SURFACE_MASKED) {
+				blas = _get_surface_blas(surface, ms->mesh_surface_get_format(surface), false, decode, gkey);
+				MaskedGeometry mg;
+				if (blas.is_valid() && _get_masked_geometry(gkey, ri.mesh, s, mg)) {
+					uint64_t rkey = _fnv64(gkey, &mat, sizeof(RID));
+					uint32_t *ri_idx = masked_record_index.getptr(rkey);
+					if (ri_idx) {
+						id = *ri_idx;
+					} else {
+						rec.idx_offset = mg.idx_offset;
+						rec.uv_offset = mg.uv_offset;
+						if (mask_tex.is_valid()) {
+							uint32_t *ti = masked_texture_index.getptr(mask_tex);
+							if (ti) {
+								rec.tex_index = *ti;
+							} else if (masked_textures.size() < MAX_MASK_TEXTURES) {
+								rec.tex_index = masked_textures.size();
+								masked_texture_index.insert(mask_tex, rec.tex_index);
+								masked_textures.push_back(mask_tex);
+							} else {
+								rec.tex_index = 0; // Out of slots: the first texture stands in (logged in stats).
+								stats.masked_unknown++;
+							}
+						}
+						id = masked_records.size();
+						masked_records.push_back(rec);
+						masked_record_index.insert(rkey, id);
+						masked_dirty = true;
+					}
+					stats.masked_surfaces++;
+				} else {
+					blas = RID(); // No UVs: fall back to the opaque BLAS below.
+				}
+			} else if (cls == SURFACE_OPAQUE && mat.is_valid()) {
+				MaterialStorage::MaterialData *md = MaterialStorage::get_singleton()->material_get_data(mat, MaterialStorage::SHADER_TYPE_3D);
+				using RendererSceneRenderImplementation::SceneShaderForwardClustered;
+				if (md && static_cast<SceneShaderForwardClustered::MaterialData *>(md)->shader_data &&
+						static_cast<SceneShaderForwardClustered::MaterialData *>(md)->shader_data->uses_discard) {
+					stats.masked_unknown++;
+				}
+			}
+			if (blas.is_null()) {
+				id = OPAQUE_INSTANCE_ID;
+				blas = _get_surface_blas(surface, ms->mesh_surface_get_format(surface), true, decode, gkey);
+			}
 			if (blas.is_null()) {
 				stats.skipped_surfaces++;
 				continue;
 			}
 			RD::AccelerationStructureInstance ai;
 			ai.transform = ri.transform * decode;
-			ai.id = k;
+			ai.id = id;
 			ai.mask = 0xFF;
 			ai.blas = blas;
 			tlas_instances.push_back(ai);
 			h = _fnv64(h, &blas, sizeof(RID));
+			h = _fnv64(h, &id, sizeof(uint32_t));
 			h = _fnv64(h, &ai.transform, sizeof(Transform3D));
 		}
 	}
@@ -247,6 +436,10 @@ void RealismRT::_update_scene() {
 		realism->set_stat("rt_blas_count", stats.blas_count);
 		realism->set_stat("rt_blas_built", stats.blas_built);
 		realism->set_stat("rt_skipped_surfaces", stats.skipped_surfaces);
+		realism->set_stat("rt_masked_surfaces", stats.masked_surfaces);
+		realism->set_stat("rt_masked_unknown", stats.masked_unknown);
+		realism->set_stat("rt_masked_triangles", stats.masked_triangles);
+		realism->set_stat("rt_masked_textures", masked_textures.size());
 		realism->set_stat("rt_tlas_rebuilt", stats.tlas_rebuilt ? 1.0 : 0.0);
 		realism->set_stat("rt_scene_update_cpu_ms", stats.scene_update_usec / 1000.0);
 		realism->set_stat("rt_frames", double(stats.frames));
@@ -277,6 +470,7 @@ RID RealismRT::render_sun_shadows(const Ref<RenderSceneBuffersRD> &p_rb, RID p_d
 		return RID();
 	}
 	_ensure_buffers(p_rb);
+	_upload_masked();
 
 	RD *rd = RD::get_singleton();
 	MaterialStorage *mat_storage = MaterialStorage::get_singleton();
@@ -329,9 +523,21 @@ RID RealismRT::render_sun_shadows(const Ref<RenderSceneBuffersRD> &p_rb, RID p_d
 		RID sh = shader.version_get_shader(shader_version, MODE_TRACE);
 		RD::Uniform u_tlas(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, tlas);
 		RD::Uniform u_out(RD::UNIFORM_TYPE_IMAGE, 1, noisy);
+		RD::Uniform u_midx(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, masked_idx_buffer);
+		RD::Uniform u_muv(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, masked_uv_buffer);
+		RD::Uniform u_mrec(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, masked_record_buffer);
+		TextureStorage *ts = TextureStorage::get_singleton();
+		RID white = ts->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
+		Vector<RID> mtex;
+		for (uint32_t i = 0; i < MAX_MASK_TEXTURES; i++) {
+			RID t = i < masked_textures.size() ? ts->texture_get_rd_texture(masked_textures[i]) : RID();
+			mtex.push_back(t.is_valid() ? t : white);
+		}
+		RD::Uniform u_mtex(RD::UNIFORM_TYPE_TEXTURE, 5, mtex);
+		RD::Uniform u_msamp(RD::UNIFORM_TYPE_SAMPLER, 6, mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED));
 		rd->compute_list_bind_compute_pipeline(cl, pipelines[MODE_TRACE]);
 		rd->compute_list_bind_uniform_set(cl, set0(MODE_TRACE), 0);
-		rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_out), 1);
+		rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_out, u_midx, u_muv, u_mrec, u_mtex, u_msamp), 1);
 		rd->compute_list_set_push_constant(cl, &pc, sizeof(PushConstant));
 		rd->compute_list_dispatch_threads(cl, size.x, size.y, 1);
 		rd->compute_list_add_barrier(cl);
