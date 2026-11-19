@@ -54,6 +54,7 @@ bool RealismRT::is_supported() {
 		pipelines[i] = rd->compute_pipeline_create(s);
 	}
 	frame_ubo = rd->uniform_buffer_create(sizeof(FrameUBO));
+	probe_buffer = rd->storage_buffer_create(16);
 	print_line("Realism RT: ray-traced shadows ready (ray query).");
 	return true;
 }
@@ -71,6 +72,9 @@ RealismRT::~RealismRT() {
 	}
 	if (frame_ubo.is_valid()) {
 		rd->free_rid(frame_ubo);
+	}
+	if (probe_buffer.is_valid()) {
+		rd->free_rid(probe_buffer);
 	}
 	for (RID b : { masked_idx_buffer, masked_uv_buffer, masked_record_buffer }) {
 		if (b.is_valid()) {
@@ -306,6 +310,7 @@ void RealismRT::_update_scene() {
 	stats.masked_unknown = 0;
 	stats.tlas_rebuilt = false;
 	tlas_instances.clear();
+	tlas_instance_source.clear();
 
 	uint64_t h = 14695981039346656037ull;
 	for (uint32_t k = 0; k < instances.size(); k++) {
@@ -389,6 +394,7 @@ void RealismRT::_update_scene() {
 			ai.mask = 0xFF;
 			ai.blas = blas;
 			tlas_instances.push_back(ai);
+			tlas_instance_source.push_back((uint64_t(k) << 16) | uint64_t(s));
 			h = _fnv64(h, &blas, sizeof(RID));
 			h = _fnv64(h, &id, sizeof(uint32_t));
 			h = _fnv64(h, &ai.transform, sizeof(Transform3D));
@@ -492,11 +498,13 @@ RID RealismRT::render_sun_shadows(const Ref<RenderSceneBuffersRD> &p_rb, RID p_d
 	pc.size[1] = size.y;
 	pc.frame_index = uint32_t(frame_counter & 0xFFFF);
 	pc.spp = uint32_t(CLAMP(realism ? realism->get_param("rt_spp", 1.0f) : 1.0f, 1.0f, 64.0f));
-	pc.normal_bias = realism ? realism->get_param("rt_normal_bias", 0.02f) : 0.02f;
+	pc.normal_bias = realism ? realism->get_param("rt_normal_bias", 0.003f) : 0.003f; // 3 mm: best mean sunlit IoU over 17 regions (sweep 0.003-0.02 m)
 	pc.temporal_alpha = CLAMP(realism ? realism->get_param("rt_temporal_alpha", 0.15f) : 0.15f, 0.01f, 1.0f);
 	pc.directional_light_count = p_directional_light_count;
 	pc.fallback_tan_half = Math::tan(Math::deg_to_rad(realism ? realism->get_param("rt_sun_angle_deg", 0.6f) : 0.6f) * 0.5f);
 	pc.denoise_scale = CLAMP(realism ? realism->get_param("rt_denoise_scale", 1.0f) : 1.0f, 0.0f, 16.0f);
+	pc.probe[0] = realism ? int32_t(realism->get_param("rt_probe_x", -1.0f)) : -1;
+	pc.probe[1] = realism ? int32_t(realism->get_param("rt_probe_y", -1.0f)) : -1;
 
 	RID nearest = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 	RID linear = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
@@ -537,7 +545,8 @@ RID RealismRT::render_sun_shadows(const Ref<RenderSceneBuffersRD> &p_rb, RID p_d
 		RD::Uniform u_msamp(RD::UNIFORM_TYPE_SAMPLER, 6, mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED));
 		rd->compute_list_bind_compute_pipeline(cl, pipelines[MODE_TRACE]);
 		rd->compute_list_bind_uniform_set(cl, set0(MODE_TRACE), 0);
-		rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_out, u_midx, u_muv, u_mrec, u_mtex, u_msamp), 1);
+		RD::Uniform u_probe(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, probe_buffer);
+		rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_out, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_probe), 1);
 		rd->compute_list_set_push_constant(cl, &pc, sizeof(PushConstant));
 		rd->compute_list_dispatch_threads(cl, size.x, size.y, 1);
 		rd->compute_list_add_barrier(cl);
@@ -574,5 +583,35 @@ RID RealismRT::render_sun_shadows(const Ref<RenderSceneBuffersRD> &p_rb, RID p_d
 		}
 	}
 	rd->compute_list_end();
+
+	// Debug blocker probe: read back the probed pixel's first shadow ray (stalls; only when asked).
+	if (pc.probe[0] >= 0 && pc.probe[1] >= 0) {
+		Vector<uint8_t> d = rd->buffer_get_data(probe_buffer);
+		if (d.size() >= 16) {
+			const uint32_t *u = (const uint32_t *)d.ptr();
+			Realism *rs = Realism::get_singleton();
+			if (rs && u[3] == 1u) {
+				uint32_t inst = u[0];
+				rs->set_stat("rt_probe_t", inst == 0xFFFFFFFFu ? -1.0 : double(((const float *)u)[2]));
+				rs->set_stat("rt_probe_primitive", double(u[1]));
+				if (inst != 0xFFFFFFFFu && inst < tlas_instance_source.size()) {
+					uint32_t k = uint32_t(tlas_instance_source[inst] >> 16);
+					uint32_t surf = uint32_t(tlas_instance_source[inst] & 0xFFFF);
+					uint64_t irid = k < instances.size() ? instances[k].instance.get_id() : 0;
+					uint64_t mrid = k < instances.size() ? instances[k].mesh.get_id() : 0;
+					// RID ids are 64-bit: published as two 32-bit halves (doubles hold them exactly).
+					rs->set_stat("rt_probe_instance_rid_hi", double(irid >> 32));
+					rs->set_stat("rt_probe_instance_rid_lo", double(irid & 0xFFFFFFFFu));
+					rs->set_stat("rt_probe_mesh_rid_hi", double(mrid >> 32));
+					rs->set_stat("rt_probe_mesh_rid_lo", double(mrid & 0xFFFFFFFFu));
+					rs->set_stat("rt_probe_surface", double(surf));
+					rs->set_stat("rt_probe_masked", tlas_instances[inst].id != OPAQUE_INSTANCE_ID ? 1.0 : 0.0);
+				} else {
+					rs->set_stat("rt_probe_instance_rid_hi", -1.0);
+					rs->set_stat("rt_probe_instance_rid_lo", -1.0);
+				}
+			}
+		}
+	}
 	return den_a;
 }

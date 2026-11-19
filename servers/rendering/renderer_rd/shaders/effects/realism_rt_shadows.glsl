@@ -87,8 +87,8 @@ layout(push_constant, std430) uniform Params {
 
 	float fallback_tan_half; // used when the light's angular size is 0
 	float denoise_scale; // sigma = penumbra px * denoise_scale; 0 = no penumbra weighting
-	float pad1;
-	float pad2;
+	int probe_x; // Debug: the pixel whose first shadow ray reports its blocker (-1 = off).
+	int probe_y;
 }
 params;
 
@@ -129,6 +129,14 @@ mask_rec;
 
 layout(set = 1, binding = 5) uniform texture2D mask_textures[MAX_MASK_TEXTURES];
 layout(set = 1, binding = 6) uniform sampler mask_sampler;
+
+layout(set = 1, binding = 7, std430) restrict writeonly buffer Probe {
+	uint instance; // TLAS instance index of the blocker, 0xFFFFFFFF = lit
+	uint primitive;
+	float t;
+	uint valid;
+}
+probe;
 
 bool masked_hit_blocks(uint rec_i, uint prim, vec2 bary, bool front) {
 	MaskedRecord r = mask_rec.data[rec_i];
@@ -237,9 +245,16 @@ void main() {
 					}
 				}
 			}
-			if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+			bool blocked = rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+			if (blocked) {
 				hits++;
 				hit_t += rayQueryGetIntersectionTEXT(rq, true);
+			}
+			if (s == 0u && p.x == params.probe_x && p.y == params.probe_y) {
+				probe.instance = blocked ? uint(rayQueryGetIntersectionInstanceIdEXT(rq, true)) : 0xFFFFFFFFu;
+				probe.primitive = blocked ? uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true)) : 0u;
+				probe.t = blocked ? rayQueryGetIntersectionTEXT(rq, true) : -1.0;
+				probe.valid = 1u;
 			}
 		}
 		vis = 1.0 - float(hits) / float(spp);

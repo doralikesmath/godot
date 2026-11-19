@@ -54,7 +54,7 @@ private:
 
 		float fallback_tan_half;
 		float denoise_scale;
-		float pad[2];
+		int32_t probe[2];
 	};
 
 	struct FrameUBO {
@@ -108,6 +108,8 @@ private:
 	uint64_t tlas_hash = 0;
 	bool tlas_valid = false;
 	LocalVector<RD::AccelerationStructureInstance> tlas_instances;
+	LocalVector<uint64_t> tlas_instance_source; // (instance index << 16) | surface, per TLAS instance.
+	RID probe_buffer; // Debug blocker probe (rt_probe_x / rt_probe_y).
 
 	HashMap<uint64_t, MaskedGeometry> masked_geometry; // Key: surface vertex/index buffer hash.
 	HashMap<uint64_t, uint32_t> masked_record_index; // Key: geometry key ^ material.
