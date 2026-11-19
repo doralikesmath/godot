@@ -50,7 +50,8 @@ private:
 		uint32_t directional_light_count;
 
 		float fallback_tan_half;
-		float pad[3];
+		float denoise_scale;
+		float pad[2];
 	};
 
 	struct FrameUBO {

@@ -6,10 +6,16 @@
 
 // Realism fork: ray-traced sun shadows (UE-style shadow mask).
 //   MODE_TRACE     one or more shadow rays per pixel toward a point sampled on the sun disc
-//                  (interleaved-gradient / golden-ratio noise, rotated per frame) -> noisy visibility
+//                  (interleaved-gradient / golden-ratio noise, rotated per frame) -> noisy visibility,
+//                  plus a penumbra estimate: blocker distance * sun angular diameter, in pixels
 //   MODE_TEMPORAL  reprojects last frame's history with the previous camera, rejects disocclusions
-//                  (stored linear depth), clamps to the current 3x3 neighbourhood, blends
-//   MODE_DENOISE   edge-aware a-trous step (depth + normal weights); run with step 1, 2, 4
+//                  (stored linear depth), clamps to the current 3x3 neighbourhood, blends; keeps the
+//                  penumbra estimate and the history length
+//   MODE_DENOISE   edge-aware a-trous step (depth + normal weights) whose spatial extent follows the
+//                  penumbra (Gaussian with sigma = penumbra px): sharp contact shadows and thin light
+//                  streaks stay sharp, wide penumbras are smoothed; run with step 1, 2, 4
+// Texel layout of every intermediate (rgba16f): r visibility, g linear depth (0 = sky),
+// b penumbra width in pixels (0 = no blocker seen), a history length in frames.
 
 #ifdef MODE_TRACE
 #extension GL_EXT_ray_query : require
@@ -79,7 +85,7 @@ layout(push_constant, std430) uniform Params {
 	uint directional_light_count;
 
 	float fallback_tan_half; // used when the light's angular size is 0
-	float pad0;
+	float denoise_scale; // sigma = penumbra px * denoise_scale; 0 = no penumbra weighting
 	float pad1;
 	float pad2;
 }
@@ -87,18 +93,18 @@ params;
 
 #ifdef MODE_TRACE
 layout(set = 1, binding = 0) uniform accelerationStructureEXT tlas;
-layout(rg16f, set = 1, binding = 1) uniform restrict writeonly image2D out_visibility; // r: visibility, g: linear depth
+layout(rgba16f, set = 1, binding = 1) uniform restrict writeonly image2D out_visibility;
 #endif
 
 #ifdef MODE_TEMPORAL
-layout(set = 1, binding = 0) uniform sampler2D current_noisy; // r: visibility, g: linear depth
-layout(set = 1, binding = 1) uniform sampler2D history_prev; // r: visibility, g: linear depth
-layout(rg16f, set = 1, binding = 2) uniform restrict writeonly image2D history_out;
+layout(set = 1, binding = 0) uniform sampler2D current_noisy;
+layout(set = 1, binding = 1) uniform sampler2D history_prev;
+layout(rgba16f, set = 1, binding = 2) uniform restrict writeonly image2D history_out;
 #endif
 
 #ifdef MODE_DENOISE
-layout(set = 1, binding = 0) uniform sampler2D denoise_in; // r: visibility, g: linear depth
-layout(rg16f, set = 1, binding = 1) uniform restrict writeonly image2D denoise_out;
+layout(set = 1, binding = 0) uniform sampler2D denoise_in;
+layout(rgba16f, set = 1, binding = 1) uniform restrict writeonly image2D denoise_out;
 #endif
 
 vec3 view_from_depth(vec2 uv, float depth) {
@@ -108,6 +114,11 @@ vec3 view_from_depth(vec2 uv, float depth) {
 
 vec3 decode_normal_view(ivec2 p) {
 	return normalize(texelFetch(source_normal_roughness, p, 0).xyz * 2.0 - 1.0);
+}
+
+// World size of one pixel at linear depth z (inv_projection[1][1] = tan(fov_y / 2)).
+float pixel_footprint(float z) {
+	return 2.0 * abs(frame.inv_projection[1][1]) * z / float(params.size.y);
 }
 
 float ign(vec2 p) { // Interleaved gradient noise (Jimenez 2014): a blue-ish per-pixel pattern.
@@ -134,6 +145,7 @@ void main() {
 		}
 	}
 	float vis = 1.0;
+	float pen_px = 0.0;
 	if (!sky && sun >= 0) {
 		vec3 world_pos = (frame.cam_to_world * vec4(view_pos, 1.0)).xyz;
 		vec3 n = normalize(mat3(frame.cam_to_world) * decode_normal_view(p));
@@ -149,6 +161,7 @@ void main() {
 		// Offset along the normal (scaled with distance) and slightly toward the sun: avoids self-hits.
 		vec3 origin = world_pos + n * (params.normal_bias * (1.0 + 0.02 * lin_depth)) + L * 0.002;
 		uint hits = 0u;
+		float hit_t = 0.0;
 		uint spp = max(params.spp, 1u);
 		for (uint s = 0u; s < spp; s++) {
 			float g = float(params.frame_index * spp + s);
@@ -164,16 +177,25 @@ void main() {
 			}
 			if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
 				hits++;
+				hit_t += rayQueryGetIntersectionTEXT(rq, true);
 			}
 		}
 		vis = 1.0 - float(hits) / float(spp);
+		if (hits > 0u) {
+			// Penumbra width on the receiver ~ blocker distance * angular diameter (first hit found, so
+			// an over-estimate when several blockers overlap), in pixels at this depth.
+			float d = hit_t / float(hits);
+			pen_px = max(d * 2.0 * tan_half / pixel_footprint(lin_depth), 1e-3);
+		}
 	}
-	imageStore(out_visibility, p, vec4(vis, sky ? 0.0 : lin_depth, 0.0, 0.0));
+	imageStore(out_visibility, p, vec4(vis, sky ? 0.0 : lin_depth, pen_px, 1.0));
 #endif
 
 #ifdef MODE_TEMPORAL
-	vec2 cur = texelFetch(current_noisy, p, 0).rg;
+	vec4 cur = texelFetch(current_noisy, p, 0);
 	float result = cur.r;
+	float pen = cur.b;
+	float hist_len = 1.0;
 	if (!sky) {
 		// 3x3 neighbourhood range of the current noisy visibility (clamps stale history).
 		float mn = cur.r;
@@ -190,41 +212,50 @@ void main() {
 		vec3 prev_ndc = prev_clip.xyz / prev_clip.w;
 		vec2 prev_uv = prev_ndc.xy * 0.5 + 0.5;
 		if (all(greaterThanEqual(prev_uv, vec2(0.0))) && all(lessThanEqual(prev_uv, vec2(1.0)))) {
-			vec2 hist = textureLod(history_prev, prev_uv, 0.0).rg;
+			vec4 hist = textureLod(history_prev, prev_uv, 0.0);
 			float expected = prev_clip.w; // linear depth in the previous view (perspective w = -z_view)
 			if (hist.g > 0.0 && abs(hist.g - expected) < 0.05 * expected + 0.02) {
 				float h = clamp(hist.r, mn - 0.05, mx + 0.05);
-				result = mix(h, cur.r, params.temporal_alpha);
+				result = mix(h, cur.r, max(params.temporal_alpha, 1.0 / (hist.a + 1.0)));
+				hist_len = min(hist.a + 1.0, 64.0);
+				// Penumbra estimate: follow frames that saw a blocker, fade slowly when none does.
+				pen = cur.b > 0.0 ? (hist.b > 0.0 ? mix(hist.b, cur.b, 0.25) : cur.b) : hist.b * 0.97;
 			}
 		}
 	}
-	imageStore(history_out, p, vec4(result, sky ? 0.0 : lin_depth, 0.0, 0.0));
+	imageStore(history_out, p, vec4(result, sky ? 0.0 : lin_depth, pen, hist_len));
 #endif
 
 #ifdef MODE_DENOISE
-	vec2 c = texelFetch(denoise_in, p, 0).rg;
+	vec4 c = texelFetch(denoise_in, p, 0);
 	float out_v = c.r;
 	if (!sky) {
 		vec3 n0 = decode_normal_view(p);
+		// Young history (disocclusion) has 1-spp noise everywhere: allow a wider footprint until it settles.
+		float sigma_min = c.a < 4.0 ? 3.0 / c.a : 0.5;
 		float wsum = 0.0;
 		float vsum = 0.0;
 		const float k[3] = float[](0.375, 0.25, 0.0625); // B3 spline
 		for (int y = -2; y <= 2; y++) {
 			for (int x = -2; x <= 2; x++) {
 				ivec2 q = clamp(p + ivec2(x, y) * params.step_size, ivec2(0), params.size - 1);
-				vec2 s = texelFetch(denoise_in, q, 0).rg;
+				vec4 s = texelFetch(denoise_in, q, 0);
 				if (s.g <= 0.0) {
 					continue; // sky
 				}
 				float wd = exp(-abs(s.g - c.g) / (0.02 * c.g + 0.01));
 				float wn = pow(max(dot(n0, decode_normal_view(q)), 0.0), 32.0);
-				float w = k[abs(x)] * k[abs(y)] * wd * wn;
+				float sigma = clamp(max(c.b, s.b) * params.denoise_scale, sigma_min, 24.0);
+				float dist2 = float(x * x + y * y) * float(params.step_size * params.step_size);
+				// denoise_scale 0 = geometric weights only (the 4b8775d filter), for A/B runs.
+				float wp = (params.denoise_scale <= 0.0 || (x == 0 && y == 0)) ? 1.0 : exp(-dist2 / (2.0 * sigma * sigma));
+				float w = k[abs(x)] * k[abs(y)] * wd * wn * wp;
 				wsum += w;
 				vsum += w * s.r;
 			}
 		}
 		out_v = wsum > 1e-5 ? vsum / wsum : c.r;
 	}
-	imageStore(denoise_out, p, vec4(out_v, c.g, 0.0, 0.0));
+	imageStore(denoise_out, p, vec4(out_v, c.g, c.b, c.a));
 #endif
 }

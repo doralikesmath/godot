@@ -261,8 +261,8 @@ void RealismRT::_ensure_buffers(const Ref<RenderSceneBuffersRD> &p_rb) {
 	const Size2i size = p_rb->get_internal_size();
 	const char *names[] = { "noisy", "history_a", "history_b", "denoise_a", "denoise_b" };
 	for (const char *n : names) {
-		RID t = p_rb->create_texture(RB_SCOPE_REALISM_RT, StringName(n), RD::DATA_FORMAT_R16G16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size, 1, 1, true);
-		RD::get_singleton()->texture_clear(t, Color(0, 0, 0, 0), 0, 1, 0, 1); // depth 0 = invalid history
+		RID t = p_rb->create_texture(RB_SCOPE_REALISM_RT, StringName(n), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size, 1, 1, true);
+		RD::get_singleton()->texture_clear(t, Color(0, 0, 0, 0), 0, 1, 0, 1); // depth 0 = invalid history, length 0
 	}
 }
 
@@ -302,6 +302,7 @@ RID RealismRT::render_sun_shadows(const Ref<RenderSceneBuffersRD> &p_rb, RID p_d
 	pc.temporal_alpha = CLAMP(realism ? realism->get_param("rt_temporal_alpha", 0.15f) : 0.15f, 0.01f, 1.0f);
 	pc.directional_light_count = p_directional_light_count;
 	pc.fallback_tan_half = Math::tan(Math::deg_to_rad(realism ? realism->get_param("rt_sun_angle_deg", 0.6f) : 0.6f) * 0.5f);
+	pc.denoise_scale = CLAMP(realism ? realism->get_param("rt_denoise_scale", 1.0f) : 1.0f, 0.0f, 16.0f);
 
 	RID nearest = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 	RID linear = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
