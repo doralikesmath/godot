@@ -42,9 +42,21 @@ The stock editor and the installed export templates are never replaced.
 
 ## Patches
 
-| Area | Status | What / why |
-|---|---|---|
-| Scaffold: `Realism` singleton + `rendering/realism/*` settings + debug views | planned | Feature switches for A/B against stock (flip a flag), and buffer debug views reachable from the app |
-| Metal hardware ray queries (BLAS/TLAS, acceleration-structure uniforms, `SUPPORTS_RAY_QUERY`) | planned | The base for ray-traced shadows, reflections and GI on Apple GPUs (the UE5 analogue is the hardware RT behind Lumen) |
+| Commit | Area | Status | What, and why |
+|---|---|---|---|
+| `2a71416` | REALISM.md | done | This guide. |
+| `ca86e72` | Scaffold | done | `Realism` singleton (`servers/rendering/realism.{h,cpp}`, registered in `servers/register_server_types.cpp`): feature bits, debug view and float params, so any patched feature can be A/B'd against stock by flipping a flag. The Forward+ tonemap pass gets the debug view in its 16 spare push-constant bytes (112→128 bytes) with view 1 = grayscale (round-trip proof) and view 2 = false-color luminance. |
+| `aeb9d19` | Metal ray queries | done | `drivers/metal/*`: BLAS (triangle `MTLPrimitiveAccelerationStructureDescriptor`) and TLAS (`MTLInstanceAccelerationStructureDescriptor` with indirect 72-byte instances that reference each BLAS by `MTLResourceID`). Builds run in their own `MTLAccelerationStructureCommandEncoder`; TLAS builds `useResources` the live BLASes. All acceleration structures sit in one residency set on the main queue. Acceleration-structure uniforms work in argument buffers (`gpuResourceID`) and direct binding. `SUPPORTS_RAY_QUERY` = `supportsRaytracing` + macOS 15 + argument buffers. Ray-tracing pipelines (SBTs) stay unsupported on Metal. |
+| `86f0e9f` | RD + SPIRV-Cross | done | `RD::_tlas_build` accepts an empty hit-SBT range for ray-query-only TLAS instances. Vendored `thirdparty/spirv-cross/spirv_msl.cpp` gives `SPIRType::AccelerationStructure` a buffer-type argument slot in the argument-buffer padding lookup, so ray-query shaders translate to MSL. |
 
-The equivalence of the unpatched fork build with stock, and each patch's verification, are recorded in `docs/realism-poc/`.
+**Switches** (each defaults to off, which is stock behaviour):
+- **Project settings:** `rendering/realism/{proof_pass,rt_shadows,rt_reflections,rt_gi}` (bool), `rendering/realism/debug_view` (0 none, 1 proof grayscale, 2 false-color luminance).
+- **Environment** (overrides the settings, for test scripts): `REALISM_FEATURES=proof_pass,rt_shadows` (or a bitmask), `REALISM_DEBUG_VIEW=2`, `REALISM_PARAMS="name=value,..."`.
+- **Script:** `Engine.get_singleton("Realism")`, with `set_feature_enabled(feature, on)`, `set_debug_view(view)`, `set_param(name, value)`, `get_status()`.
+
+**Verification** (numbers in `docs/realism-poc/metrics.csv`):
+- **Unpatched fork vs stock:** 0 re-imported files; shot pixel diffs inside the stock run-to-run noise (pixels >8 levels off ≤0.18%); identical walk tests (architect 8/13, S2 12/12, S4 11/11).
+- **Ray queries:** `godot/tools/rt_query_test.gd`. On the M5 it builds 251 BLAS (416,570 triangles) + TLAS; one ray per pixel agrees with physics raycasts through the same triangles to within 1 cm on 99.92% of pixels (median 0.0007 mm).
+- **Scaffold round trip:** proof-pass and debug-view shots (see the journal).
+
+**Writing a ray-query shader:** GLSL with `#extension GL_EXT_ray_query : require`, `uniform accelerationStructureEXT tlas` bound as `RenderingDevice.UNIFORM_TYPE_ACCELERATION_STRUCTURE`, and opaque geometry (`ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT`). Leave instance `hit_sbt_range` empty. `rayQueryGetIntersectionInstanceCustomIndexEXT` returns the instance `id`.
