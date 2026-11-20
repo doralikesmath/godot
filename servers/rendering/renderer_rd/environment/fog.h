@@ -322,6 +322,9 @@ public:
 
 		RID fog_uniform_set;
 		RID copy_uniform_set;
+		// Realism fork: the shadow textures the process sets were built with (they may appear after the first frame).
+		RID bound_shadow_atlas;
+		RID bound_directional_shadow;
 
 		struct {
 			RID process_uniform_set_density;

@@ -809,6 +809,18 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 		RD::get_singleton()->compute_list_end();
 	}
 
+	// Realism fork: the shadow atlases can be created after the fog's first frame (a directional shadow map that the
+	// RT sun skipped until now, a shadowed light added later). The cached sets kept the black stand-in, i.e. fog lit
+	// as if unshadowed, forever (rt_fog_shadows = 0 looked unshadowed). Rebuild them when either texture changes.
+	if (fog->bound_shadow_atlas != p_settings.shadow_atlas_depth || fog->bound_directional_shadow != p_settings.directional_shadow_depth) {
+		fog->sync_gi_dependent_sets_validity(true);
+		if (fog->copy_uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(fog->copy_uniform_set)) {
+			RD::get_singleton()->free_rid(fog->copy_uniform_set);
+		}
+		fog->copy_uniform_set = RID();
+		fog->bound_shadow_atlas = p_settings.shadow_atlas_depth;
+		fog->bound_directional_shadow = p_settings.directional_shadow_depth;
+	}
 	bool gi_dependent_sets_valid = fog->sync_gi_dependent_sets_validity();
 	if (!fog->copy_uniform_set.is_null() && !RD::get_singleton()->uniform_set_is_valid(fog->copy_uniform_set)) {
 		fog->copy_uniform_set = RID();
