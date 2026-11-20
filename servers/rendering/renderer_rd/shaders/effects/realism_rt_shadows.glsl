@@ -10,7 +10,10 @@
 //                  plus a penumbra estimate: blocker distance * sun angular diameter, in pixels
 //   MODE_TEMPORAL  reprojects last frame's history with the previous camera, rejects disocclusions
 //                  (stored linear depth), clamps to the current 3x3 neighbourhood, blends; keeps the
-//                  penumbra estimate and the history length
+//                  penumbra estimate and the history length; with trace_div 2 it first upsamples the
+//                  half-resolution trace (bilinear x depth weights over the 4 nearest traced pixels)
+//                  With rt_trace_scale < 1 (trace_div 2) it traces one pixel per 2x2 block, rotated over the
+//                  block every frame, into the top-left trace_size region of the noisy image.
 //   MODE_DENOISE   edge-aware a-trous step (depth + normal weights) whose spatial extent follows the
 //                  penumbra (Gaussian with sigma = penumbra px): sharp contact shadows and thin light
 //                  streaks stay sharp, wide penumbras are smoothed; run with step 1, 2, 4
@@ -89,6 +92,10 @@ layout(push_constant, std430) uniform Params {
 	float denoise_scale; // sigma = penumbra px * denoise_scale; 0 = no penumbra weighting
 	int probe_x; // Debug: the pixel whose first shadow ray reports its blocker (-1 = off).
 	int probe_y;
+
+	ivec2 trace_size; // trace resolution: ceil(size / trace_div)
+	int trace_div; // 1 = full-resolution trace; 2 = one traced pixel per 2x2 block (rt_trace_scale <= 0.75)
+	uint pad0;
 }
 params;
 
@@ -183,12 +190,64 @@ float pixel_footprint(float z) {
 	return 2.0 * abs(frame.inv_projection[1][1]) * z / float(params.size.y);
 }
 
+// Which pixel of its 2x2 block a trace thread covers this frame (all 4 over 4 frames).
+ivec2 trace_jitter() {
+	if (params.trace_div <= 1) {
+		return ivec2(0);
+	}
+	const ivec2 j[4] = ivec2[](ivec2(0, 0), ivec2(1, 1), ivec2(1, 0), ivec2(0, 1));
+	return j[params.frame_index & 3u];
+}
+
+#ifdef MODE_TEMPORAL
+// This frame's noisy visibility at full-resolution pixel p. With a reduced-resolution trace: bilinear weights over
+// the 4 nearest traced pixels, times a depth-similarity weight (no shadow bleeding across depth edges); if none
+// matches, the closest in depth.
+vec4 current_at(ivec2 p, float z) {
+	if (params.trace_div <= 1) {
+		return texelFetch(current_noisy, p, 0);
+	}
+	vec2 f = vec2(p - trace_jitter()) / float(params.trace_div);
+	ivec2 b = ivec2(floor(f));
+	vec2 w = f - vec2(b);
+	vec4 acc = vec4(0.0);
+	float wsum = 0.0;
+	vec4 best = vec4(1.0, z, 0.0, 1.0); // nothing traced nearby: lit, no penumbra
+	float best_dz = 1e30;
+	for (int y = 0; y <= 1; y++) {
+		for (int x = 0; x <= 1; x++) {
+			vec4 s = texelFetch(current_noisy, clamp(b + ivec2(x, y), ivec2(0), params.trace_size - 1), 0);
+			if (s.g <= 0.0) {
+				continue; // sky sample
+			}
+			float dz = abs(s.g - z);
+			float wb = (x == 0 ? 1.0 - w.x : w.x) * (y == 0 ? 1.0 - w.y : w.y);
+			float ww = (wb + 1e-3) * exp(-dz / (0.02 * z + 0.01));
+			acc += s * ww;
+			wsum += ww;
+			if (dz < best_dz) {
+				best_dz = dz;
+				best = s;
+			}
+		}
+	}
+	return wsum > 1e-4 ? acc / wsum : best;
+}
+#endif
+
 float ign(vec2 p) { // Interleaved gradient noise (Jimenez 2014): a blue-ish per-pixel pattern.
 	return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
 }
 
 void main() {
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+#ifdef MODE_TRACE
+	ivec2 tp = p; // trace texel
+	if (any(greaterThanEqual(tp, params.trace_size))) {
+		return;
+	}
+	p = min(tp * params.trace_div + trace_jitter(), params.size - 1); // full-resolution pixel it traces
+#endif
 	if (any(greaterThanEqual(p, params.size))) {
 		return;
 	}
@@ -265,11 +324,11 @@ void main() {
 			pen_px = max(d * 2.0 * tan_half / pixel_footprint(lin_depth), 1e-3);
 		}
 	}
-	imageStore(out_visibility, p, vec4(vis, sky ? 0.0 : lin_depth, pen_px, 1.0));
+	imageStore(out_visibility, tp, vec4(vis, sky ? 0.0 : lin_depth, pen_px, 1.0));
 #endif
 
 #ifdef MODE_TEMPORAL
-	vec4 cur = texelFetch(current_noisy, p, 0);
+	vec4 cur = current_at(p, lin_depth);
 	float result = cur.r;
 	float pen = cur.b;
 	float hist_len = 1.0;
@@ -277,11 +336,25 @@ void main() {
 		// 3x3 neighbourhood range of the current noisy visibility (clamps stale history).
 		float mn = cur.r;
 		float mx = cur.r;
-		for (int y = -1; y <= 1; y++) {
-			for (int x = -1; x <= 1; x++) {
-				float v = texelFetch(current_noisy, clamp(p + ivec2(x, y), ivec2(0), params.size - 1), 0).r;
-				mn = min(mn, v);
-				mx = max(mx, v);
+		if (params.trace_div <= 1) {
+			for (int y = -1; y <= 1; y++) {
+				for (int x = -1; x <= 1; x++) {
+					float v = texelFetch(current_noisy, clamp(p + ivec2(x, y), ivec2(0), params.size - 1), 0).r;
+					mn = min(mn, v);
+					mx = max(mx, v);
+				}
+			}
+		} else {
+			// Reduced-resolution trace: the 3x3 traced texels around this pixel, at a similar depth.
+			ivec2 b = ivec2(floor(vec2(p - trace_jitter()) / float(params.trace_div) + 0.5));
+			for (int y = -1; y <= 1; y++) {
+				for (int x = -1; x <= 1; x++) {
+					vec4 sv = texelFetch(current_noisy, clamp(b + ivec2(x, y), ivec2(0), params.trace_size - 1), 0);
+					if (sv.g > 0.0 && abs(sv.g - lin_depth) < 0.05 * lin_depth + 0.05) {
+						mn = min(mn, sv.r);
+						mx = max(mx, sv.r);
+					}
+				}
 			}
 		}
 		vec3 world_pos = (frame.cam_to_world * vec4(view_pos, 1.0)).xyz;

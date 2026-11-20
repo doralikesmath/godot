@@ -65,6 +65,10 @@ private:
 		float fallback_tan_half;
 		float denoise_scale;
 		int32_t probe[2];
+
+		int32_t trace_size[2]; // ceil(size / trace_div)
+		int32_t trace_div; // 1 = full-resolution trace, 2 = one traced pixel per 2x2 block (rt_trace_scale)
+		uint32_t pad0;
 	};
 
 	struct FrameUBO {

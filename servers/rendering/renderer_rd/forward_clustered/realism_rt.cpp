@@ -15,6 +15,7 @@
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_globals.h"
+#include "servers/rendering/storage/utilities.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 
 using namespace RendererRD;
@@ -630,6 +631,15 @@ RID RealismRT::render_sun_shadows(const Ref<RenderSceneBuffersRD> &p_rb, RID p_d
 	pc.denoise_scale = CLAMP(realism ? realism->get_param("rt_denoise_scale", 1.0f) : 1.0f, 0.0f, 16.0f);
 	pc.probe[0] = realism ? int32_t(realism->get_param("rt_probe_x", -1.0f)) : -1;
 	pc.probe[1] = realism ? int32_t(realism->get_param("rt_probe_y", -1.0f)) : -1;
+	// Mobile budget: rt_trace_scale <= 0.75 traces one pixel per 2x2 block (rotated every frame) and the temporal
+	// pass upsamples it with depth weights; 1.0 (default) is the full-resolution trace.
+	pc.trace_div = (realism ? realism->get_param("rt_trace_scale", 1.0f) : 1.0f) <= 0.75f ? 2 : 1;
+	pc.trace_size[0] = (size.x + pc.trace_div - 1) / pc.trace_div;
+	pc.trace_size[1] = (size.y + pc.trace_div - 1) / pc.trace_div;
+	if (Realism *rs = Realism::get_singleton()) {
+		rs->set_stat("rt_trace_width", pc.trace_size[0]);
+		rs->set_stat("rt_trace_height", pc.trace_size[1]);
+	}
 
 	RID nearest = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 	RID linear = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
@@ -649,6 +659,10 @@ RID RealismRT::render_sun_shadows(const Ref<RenderSceneBuffersRD> &p_rb, RID p_d
 		return cache->get_cache(shader.version_get_shader(shader_version, p_mode), 0, u_depth, u_nr, u_frame, u_lights);
 	};
 
+	// Sub-pass timestamps (the frame profile's "Realism RT Shadows" marker, set by the caller, also covers the scene
+	// update and TLAS build above): trace, temporal, denoise. Separate compute lists, since RD can't capture a
+	// timestamp inside one; the render graph keeps the barriers between them.
+	RENDER_TIMESTAMP("Realism RT Shadows Trace");
 	RD::ComputeListID cl = rd->compute_list_begin();
 
 	// 1. Trace.
@@ -666,9 +680,12 @@ RID RealismRT::render_sun_shadows(const Ref<RenderSceneBuffersRD> &p_rb, RID p_d
 		RD::Uniform u_probe(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, probe_buffer);
 		rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_out, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_probe), 1);
 		rd->compute_list_set_push_constant(cl, &pc, sizeof(PushConstant));
-		rd->compute_list_dispatch_threads(cl, size.x, size.y, 1);
+		rd->compute_list_dispatch_threads(cl, pc.trace_size[0], pc.trace_size[1], 1);
 		rd->compute_list_add_barrier(cl);
 	}
+	rd->compute_list_end();
+	RENDER_TIMESTAMP("Realism RT Shadows Temporal");
+	cl = rd->compute_list_begin();
 	// 2. Temporal accumulation.
 	{
 		RID sh = shader.version_get_shader(shader_version, MODE_TEMPORAL);
@@ -682,6 +699,9 @@ RID RealismRT::render_sun_shadows(const Ref<RenderSceneBuffersRD> &p_rb, RID p_d
 		rd->compute_list_dispatch_threads(cl, size.x, size.y, 1);
 		rd->compute_list_add_barrier(cl);
 	}
+	rd->compute_list_end();
+	RENDER_TIMESTAMP("Realism RT Shadows Denoise");
+	cl = rd->compute_list_begin();
 	// 3. Edge-aware a-trous denoise: steps 1, 2, 4 (hist_cur -> den_a -> den_b -> den_a).
 	{
 		RID sh = shader.version_get_shader(shader_version, MODE_DENOISE);
