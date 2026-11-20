@@ -336,6 +336,26 @@ void ShaderRD::_build_variant_code(StringBuilder &builder, uint32_t p_variant, c
 	}
 }
 
+// Realism fork (Q3 stage 2, Vulkan validation): REALISM_DUMP_SHADER_DIR=<dir> writes the final GLSL of every stage of
+// shaders compiled with the REALISM_RAY_QUERY general define, and skips their cache so they are actually compiled.
+// The dumps are validated offline for Vulkan (glslc + spirv-val + re-spirv), since the Mac has no Vulkan ray queries.
+static String _realism_dump_dir() {
+	static String dir;
+	static bool checked = false;
+	if (!checked) {
+		checked = true;
+		if (OS::get_singleton() && OS::get_singleton()->has_environment("REALISM_DUMP_SHADER_DIR")) {
+			dir = OS::get_singleton()->get_environment("REALISM_DUMP_SHADER_DIR");
+			DirAccess::make_dir_recursive_absolute(dir);
+		}
+	}
+	return dir;
+}
+
+static bool _realism_is_ray_query_shader(const CharString &p_general_defines) {
+	return p_general_defines.length() && strstr(p_general_defines.get_data(), "REALISM_RAY_QUERY") != nullptr;
+}
+
 Vector<String> ShaderRD::_build_variant_stage_sources(uint32_t p_variant, CompileData p_data) {
 	if (!variants_enabled[p_variant]) {
 		return Vector<String>(); // Variant is disabled, return.
@@ -403,6 +423,19 @@ Vector<String> ShaderRD::_build_variant_stage_sources(uint32_t p_variant, Compil
 				fragment = fragment.replace_first("#version 450", "#version 460");
 			}
 			stage_sources.write[RD::SHADER_STAGE_FRAGMENT] = fragment;
+		}
+	}
+
+	if (_realism_is_ray_query_shader(general_defines) && !_realism_dump_dir().is_empty()) {
+		for (int i = 0; i < RD::SHADER_STAGE_MAX; i++) {
+			if (stage_sources[i].is_empty()) {
+				continue;
+			}
+			const String path = _realism_dump_dir().path_join(vformat("%s_v%d_%s.glsl", String(name).validate_filename(), p_variant, String(RD::SHADER_STAGE_NAMES[i]).to_lower()));
+			Ref<FileAccess> f = FileAccess::open(path, FileAccess::WRITE);
+			if (f.is_valid()) {
+				f->store_string(stage_sources[i]);
+			}
 		}
 	}
 
@@ -618,6 +651,9 @@ String ShaderRD::_get_cache_file_path(Version *p_version, int p_group, const Str
 }
 
 bool ShaderRD::_load_from_cache(Version *p_version, int p_group) {
+	if (_realism_is_ray_query_shader(general_defines) && !_realism_dump_dir().is_empty()) {
+		return false; // Realism fork: compile (and dump) instead of loading, see _realism_dump_dir().
+	}
 	String api_safe_name = String(RD::get_singleton()->get_device_api_name()).validate_filename().to_lower();
 	Ref<FileAccess> f;
 	if (shader_cache_user_dir_valid) {
