@@ -72,9 +72,15 @@ RealismRT::~RealismRT() {
 		}
 	}
 	blas_cache.clear();
-	if (tlas.is_valid() && rd->acceleration_structure_is_valid(tlas)) {
+	if (tlas_ring.is_empty() && tlas.is_valid() && rd->acceleration_structure_is_valid(tlas)) {
 		rd->free_rid(tlas);
 	}
+	for (TLASSlot &slot : tlas_ring) {
+		if (slot.tlas.is_valid() && rd->acceleration_structure_is_valid(slot.tlas)) {
+			rd->free_rid(slot.tlas);
+		}
+	}
+	tlas_ring.clear();
 	if (frame_ubo.is_valid()) {
 		rd->free_rid(frame_ubo);
 	}
@@ -619,7 +625,55 @@ void RealismRT::_update_scene() {
 	// where the BLAS cache changed; a stale TLAS would point the GPU at freed acceleration structures.
 	const bool force_rebuild = blas_cache_changed || (tlas.is_valid() && rd->acceleration_structure_is_valid(tlas) && rd->acceleration_structure_is_invalidated(tlas));
 	blas_cache_changed = false;
-	if (h != tlas_hash || !tlas_valid || force_rebuild) {
+	const Realism *rs_ring = Realism::get_singleton();
+	const uint32_t ring = uint32_t(CLAMP(int(rs_ring ? rs_ring->get_param("rt_tlas_ring", 0.0f) : 0.0f), 0, 8));
+	if (ring >= 2 && (h != tlas_hash || !tlas_valid || force_rebuild)) {
+		// Ring mode: build into the next slot; the previous TLAS objects stay intact for frames still in flight.
+		if (tlas_ring.is_empty()) {
+			if (tlas.is_valid() && rd->acceleration_structure_is_valid(tlas)) {
+				rd->free_rid(tlas); // The single TLAS of the default mode.
+			}
+			tlas = RID();
+		}
+		if (tlas_ring.size() != ring) {
+			for (uint32_t i = ring; i < tlas_ring.size(); i++) {
+				if (tlas_ring[i].tlas.is_valid() && rd->acceleration_structure_is_valid(tlas_ring[i].tlas)) {
+					rd->free_rid(tlas_ring[i].tlas);
+				}
+			}
+			tlas_ring.resize(ring);
+			tlas_ring_index = tlas_ring_index % ring;
+		}
+		tlas_ring_index = (tlas_ring_index + 1) % ring;
+		TLASSlot &slot = tlas_ring[tlas_ring_index];
+		if (slot.tlas.is_null() || !rd->acceleration_structure_is_valid(slot.tlas) || tlas_instances.size() > slot.capacity) {
+			if (slot.tlas.is_valid() && rd->acceleration_structure_is_valid(slot.tlas)) {
+				rd->free_rid(slot.tlas);
+			}
+			slot.capacity = MAX(Math::next_power_of_2(uint32_t(tlas_instances.size())), 64u);
+			slot.tlas = rd->tlas_create(slot.capacity, RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT);
+		}
+		tlas = slot.tlas;
+		tlas_capacity = slot.capacity;
+		tlas_allow_update = false;
+		tlas_valid = false;
+		if (tlas.is_valid() && tlas_instances.size() > 0) {
+			tlas_valid = rd->tlas_build(tlas, Span<RD::AccelerationStructureInstance>(tlas_instances.ptr(), tlas_instances.size()), false) == OK;
+		}
+		tlas_refit_streak = 0;
+		tlas_topology_hash = topology;
+		tlas_hash = h;
+		stats.tlas_rebuilt = true;
+		stats.tlas_refit = false;
+	} else if (h != tlas_hash || !tlas_valid || force_rebuild) {
+		if (!tlas_ring.is_empty()) { // Back from ring mode: keep using the ring's current TLAS object as the single one.
+			for (uint32_t i = 0; i < tlas_ring.size(); i++) {
+				if (i != tlas_ring_index && tlas_ring[i].tlas.is_valid() && rd->acceleration_structure_is_valid(tlas_ring[i].tlas)) {
+					rd->free_rid(tlas_ring[i].tlas);
+				}
+			}
+			tlas_ring.clear();
+		}
 		const Realism *rs = Realism::get_singleton();
 		const bool want_refit = rs && rs->get_param("rt_tlas_refit", 0.0f) > 0.5f;
 		if (tlas.is_null() || !rd->acceleration_structure_is_valid(tlas) || tlas_instances.size() > tlas_capacity || want_refit != tlas_allow_update) {

@@ -128,6 +128,14 @@ private:
 	HashMap<uint64_t, BLASEntry> blas_cache; // Key: hash of the surface's vertex/index buffer RIDs.
 	RID tlas;
 	uint32_t tlas_capacity = 0;
+	// rt_tlas_ring = N >= 2: N TLAS objects used in turn, each rebuild going into the next one, so a frame never
+	// writes the TLAS that an earlier, still-running frame reads (refit is off in this mode).
+	struct TLASSlot {
+		RID tlas;
+		uint32_t capacity = 0;
+	};
+	LocalVector<TLASSlot> tlas_ring;
+	uint32_t tlas_ring_index = 0;
 	uint64_t tlas_hash = 0;
 	bool tlas_valid = false;
 	// Q3 #15, rt_tlas_refit: refit in place while only transforms change (same BLASes and ids), with a full rebuild at

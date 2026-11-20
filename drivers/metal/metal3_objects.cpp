@@ -245,6 +245,7 @@ void MDCommandBuffer::commit() {
 	commandBuffer->commit();
 	commandBuffer.reset();
 	state_begin = false;
+	realism_labels.clear(); // Realism fork: debug groups end with their command buffer.
 }
 
 MTL::CommandBuffer *MDCommandBuffer::command_buffer() {

@@ -638,8 +638,12 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 	u.atlas_inv_size[1] = 1.0f / float(rows * (IRRADIANCE_INTERIOR + 2));
 	u.atlas_inv_size[2] = 1.0f / float(probes_per_row * (DISTANCE_INTERIOR + 2));
 	u.atlas_inv_size[3] = 1.0f / float(rows * (DISTANCE_INTERIOR + 2));
-	u.bias[0] = _p("ddgi_normal_bias", 0.04f);
-	u.bias[1] = _p("ddgi_view_bias", 0.12f);
+	// Sampling biases (m). ddgi_normal_bias_rel / ddgi_view_bias_rel > 0 scale them with the probe spacing instead, so a
+	// coarser grid (realtime_high: 1 m) keeps the same leak protection at thin walls and corners as the tuned 0.75 m.
+	const float nb_rel = _p("ddgi_normal_bias_rel", 0.0f);
+	const float vb_rel = _p("ddgi_view_bias_rel", 0.0f);
+	u.bias[0] = nb_rel > 0.0f ? nb_rel * min_spacing : _p("ddgi_normal_bias", 0.04f);
+	u.bias[1] = vb_rel > 0.0f ? vb_rel * min_spacing : _p("ddgi_view_bias", 0.12f);
 	u.bias[2] = grid_spacing.length() * 1.5f;
 	u.bias[3] = _p("ddgi_gain", 1.0f);
 	_store_basis(Basis(q), u.ray_rotation);
