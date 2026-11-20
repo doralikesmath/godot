@@ -11,6 +11,8 @@
 //   MODE_TEMPORAL  reprojection with the surface motion, 3x3 clamp, blend.
 //   MODE_DENOISE   edge-aware a-trous step (depth + normal); the last step applies `power`.
 // Texel layout: r = AO (1 = open), g = linear depth (0 = sky).
+// Half-resolution trace (rt_ao_trace_scale <= 0.75, trace_div 2): one pixel of each 2x2 block is traced per frame
+// (rotating over 4 frames); MODE_TEMPORAL upsamples it depth-aware before the history blend.
 
 #ifdef MODE_TRACE
 #extension GL_EXT_ray_query : require
@@ -30,6 +32,7 @@ frame;
 
 layout(push_constant, std430) uniform Params {
 	ivec2 size;
+	ivec2 trace_size;
 	uint frame_index;
 	uint spp;
 	float radius;
@@ -38,8 +41,10 @@ layout(push_constant, std430) uniform Params {
 	float normal_bias;
 	float power;
 	uint last_step;
+	uint trace_div;
 	uint pad0;
 	uint pad1;
+	uint pad2;
 }
 params;
 
@@ -68,12 +73,27 @@ vec3 normal_view_at(ivec2 p) {
 	return normalize(texelFetch(source_normal_roughness, p, 0).xyz * 2.0 - 1.0);
 }
 
+ivec2 trace_jitter() {
+	if (params.trace_div <= 1u) {
+		return ivec2(0);
+	}
+	uint k = params.frame_index & 3u;
+	return ivec2(k & 1u, k >> 1u);
+}
+
 float ign(vec2 p) {
 	return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
 }
 
 void main() {
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+#ifdef MODE_TRACE
+	ivec2 tp = p;
+	if (any(greaterThanEqual(tp, params.trace_size))) {
+		return;
+	}
+	p = min(tp * int(params.trace_div) + trace_jitter(), params.size - 1);
+#endif
 	if (any(greaterThanEqual(p, params.size))) {
 		return;
 	}
@@ -85,7 +105,7 @@ void main() {
 
 #ifdef MODE_TRACE
 	if (sky) {
-		imageStore(out_ao, p, vec4(1.0, 0.0, 0.0, 1.0));
+		imageStore(out_ao, tp, vec4(1.0, 0.0, 0.0, 1.0));
 		return;
 	}
 	vec3 world_pos = (frame.cam_to_world * vec4(view_pos, 1.0)).xyz;
@@ -111,27 +131,66 @@ void main() {
 			occlusion += 1.0 - t * t; // near hits occlude fully, far ones fade out
 		}
 	}
-	imageStore(out_ao, p, vec4(1.0 - occlusion / float(spp), lin_depth, 0.0, 1.0));
+	imageStore(out_ao, tp, vec4(1.0 - occlusion / float(spp), lin_depth, 0.0, 1.0));
 #endif
 
 #ifdef MODE_TEMPORAL
-	vec4 cur = texelFetch(current_noisy, p, 0);
 	if (sky) {
 		imageStore(history_out, p, vec4(1.0, 0.0, 0.0, 1.0));
 		return;
 	}
-	float mn = cur.r;
-	float mx = cur.r;
-	for (int y = -1; y <= 1; y++) {
-		for (int x = -1; x <= 1; x++) {
-			vec4 s = texelFetch(current_noisy, clamp(p + ivec2(x, y), ivec2(0), params.size - 1), 0);
-			if (s.g > 0.0 && abs(s.g - lin_depth) < 0.05 * lin_depth + 0.02) {
-				mn = min(mn, s.r);
-				mx = max(mx, s.r);
+	float cur;
+	float mn;
+	float mx;
+	if (params.trace_div <= 1u) {
+		cur = texelFetch(current_noisy, p, 0).r;
+		mn = cur;
+		mx = cur;
+		for (int y = -1; y <= 1; y++) {
+			for (int x = -1; x <= 1; x++) {
+				vec4 s = texelFetch(current_noisy, clamp(p + ivec2(x, y), ivec2(0), params.size - 1), 0);
+				if (s.g > 0.0 && abs(s.g - lin_depth) < 0.05 * lin_depth + 0.02) {
+					mn = min(mn, s.r);
+					mx = max(mx, s.r);
+				}
 			}
 		}
+	} else {
+		// Half-resolution trace: depth-aware bilinear over the 2x2 nearest traced texels; the 4x4 ring feeds the clamp.
+		vec2 f = vec2(p - trace_jitter()) / float(params.trace_div);
+		ivec2 b = ivec2(floor(f));
+		vec2 w = f - vec2(b);
+		float acc = 0.0;
+		float wsum = 0.0;
+		mn = 1e9;
+		mx = -1e9;
+		for (int y = -1; y <= 2; y++) {
+			for (int x = -1; x <= 2; x++) {
+				vec4 s = texelFetch(current_noisy, clamp(b + ivec2(x, y), ivec2(0), params.trace_size - 1), 0);
+				if (s.g <= 0.0) {
+					continue;
+				}
+				float dw = exp(-abs(s.g - lin_depth) / (0.02 * lin_depth + 0.01));
+				if (dw > 0.1) {
+					mn = min(mn, s.r);
+					mx = max(mx, s.r);
+				}
+				if (x < 0 || y < 0 || x > 1 || y > 1) {
+					continue;
+				}
+				float wb = (x == 0 ? 1.0 - w.x : w.x) * (y == 0 ? 1.0 - w.y : w.y);
+				float ww = (wb + 1e-3) * dw;
+				acc += s.r * ww;
+				wsum += ww;
+			}
+		}
+		cur = wsum > 1e-4 ? acc / wsum : 1.0;
+		if (mn > mx) {
+			mn = cur;
+			mx = cur;
+		}
 	}
-	float result = cur.r;
+	float result = cur;
 	vec3 world_pos = (frame.cam_to_world * vec4(view_pos, 1.0)).xyz;
 	vec4 pc = frame.prev_world_to_clip * vec4(world_pos, 1.0);
 	if (pc.w > 0.0) {
@@ -139,7 +198,7 @@ void main() {
 		if (all(greaterThanEqual(puv, vec2(0.0))) && all(lessThanEqual(puv, vec2(1.0)))) {
 			vec4 hist = textureLod(history_prev, puv, 0.0);
 			if (hist.g > 0.0 && abs(hist.g - pc.w) < 0.05 * pc.w + 0.02) {
-				result = mix(clamp(hist.r, mn, mx), cur.r, params.temporal_alpha);
+				result = mix(clamp(hist.r, mn, mx), cur, params.temporal_alpha);
 			}
 		}
 	}

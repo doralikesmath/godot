@@ -886,6 +886,25 @@ void main() {
 #if defined(REALISM_RAY_QUERY) && !defined(MODE_RENDER_SDF)
 #extension GL_EXT_ray_query : enable
 layout(set = 1, binding = 42) uniform accelerationStructureEXT realism_tlas;
+// Hit data for reflection rays of transparent surfaces (the GI records: albedo, normal matrix, triangle normals).
+struct RealismGIRecord {
+	vec3 albedo;
+	uint tri_offset;
+	vec3 nx;
+	uint flags;
+	vec3 ny;
+	float pad0;
+	vec3 nz;
+	float pad1;
+};
+layout(set = 1, binding = 45, std430) restrict readonly buffer RealismGIRecords {
+	RealismGIRecord data[];
+}
+realism_gi_records;
+layout(set = 1, binding = 46, std430) restrict readonly buffer RealismTriNormals {
+	uint data[];
+}
+realism_tri_normals;
 #endif
 
 /* Varyings */
@@ -1118,6 +1137,61 @@ float realism_rt_sun_visibility(vec3 p_world_pos, vec3 p_light_dir_world, float 
 	while (rayQueryProceedEXT(rq)) {
 	}
 	return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
+}
+
+// Realism fork: one mirror-direction reflection ray for transparent surfaces (glass), lit at the hit like the
+// RT reflection pass: albedo x (directional lights with a shadow ray + the DDGI volume when it runs); misses
+// read the sky radiance. Opaque traversal (masked geometry blocks). World-space ray, view-space sky lookup.
+vec3 realism_rt_glass_reflection(vec3 p_world_pos, vec3 p_world_dir, vec3 p_view_dir, float p_roughness, mat3 p_view_to_world) {
+	rayQueryEXT rq;
+	rayQueryInitializeEXT(rq, realism_tlas, gl_RayFlagsOpaqueEXT, 0xFF, p_world_pos + p_world_dir * 0.002, 0.001, p_world_dir, 200.0);
+	while (rayQueryProceedEXT(rq)) {
+	}
+	if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+		vec3 ref_vec = scene_data_block.data.radiance_inverse_xform * p_view_dir;
+		vec2 ref_uv = vec3_to_oct_with_border(ref_vec, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
+#ifdef USE_RADIANCE_OCTMAP_ARRAY
+		vec3 sky = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ref_uv, floor(sqrt(p_roughness) * MAX_ROUGHNESS_LOD)), 0.0).rgb;
+#else
+		vec3 sky = textureLod(sampler2D(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), ref_uv, sqrt(p_roughness) * MAX_ROUGHNESS_LOD).rgb;
+#endif
+		return sky * scene_data_block.data.IBL_exposure_normalization;
+	}
+	float t = rayQueryGetIntersectionTEXT(rq, true);
+	RealismGIRecord rec = realism_gi_records.data[uint(rayQueryGetIntersectionInstanceIdEXT(rq, true))];
+	uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+	vec3 hn = -p_world_dir;
+	if (rec.tri_offset != 0xFFFFFFFFu) {
+		vec3 no = oct_to_vec3(unpackSnorm2x16(realism_tri_normals.data[rec.tri_offset + prim]));
+		hn = normalize(vec3(dot(rec.nx, no), dot(rec.ny, no), dot(rec.nz, no)));
+	}
+	if (dot(hn, p_world_dir) > 0.0) {
+		hn = -hn;
+	}
+	vec3 hit = p_world_pos + p_world_dir * t;
+	vec3 light = vec3(0.0);
+	for (uint i = 0u; i < min(scene_data_block.data.directional_light_count, uint(MAX_DIRECTIONAL_LIGHT_DATA_STRUCTS)); i++) {
+		vec3 L = normalize(p_view_to_world * directional_lights.data[i].direction);
+		float ndl = dot(hn, L);
+		if (ndl <= 0.0) {
+			continue;
+		}
+		float vis = 1.0;
+		if (directional_lights.data[i].shadow_opacity > 0.001) {
+			rayQueryEXT sq;
+			rayQueryInitializeEXT(sq, realism_tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT | gl_RayFlagsOpaqueEXT, 0xFF, hit + hn * 0.01, 0.0005, L, 2000.0);
+			while (rayQueryProceedEXT(sq)) {
+			}
+			vis = rayQueryGetIntersectionTypeEXT(sq, true) != gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 - directional_lights.data[i].shadow_opacity : 1.0;
+		}
+		light += directional_lights.data[i].color * directional_lights.data[i].energy * (ndl * vis / M_PI);
+	}
+	if (bool(scene_data_block.data.flags & SCENE_DATA_FLAGS_REALISM_DDGI)) {
+		light += ddgi_sample_irradiance(hit, hn, -p_world_dir).rgb * ddgi.bias.w;
+	} else {
+		light += scene_data_block.data.ambient_light_color_energy.rgb;
+	}
+	return rec.albedo * light;
 }
 #endif
 
@@ -2289,6 +2363,14 @@ void fragment_shader(in SceneData scene_data) {
 			vec4 rtr = texelFetch(sampler2D(realism_rt_reflection, SAMPLER_NEAREST_CLAMP), ivec2(gl_FragCoord.xy), 0);
 			indirect_specular_light = mix(indirect_specular_light, rtr.rgb, rtr.a);
 		}
+#ifdef REALISM_RAY_QUERY
+		// Realism fork: transparent surfaces (glass) trace their own mirror reflection (no screen buffer to use).
+		if (bool(scene_data.flags & SCENE_DATA_FLAGS_REALISM_RT_GLASS_REFLECTIONS) && roughness < 0.5) {
+			vec3 glass_ref_view = normalize(reflect(-view, normal));
+			vec3 glass_rt = realism_rt_glass_reflection((inv_view_matrix * vec4(vertex, 1.0)).xyz, normalize(mat3(inv_view_matrix) * glass_ref_view), glass_ref_view, roughness, mat3(inv_view_matrix));
+			indirect_specular_light = mix(glass_rt, indirect_specular_light, smoothstep(0.3, 0.5, roughness));
+		}
+#endif
 	}
 #endif // AMBIENT_LIGHT_DISABLED
 

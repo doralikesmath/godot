@@ -16,6 +16,7 @@ struct DDGIParamsData {
 	vec4 trace; // x: hysteresis, y: bounce gain, z: shadow-ray normal bias, w: max trace distance
 	vec4 relocate; // x: min front-face distance, y: backface fraction threshold, z: change threshold, w: brightness clamp
 	uvec4 misc; // x: directional light count, y: fixed rays, z: frames since reset, w: flags
+	vec4 ambient; // rgb: miss radiance when there is no sky (the environment's ambient colour x energy)
 };
 
 #define DDGI_FLAG_RELOCATE 1u

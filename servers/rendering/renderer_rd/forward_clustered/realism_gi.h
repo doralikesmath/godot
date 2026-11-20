@@ -38,6 +38,7 @@ public:
 		float trace[4];
 		float relocate[4];
 		uint32_t misc[4];
+		float ambient[4];
 	};
 
 	struct FrameInputs {
@@ -48,6 +49,7 @@ public:
 		float ibl_exposure = 1.0; // As the scene shader's IBL_exposure_normalization.
 		uint32_t directional_light_count = 0;
 		Transform3D cam_transform; // The directional light buffer is in this camera's view space.
+		Color ambient_color; // Linear ambient colour x energy: the miss radiance when there is no sky.
 	};
 
 	struct Stats {
@@ -185,6 +187,7 @@ private:
 		float sky_xform[16];
 		float sky[4];
 		float misc[4];
+		float ambient[4];
 	};
 	RealismRtReflectionsShaderRD refl_shader;
 	RID refl_version;
@@ -197,6 +200,7 @@ private:
 	// Short-range RT AO (rt_ao).
 	struct AOPushConstant {
 		int32_t size[2];
+		int32_t trace_size[2];
 		uint32_t frame_index;
 		uint32_t spp;
 		float radius;
@@ -205,8 +209,10 @@ private:
 		float normal_bias;
 		float power;
 		uint32_t last_step;
-		uint32_t pad[2];
+		uint32_t trace_div; // 2 = half-resolution trace (rt_ao_trace_scale <= 0.75).
+		uint32_t pad[3];
 	};
+	static_assert(sizeof(AOPushConstant) == 64);
 	struct AOFrameUBO {
 		float inv_projection[16];
 		float cam_to_world[16];
@@ -252,6 +258,9 @@ public:
 	RID get_distance_atlas() const { return distance_atlas; }
 	RID get_probe_data() const { return probe_data; }
 	RID get_params_ubo() const { return params_ubo; }
+	RID get_records_buffer() const { return records_buffer; } // per TLAS instance (valid once a GI or reflection pass ran)
+	RID get_normals_buffer() const { return normals_buffer; }
+	bool has_records() const { return !records.is_empty(); }
 	const Stats &get_stats() const { return stats; }
 
 	RealismGI() {}

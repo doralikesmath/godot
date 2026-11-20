@@ -2318,6 +2318,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		gi_in.directional_light_count = p_render_data->directional_light_count;
 		gi_in.cam_transform = p_render_data->scene_data->cam_transform;
 		if (p_render_data->environment.is_valid()) {
+			const Color ac = environment_get_ambient_light(p_render_data->environment).srgb_to_linear();
+			const float ae = environment_get_ambient_light_energy(p_render_data->environment);
+			gi_in.ambient_color = Color(ac.r * ae, ac.g * ae, ac.b * ae);
 			RID sky_rid = environment_get_sky(p_render_data->environment);
 			if (sky_rid.is_valid() && radiance_texture.is_valid()) {
 				gi_in.radiance_texture = radiance_texture;
@@ -2618,7 +2621,14 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	RD::get_singleton()->draw_command_begin_label("Render 3D Transparent Pass");
 
-	p_render_data->scene_data->realism_flags = realism_dir_shadow_skipped ? RenderSceneDataRD::REALISM_FLAG_RT_ALPHA_SHADOW : 0; // Realism fork: ray-queried sun.
+	// Realism fork: non-opaque passes ray-query the sun (shadow map skipped), sample the DDGI volume, and trace the
+	// reflection of transparent surfaces: with rt_reflections, or alone with rt_glass_reflections = 1 (needs the hit
+	// records, which rt_gi or rt_reflections build).
+	const Realism *realism_params = Realism::get_singleton();
+	const bool realism_glass_refl = (realism_rt_refl || (!is_reflection_probe && realism_params != nullptr && realism_params->get_param("rt_glass_reflections", 0.0f) > 0.5f)) &&
+			realism_scene_rq && realism_gi != nullptr && realism_gi->has_records() && realism_rt != nullptr && realism_rt->get_tlas().is_valid();
+	p_render_data->scene_data->realism_flags = (realism_dir_shadow_skipped ? RenderSceneDataRD::REALISM_FLAG_RT_ALPHA_SHADOW : 0) | (realism_gi_ready ? RenderSceneDataRD::REALISM_FLAG_DDGI : 0) |
+			(realism_glass_refl ? RenderSceneDataRD::REALISM_FLAG_RT_GLASS_REFLECTIONS : 0);
 	uint32_t transparent_pass_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, false);
 	p_render_data->scene_data->realism_flags = 0;
 
@@ -4024,6 +4034,24 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		u.uniform_type = RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE;
 		u.append_id(_realism_tlas_binding());
 		uniforms.push_back(u);
+		// GI hit records + triangle normals for transparent-surface reflection rays.
+		if (realism_dummy_ssbo.is_null()) {
+			Vector<uint8_t> z;
+			z.resize(64);
+			memset(z.ptrw(), 0xFF, z.size()); // tri_offset 0xFFFFFFFF: no normals
+			realism_dummy_ssbo = RD::get_singleton()->storage_buffer_create(z.size(), z);
+		}
+		const bool recs = realism_gi != nullptr && realism_gi->has_records();
+		RD::Uniform ur;
+		ur.binding = 45;
+		ur.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+		ur.append_id(recs ? realism_gi->get_records_buffer() : realism_dummy_ssbo);
+		uniforms.push_back(ur);
+		RD::Uniform un;
+		un.binding = 46;
+		un.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+		un.append_id(recs ? realism_gi->get_normals_buffer() : realism_dummy_ssbo);
+		uniforms.push_back(un);
 	}
 
 	return UniformSetCacheRD::get_singleton()->get_cache_vec(scene_shader.default_shader_rd, RENDER_PASS_UNIFORM_SET, uniforms);
@@ -5533,7 +5561,7 @@ RenderForwardClustered::~RenderForwardClustered() {
 	if (realism_gi_dummy_ubo.is_valid()) {
 		RD::get_singleton()->free_rid(realism_gi_dummy_ubo);
 	}
-	for (RID r : { realism_dummy_tlas, realism_dummy_blas, realism_dummy_vb }) {
+	for (RID r : { realism_dummy_tlas, realism_dummy_blas, realism_dummy_vb, realism_dummy_ssbo }) {
 		if (r.is_valid()) {
 			RD::get_singleton()->free_rid(r);
 		}

@@ -156,6 +156,13 @@ void RealismGI::_update_grid(RealismRT *p_rt) {
 		}
 		mn = scene_bounds.position;
 		mx = scene_bounds.get_end();
+		// Snap the auto-fit box outward to the spacing: an object moving near the edge (a TLAS change) only moves
+		// the volume when it crosses a whole cell, not every frame.
+		const float snap = MAX(_p("ddgi_spacing", 0.75f), 0.1f);
+		for (int a = 0; a < 3; a++) {
+			mn[a] = Math::floor(mn[a] / snap) * snap;
+			mx[a] = Math::ceil(mx[a] / snap) * snap;
+		}
 	}
 	float sp = MAX(_p("ddgi_spacing", 0.75f), 0.1f);
 	Vector3 spacing(sp, MAX(_p("ddgi_spacing_y", sp), 0.1f), sp);
@@ -282,6 +289,15 @@ Color RealismGI::_texture_mean(RID p_texture) {
 }
 
 RealismGI::MaterialInfo RealismGI::_material_info(RID p_material) {
+	// Diffuse albedo seen by GI / reflection rays, from the material's parameters (no knowledge of particular
+	// shaders). In order:
+	//  1. an explicit `realism_gi_albedo` param (Color or vec3, linear unless the uniform is source_color), which
+	//     any material or app can set (RenderingServer.material_set_param) for shaders the rules below can't read;
+	//  2. StandardMaterial3D / ORMMaterial3D: albedo x mean(texture_albedo) x (1 - metallic);
+	//  3. any other shader: the first colour among albedo / albedo_color / base_color / color / tint (white if none)
+	//     x the mean of the first texture among texture_albedo / albedo_texture / albedo_tex / base_color_texture /
+	//     main_texture (white if none) x albedo_multiplier / albedo_mul (1);
+	//  4. otherwise grey 0.5 (counted in gi_materials_unknown).
 	if (const MaterialInfo *mi = material_info.getptr(p_material)) {
 		return *mi;
 	}
@@ -302,11 +318,12 @@ RealismGI::MaterialInfo RealismGI::_material_info(RID p_material) {
 		auto has = [&](const char *p_name) { return sd->uniforms.has(StringName(p_name)); };
 		auto param = [&](const char *p_name) -> Variant {
 			Variant v = mst->material_get_param(p_material, StringName(p_name));
-			return v.get_type() == Variant::NIL ? sd->get_default_parameter(StringName(p_name)) : v;
+			return v.get_type() == Variant::NIL && sd->uniforms.has(StringName(p_name)) ? sd->get_default_parameter(StringName(p_name)) : v;
 		};
-		auto color = [&](const char *p_name, const Color &p_default) -> Color {
+		auto color = [&](const char *p_name, bool &r_found) -> Color {
 			Variant v = param(p_name);
-			Color c = p_default;
+			Color c(1, 1, 1);
+			r_found = true;
 			switch (v.get_type()) {
 				case Variant::COLOR:
 					c = v;
@@ -320,7 +337,8 @@ RealismGI::MaterialInfo RealismGI::_material_info(RID p_material) {
 					c = Color(x.x, x.y, x.z);
 				} break;
 				default:
-					return p_default;
+					r_found = false;
+					return c;
 			}
 			const ShaderLanguage::ShaderNode::Uniform *u = sd->uniforms.getptr(StringName(p_name));
 			if (u && u->hint == ShaderLanguage::ShaderNode::Uniform::HINT_SOURCE_COLOR) {
@@ -328,70 +346,64 @@ RealismGI::MaterialInfo RealismGI::_material_info(RID p_material) {
 			}
 			return c;
 		};
-		auto tex_mean = [&](const char *p_name) -> Color {
+		auto tex_mean = [&](const char *p_name, bool &r_found) -> Color {
 			Variant v = param(p_name);
+			r_found = false;
 			if (v.get_type() == Variant::RID) {
 				const RID t = v;
 				if (t.is_valid()) {
+					r_found = true;
 					return _texture_mean(t);
 				}
 			}
-			return Color(1, 1, 1); // Unset sampler: white.
+			return Color(1, 1, 1);
 		};
 		auto num = [&](const char *p_name, float p_default) -> float {
 			Variant v = param(p_name);
 			return (v.get_type() == Variant::FLOAT || v.get_type() == Variant::INT) ? float(v) : p_default;
 		};
-		if (has("mode") && has("base_color") && has("c1")) { // The app's house.gdshader.
-			const int mode = int(num("mode", 0.0f));
-			if (mode == 1) {
-				info.albedo = color("base_color", Color(0.8, 0.8, 0.8)); // Limewash (mottle averages out).
-			} else if (mode == 2) {
-				Color c1 = color("c1", Color(0.6, 0.6, 0.6));
-				Color c2 = color("c2", Color(0.7, 0.7, 0.7));
-				info.albedo = Color((c1.r + c2.r) * 0.5, (c1.g + c2.g) * 0.5, (c1.b + c2.b) * 0.5); // Tiles (grout < 4 %).
-			} else if (mode == 3) {
-				Color b = color("base_color", Color(0.8, 0.8, 0.8));
-				info.albedo = Color(b.r * 0.95, b.g * 0.95, b.b * 0.95); // Linen weave modulation.
-			} else {
-				Color t = tex_mean("albedo_tex");
-				Color tint = color("tint", Color(1, 1, 1));
-				Color c(t.r * tint.r, t.g * tint.g, t.b * tint.b);
-				Variant hv = param("hsv");
-				if (hv.get_type() == Variant::VECTOR3 && Vector3(hv) != Vector3(0.5, 1.0, 1.0)) {
-					Vector3 a = hv;
-					float hh = c.get_h(), ss = c.get_s(), vv = c.get_v();
-					hh = Math::fposmod(hh + a.x - 0.5f, 1.0f);
-					ss = CLAMP(ss * a.y, 0.0f, 1.0f);
-					vv *= a.z;
-					c.set_hsv(hh, ss, vv);
-				}
-				const float contrast = num("contrast", 0.0f);
-				if (contrast != 0.0f) {
-					c = Color(MAX(0.0f, (c.r - 0.5f) * (1.0f + contrast) + 0.5f), MAX(0.0f, (c.g - 0.5f) * (1.0f + contrast) + 0.5f), MAX(0.0f, (c.b - 0.5f) * (1.0f + contrast) + 0.5f));
-				}
-				info.albedo = c;
-			}
+		bool found = false;
+		Color explicit_albedo = color("realism_gi_albedo", found);
+		if (found) {
+			info.albedo = explicit_albedo;
 			info.known = true;
-		} else if (has("albedo_mul") && has("albedo_tex")) { // foliage.gdshader
-			Color t = tex_mean("albedo_tex");
-			const float k = num("albedo_mul", 1.0f);
-			info.albedo = Color(t.r * k, t.g * k, t.b * k);
-			info.known = true;
-		} else if (has("pitch") && has("color")) { // perforated.gdshader
-			info.albedo = color("color", Color(0.8, 0.74, 0.64));
-			info.known = true;
-		} else if (has("albedo") && has("texture_albedo")) { // StandardMaterial3D / ORMMaterial3D
-			Color a = color("albedo", Color(1, 1, 1));
-			Color t = tex_mean("texture_albedo");
+		} else if (has("albedo") && has("texture_albedo") && has("metallic")) { // StandardMaterial3D / ORMMaterial3D
+			bool f1, f2;
+			Color a = color("albedo", f1);
+			Color t = tex_mean("texture_albedo", f2);
 			const float metal = CLAMP(num("metallic", 0.0f), 0.0f, 1.0f);
 			info.albedo = Color(a.r * t.r * (1.0f - metal), a.g * t.g * (1.0f - metal), a.b * t.b * (1.0f - metal));
 			info.known = true;
-		} else if (has("albedo_tex")) { // car.gdshader and other single-texture shaders
-			info.albedo = tex_mean("albedo_tex");
-			info.known = true;
 		} else {
-			info.albedo = Color(0.5, 0.5, 0.5);
+			static const char *colour_names[] = { "albedo", "albedo_color", "base_color", "color", "tint" };
+			static const char *texture_names[] = { "texture_albedo", "albedo_texture", "albedo_tex", "base_color_texture", "main_texture" };
+			Color c(1, 1, 1);
+			Color t(1, 1, 1);
+			bool any = false;
+			for (const char *n : colour_names) {
+				bool f = false;
+				Color x = color(n, f);
+				if (f) {
+					c = x;
+					any = true;
+					break;
+				}
+			}
+			for (const char *n : texture_names) {
+				bool f = false;
+				Color x = tex_mean(n, f);
+				if (f) {
+					t = x;
+					any = true;
+					break;
+				}
+			}
+			const float k = has("albedo_multiplier") ? num("albedo_multiplier", 1.0f) : num("albedo_mul", 1.0f);
+			info.albedo = Color(c.r * t.r * k, c.g * t.g * k, c.b * t.b * k);
+			info.known = any;
+			if (!any) {
+				info.albedo = Color(0.5, 0.5, 0.5);
+			}
 		}
 	}
 	info.albedo = Color(CLAMP(info.albedo.r, 0.02f, 0.95f), CLAMP(info.albedo.g, 0.02f, 0.95f), CLAMP(info.albedo.b, 0.02f, 0.95f));
@@ -464,6 +476,14 @@ bool RealismGI::_build_normals(const RealismRT::TLASSource &p_src, const Rendere
 void RealismGI::_update_records(RealismRT *p_rt) {
 	const uint64_t h = p_rt->get_tlas_hash();
 	stats.readbacks = 0;
+	// Material parameters can change after their first use (an app re-tinting a material): re-read them every
+	// ddgi_material_refresh_frames frames (0 = never). Texture means stay cached per texture.
+	const uint64_t refresh = uint64_t(MAX(int(_p("ddgi_material_refresh_frames", 0.0f)), 0));
+	if (refresh > 0 && frame > 0 && (frame % refresh) == 0) {
+		material_info.clear();
+		stats.materials_unknown = 0;
+		records_pending = true;
+	}
 	if (h == records_hash && !records_pending && !records.is_empty()) {
 		return;
 	}
@@ -582,9 +602,22 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 		rd->buffer_update(probe_list_buffer, 0, slots * sizeof(uint32_t), probe_list.ptr());
 	}
 
-	// Per-frame random rotation of the blended rays (uniform random quaternion, Shoemake).
+	// Rotation of the blended rays (uniform random quaternion, Shoemake): a fresh one every frame, or with
+	// ddgi_rotation_cycle = N > 0, N fixed rotations in turn (the irradiance then converges to a fixed estimate
+	// instead of a random walk: steadier frame to frame, the same mean).
 	static RandomPCG rng(0x5eed);
-	const float u1 = rng.randf(), u2 = rng.randf(), u3 = rng.randf();
+	float u1, u2, u3;
+	const int cycle = int(_p("ddgi_rotation_cycle", 0.0f));
+	if (cycle > 0) {
+		RandomPCG crng(0x9e3779b97f4a7c15ull + uint64_t(frame % uint64_t(cycle)) * 0x2545f4914f6cdd1dull);
+		u1 = crng.randf();
+		u2 = crng.randf();
+		u3 = crng.randf();
+	} else {
+		u1 = rng.randf();
+		u2 = rng.randf();
+		u3 = rng.randf();
+	}
 	const Quaternion q(Math::sqrt(1.0f - u1) * Math::sin(Math::TAU * u2), Math::sqrt(1.0f - u1) * Math::cos(Math::TAU * u2), Math::sqrt(u1) * Math::sin(Math::TAU * u3), Math::sqrt(u1) * Math::cos(Math::TAU * u3));
 
 	const int rows = int((total_probes + probes_per_row - 1) / probes_per_row);
@@ -627,6 +660,9 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 	u.misc[0] = p_in.directional_light_count;
 	u.misc[1] = uint32_t(fixed_rays);
 	u.misc[2] = uint32_t(MIN(frames_since_reset, uint64_t(0x7FFFFFFF)));
+	u.ambient[0] = p_in.ambient_color.r;
+	u.ambient[1] = p_in.ambient_color.g;
+	u.ambient[2] = p_in.ambient_color.b;
 	u.misc[3] = (_p("ddgi_relocate", 1.0f) > 0.5f ? 1u : 0u) | (_p("ddgi_classify", 1.0f) > 0.5f ? 2u : 0u) | (_p("ddgi_shadows", 1.0f) > 0.5f ? 4u : 0u);
 	rd->buffer_update(params_ubo, 0, sizeof(ParamsUBO), &u);
 
@@ -731,6 +767,7 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 		rs->set_stat("gi_grid_y", grid_counts.y);
 		rs->set_stat("gi_grid_z", grid_counts.z);
 		rs->set_stat("gi_spacing", grid_spacing.x);
+		rs->set_stat("gi_source", _p("ddgi_bounds_set", 0.0f) > 0.5f ? 1.0 : 0.0); // 1 = app-set box, 0 = scene auto-fit
 		rs->set_stat("gi_min_x", grid_origin.x);
 		rs->set_stat("gi_min_y", grid_origin.y);
 		rs->set_stat("gi_min_z", grid_origin.z);
@@ -843,6 +880,9 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	ubo.misc[1] = _p("rt_refl_normal_bias", 0.01f);
 	ubo.misc[2] = _p("rt_refl_max_distance", 100.0f);
 	ubo.misc[3] = ready ? 1.0f : 0.0f; // DDGI volume for hit lighting.
+	ubo.ambient[0] = p_in.ambient_color.r;
+	ubo.ambient[1] = p_in.ambient_color.g;
+	ubo.ambient[2] = p_in.ambient_color.b;
 	rd->buffer_update(refl_frame_ubo, 0, sizeof(ReflFrameUBO), &ubo);
 
 	ReflPushConstant pc = {};
@@ -990,10 +1030,16 @@ RID RealismGI::render_ao(RealismRT *p_rt, const Ref<RenderSceneBuffersRD> &p_rb,
 	MaterialStorage *mat_storage = MaterialStorage::get_singleton();
 	UniformSetCacheRD *cache = UniformSetCacheRD::get_singleton();
 	const Size2i size = p_rb->get_internal_size();
-	if (!p_rb->has_texture(RB_SCOPE_REALISM_RTAO, SNAME("noisy"))) {
+	// rt_ao_trace_scale <= 0.75: trace one pixel per 2x2 block per frame (rotating), upsampled in the temporal pass.
+	const float trace_scale = CLAMP(_p("rt_ao_trace_scale", 1.0f), 0.25f, 1.0f);
+	const uint32_t div = trace_scale <= 0.75f ? 2u : 1u;
+	const Size2i tsize((size.x + int(div) - 1) / int(div), (size.y + int(div) - 1) / int(div));
+	if (!p_rb->has_texture(RB_SCOPE_REALISM_RTAO, SNAME("noisy")) || p_rb->get_texture_format(RB_SCOPE_REALISM_RTAO, SNAME("noisy")).width != uint32_t(tsize.x)) {
+		p_rb->clear_context(RB_SCOPE_REALISM_RTAO);
 		const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
 		for (const char *name : { "noisy", "history_a", "history_b", "denoise_a", "denoise_b" }) {
-			RID t = p_rb->create_texture(RB_SCOPE_REALISM_RTAO, StringName(name), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size, 1, 1, true);
+			const bool trace_tex = String(name) == "noisy";
+			RID t = p_rb->create_texture(RB_SCOPE_REALISM_RTAO, StringName(name), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, trace_tex ? tsize : size, 1, 1, true);
 			rd->texture_clear(t, Color(1, 0, 0, 1), 0, 1, 0, 1);
 		}
 	}
@@ -1007,6 +1053,9 @@ RID RealismGI::render_ao(RealismRT *p_rt, const Ref<RenderSceneBuffersRD> &p_rb,
 	AOPushConstant pc = {};
 	pc.size[0] = size.x;
 	pc.size[1] = size.y;
+	pc.trace_size[0] = tsize.x;
+	pc.trace_size[1] = tsize.y;
+	pc.trace_div = div;
 	pc.frame_index = uint32_t(ao_frame & 0xFFFF);
 	pc.spp = uint32_t(CLAMP(int(_p("rt_ao_spp", 1.0f)), 1, 16));
 	pc.radius = MAX(_p("rt_ao_radius", 0.6f), 0.01f);
@@ -1037,7 +1086,7 @@ RID RealismGI::render_ao(RealismRT *p_rt, const Ref<RenderSceneBuffersRD> &p_rb,
 		rd->compute_list_bind_uniform_set(cl, set0(REFL_TRACE), 0);
 		rd->compute_list_bind_uniform_set(cl, cache->get_cache(ao_shader.version_get_shader(ao_version, REFL_TRACE), 1, u_tlas, u_out), 1);
 		rd->compute_list_set_push_constant(cl, &pc, sizeof(AOPushConstant));
-		rd->compute_list_dispatch_threads(cl, size.x, size.y, 1);
+		rd->compute_list_dispatch_threads(cl, tsize.x, tsize.y, 1);
 		rd->compute_list_add_barrier(cl);
 	}
 	{
@@ -1069,5 +1118,9 @@ RID RealismGI::render_ao(RealismRT *p_rt, const Ref<RenderSceneBuffersRD> &p_rb,
 		}
 	}
 	rd->compute_list_end();
+	if (Realism *rs = Realism::get_singleton()) {
+		rs->set_stat("rtao_width", tsize.x);
+		rs->set_stat("rtao_height", tsize.y);
+	}
 	return den_b;
 }

@@ -217,7 +217,7 @@ bool masked_hit_blocks(uint rec_i, uint prim, vec2 bary, bool front) {
 
 vec3 sky_radiance(vec3 p_dir) {
 	if (ddgi.sky.w < 0.5) {
-		return vec3(0.0);
+		return ddgi.ambient.rgb; // No sky: the environment's constant ambient.
 	}
 	vec3 d = normalize(mat3(ddgi.sky_xform) * p_dir);
 	vec2 uv = vec3_to_oct_with_border(d, vec2(ddgi.sky.x, 1.0 - 2.0 * ddgi.sky.x));

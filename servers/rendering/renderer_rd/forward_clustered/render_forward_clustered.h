@@ -829,6 +829,7 @@ protected:
 	RID realism_dummy_vb;
 	RID realism_dummy_blas;
 	RID realism_dummy_tlas;
+	RID realism_dummy_ssbo; // Stand-in for the GI record / triangle-normal buffers before they exist.
 	uint64_t realism_dummy_tlas_binds = 0; // Uniform sets built with the dummy (no scene TLAS yet).
 	RID _realism_tlas_binding();
 

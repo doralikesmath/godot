@@ -16,6 +16,8 @@
 #define SCENE_DATA_FLAGS_REALISM_RT_ALPHA_SHADOW (1 << 10) // Realism fork: ray-queried sun visibility (non-opaque passes)
 #define SCENE_DATA_FLAGS_REALISM_RT_REFLECTIONS (1 << 11) // Realism fork: ray-traced reflections replace probe/SSR specular
 #define SCENE_DATA_FLAGS_REALISM_RT_AO (1 << 12) // Realism fork: short-range ray-traced AO
+#define SCENE_DATA_FLAGS_REALISM_RT_GLASS_REFLECTIONS (1 << 13) // Realism fork: transparent surfaces ray-query their reflection
+#define SCENE_DATA_FLAGS_REALISM_ENGINE_FIXES (1 << 14) // Realism fork: stock shader bug fixes (engine_fixes param)
 
 struct SceneData {
 	mat4 projection_matrix;

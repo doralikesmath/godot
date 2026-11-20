@@ -35,6 +35,7 @@ layout(set = 0, binding = 2, std140) uniform Frame {
 	mat4 sky_xform; // world direction -> radiance map direction
 	vec4 sky; // x: border size, y: IBL exposure, z: max lod, w: 1 = radiance valid
 	vec4 misc; // x: directional light count, y: normal bias, z: max distance, w: 1 = DDGI valid
+	vec4 ambient; // rgb: miss radiance when there is no sky
 }
 frame;
 
@@ -234,7 +235,7 @@ bool masked_hit_blocks(uint rec_i, uint prim, vec2 bary, bool front) {
 
 vec3 sky_radiance(vec3 p_dir, float p_lod) {
 	if (frame.sky.w < 0.5) {
-		return vec3(0.0);
+		return frame.ambient.rgb;
 	}
 	vec3 d = normalize(mat3(frame.sky_xform) * p_dir);
 	vec2 uv = vec3_to_oct_with_border(d, vec2(frame.sky.x, 1.0 - 2.0 * frame.sky.x));
