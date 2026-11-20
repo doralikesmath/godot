@@ -36,6 +36,7 @@
 #include "servers/rendering/renderer_rd/effects/fsr2.h"
 #include "servers/rendering/renderer_rd/effects/motion_vectors_store.h"
 #include "servers/rendering/renderer_rd/effects/ss_effects.h"
+#include "servers/rendering/renderer_rd/forward_clustered/realism_gi.h"
 #include "servers/rendering/renderer_rd/forward_clustered/realism_rt.h"
 #include "servers/rendering/renderer_rd/effects/taa.h"
 #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h"
@@ -807,10 +808,16 @@ protected:
 	LocalVector<RealismRTInstance> realism_rt_pending;
 	RID realism_rt_mask; // Valid only between the RT pass and the end of this frame's opaque pass.
 	bool _realism_rt_shadows_active(bool p_is_reflection_probe, const Ref<RenderSceneBuffersRD> &p_rb);
+	// Realism fork: ray-traced dynamic diffuse GI (rt_gi), a DDGI probe volume on the same TLAS.
+	RendererRD::RealismGI *realism_gi = nullptr;
+	bool realism_gi_ready = false; // This frame's opaque passes sample the volume.
+	RID realism_gi_dummy_ubo;
+	bool _realism_rt_gi_enabled();
 
 public:
 	virtual void realism_set_rt_instances(const LocalVector<RealismRTInstance> &p_instances) override;
 	const RendererRD::RealismRT::Stats *realism_rt_get_stats() const { return realism_rt ? &realism_rt->get_stats() : nullptr; }
+	const RendererRD::RealismGI::Stats *realism_gi_get_stats() const { return realism_gi ? &realism_gi->get_stats() : nullptr; }
 
 protected:
 	virtual void _render_buffers_debug_draw(const RenderDataRD *p_render_data) override;

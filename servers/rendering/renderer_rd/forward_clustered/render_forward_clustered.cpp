@@ -1721,6 +1721,18 @@ bool RenderForwardClustered::_realism_rt_shadows_active(bool p_is_reflection_pro
 	return realism_rt->is_supported();
 }
 
+bool RenderForwardClustered::_realism_rt_gi_enabled() {
+	const Realism *realism = Realism::get_singleton();
+	if (realism == nullptr || !realism->is_feature_enabled(Realism::FEATURE_RT_GI) || realism_rt == nullptr || !realism_rt->is_supported()) {
+		return false;
+	}
+	if (realism_gi == nullptr) {
+		realism_gi = memnew(RendererRD::RealismGI);
+		realism_gi->set_radiance_octmap_array(is_using_radiance_octmap_array());
+	}
+	return realism_gi->is_supported();
+}
+
 void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Color &p_default_bg_color) {
 	scene_state.used_uniform_buffer_count = 0;
 
@@ -1739,6 +1751,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	bool is_reflection_probe = p_render_data->reflection_probe.is_valid();
 	const bool realism_rt_shadows = rb_data.is_valid() && _realism_rt_shadows_active(is_reflection_probe, rb);
 	realism_rt_mask = RID();
+	const bool realism_rt_gi = _realism_rt_gi_enabled();
+	realism_gi_ready = realism_rt_gi && is_reflection_probe && realism_gi->is_ready(); // Probes sample, the main view updates.
 
 	static const int texture_multisamples[RSE::VIEWPORT_MSAA_MAX] = { 1, 2, 4, 8 };
 
@@ -2204,6 +2218,31 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	}
 	_pre_opaque_render(p_render_data, using_ssao, using_ssil, using_ssr, using_sdfgi || using_voxelgi, normal_roughness_views, rb_data.is_valid() && rb_data->has_voxelgi() ? rb_data->get_voxelgi() : RID());
 
+	if (realism_rt_gi && !is_reflection_probe && rb_data.is_valid()) {
+		// Realism fork: DDGI probe volume (trace + blend + relocate), world space, once per frame.
+		RENDER_TIMESTAMP("Realism RT GI");
+		RD::get_singleton()->draw_command_begin_label("Realism RT GI");
+		RendererRD::RealismGI::FrameInputs gi_in;
+		gi_in.directional_light_count = p_render_data->directional_light_count;
+		gi_in.cam_transform = p_render_data->scene_data->cam_transform;
+		if (p_render_data->environment.is_valid()) {
+			RID sky_rid = environment_get_sky(p_render_data->environment);
+			if (sky_rid.is_valid() && radiance_texture.is_valid()) {
+				gi_in.radiance_texture = radiance_texture;
+				gi_in.radiance_valid = true;
+				gi_in.radiance_border_size = sky.sky_get_uv_border_size(sky_rid);
+				gi_in.sky_orientation = environment_get_sky_orientation(p_render_data->environment);
+				if (p_render_data->camera_attributes.is_valid()) {
+					float exposure = RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes) * environment_get_bg_intensity(p_render_data->environment) / rb->get_luminance_multiplier();
+					gi_in.ibl_exposure = exposure / MAX(0.001f, sky.sky_get_baked_exposure(sky_rid));
+				}
+			}
+		}
+		realism_gi_ready = realism_gi->update(realism_rt, gi_in);
+		RD::get_singleton()->draw_command_end_label();
+		RENDER_TIMESTAMP("Realism RT GI End");
+	}
+
 	if (realism_rt_shadows && rb_data->has_normal_roughness()) {
 		// Realism fork: ray-traced sun visibility mask (trace + temporal + denoise).
 		RENDER_TIMESTAMP("Realism RT Shadows");
@@ -2232,7 +2271,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	// Shadow pass can change the base uniform set samplers.
 	_update_render_base_uniform_set();
 
-	p_render_data->scene_data->realism_flags = realism_rt_mask.is_valid() ? RenderSceneDataRD::REALISM_FLAG_RT_SHADOW : 0;
+	p_render_data->scene_data->realism_flags = (realism_rt_mask.is_valid() ? RenderSceneDataRD::REALISM_FLAG_RT_SHADOW : 0) | (realism_gi_ready ? RenderSceneDataRD::REALISM_FLAG_DDGI : 0);
 	uint32_t opaque_pass_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, true, using_motion_pass);
 	p_render_data->scene_data->realism_flags = 0; // Transparent / other passes keep the shadow map.
 
@@ -3809,6 +3848,27 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		u.append_id(use_mask ? realism_rt_mask : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE));
 		uniforms.push_back(u);
 	}
+	{
+		// Realism fork: DDGI volume (rt_gi): irradiance atlas, distance atlas, probe data, parameters.
+		const bool use_gi = realism_gi_ready && realism_gi != nullptr;
+		RID black = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+		const RID textures[3] = { use_gi ? realism_gi->get_irradiance_atlas() : black, use_gi ? realism_gi->get_distance_atlas() : black, use_gi ? realism_gi->get_probe_data() : black };
+		for (int i = 0; i < 3; i++) {
+			RD::Uniform u;
+			u.binding = 38 + i;
+			u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+			u.append_id(textures[i]);
+			uniforms.push_back(u);
+		}
+		if (realism_gi_dummy_ubo.is_null()) {
+			realism_gi_dummy_ubo = RD::get_singleton()->uniform_buffer_create(sizeof(RendererRD::RealismGI::ParamsUBO));
+		}
+		RD::Uniform u;
+		u.binding = 41;
+		u.uniform_type = RD::UNIFORM_TYPE_UNIFORM_BUFFER;
+		u.append_id(use_gi ? realism_gi->get_params_ubo() : realism_gi_dummy_ubo);
+		uniforms.push_back(u);
+	}
 
 	return UniformSetCacheRD::get_singleton()->get_cache_vec(scene_shader.default_shader_rd, RENDER_PASS_UNIFORM_SET, uniforms);
 }
@@ -5294,6 +5354,13 @@ RenderForwardClustered::RenderForwardClustered() {
 }
 
 RenderForwardClustered::~RenderForwardClustered() {
+	if (realism_gi != nullptr) {
+		memdelete(realism_gi);
+		realism_gi = nullptr;
+	}
+	if (realism_gi_dummy_ubo.is_valid()) {
+		RD::get_singleton()->free_rid(realism_gi_dummy_ubo);
+	}
 	if (realism_rt != nullptr) {
 		memdelete(realism_rt);
 		realism_rt = nullptr;

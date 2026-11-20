@@ -1,0 +1,23 @@
+// Realism fork: DDGI probe-volume parameters (std140), shared by the RT GI compute passes
+// (effects/realism_gi.glsl) and the Forward+ scene shader. Mirrors RealismGI::ParamsUBO.
+
+struct DDGIParamsData {
+	vec4 grid_origin; // xyz: world position of probe (0,0,0)
+	vec4 grid_spacing; // xyz: probe spacing (m), w: min spacing
+	ivec4 grid_counts; // xyz: probes per axis, w: total probes
+	ivec4 atlas; // x: probes per atlas row, y: irradiance interior texels, z: distance interior texels, w: rays per probe
+	vec4 atlas_inv_size; // xy: 1 / irradiance atlas size, zw: 1 / distance atlas size
+	vec4 bias; // x: normal bias (m), y: view bias (m), z: max distance stored (m), w: ambient gain (scene shader)
+
+	mat4 ray_rotation; // random rotation of the blended rays (per frame)
+	mat4 cam_to_world; // the directional light buffer is in view space
+	mat4 sky_xform; // world direction -> radiance map direction (inverse sky orientation)
+	vec4 sky; // x: radiance border size, y: IBL exposure * sky gain, z: sky lod / layer, w: 1 = radiance map valid
+	vec4 trace; // x: hysteresis, y: bounce gain, z: shadow-ray normal bias, w: max trace distance
+	vec4 relocate; // x: min front-face distance, y: backface fraction threshold, z: change threshold, w: brightness clamp
+	uvec4 misc; // x: directional light count, y: fixed rays, z: frames since reset, w: flags
+};
+
+#define DDGI_FLAG_RELOCATE 1u
+#define DDGI_FLAG_CLASSIFY 2u
+#define DDGI_FLAG_SHADOWS 4u

@@ -25,6 +25,7 @@ public:
 		uint32_t tlas_instances = 0; // Surfaces in the TLAS.
 		uint32_t blas_count = 0; // Cached BLASes.
 		uint32_t blas_built = 0; // Built this frame.
+		uint32_t blas_decoded = 0; // Built this frame from CPU-decoded float positions (format fallback).
 		uint32_t skipped_surfaces = 0; // Blended / non-triangle / unsupported surfaces.
 		uint32_t masked_surfaces = 0; // Alpha-tested / discard surfaces traced with an alpha program.
 		uint32_t masked_unknown = 0; // Discard surfaces with no recognised alpha program (traced opaque).
@@ -32,6 +33,15 @@ public:
 		bool tlas_rebuilt = false;
 		uint64_t scene_update_usec = 0; // CPU time of the scene update (BLAS + TLAS recording).
 		uint64_t frames = 0;
+	};
+
+	// What each TLAS instance is (same order as the TLAS), for features that shade hits (RT GI).
+	struct TLASSource {
+		uint32_t instance = 0; // Index into get_instances().
+		uint32_t surface = 0;
+		uint64_t geometry_key = 0; // Vertex/index buffer hash (shared by the opaque and masked BLAS).
+		RID material; // Resolved: override > per-instance surface material > mesh surface material.
+		void *surface_ptr = nullptr;
 	};
 
 private:
@@ -92,6 +102,8 @@ private:
 
 	struct BLASEntry {
 		RID blas;
+		RID float_vertices; // Decoded float3 positions when the device can't build from the compressed format.
+		bool decoded = false; // Built from float_vertices: positions are already in mesh space.
 		uint64_t last_used_frame = 0;
 	};
 
@@ -108,7 +120,6 @@ private:
 	uint64_t tlas_hash = 0;
 	bool tlas_valid = false;
 	LocalVector<RD::AccelerationStructureInstance> tlas_instances;
-	LocalVector<uint64_t> tlas_instance_source; // (instance index << 16) | surface, per TLAS instance.
 	RID probe_buffer; // Debug blocker probe (rt_probe_x / rt_probe_y).
 
 	HashMap<uint64_t, MaskedGeometry> masked_geometry; // Key: surface vertex/index buffer hash.
@@ -124,7 +135,9 @@ private:
 	bool masked_dirty = true;
 
 	LocalVector<RendererSceneRender::RealismRTInstance> instances;
+	LocalVector<TLASSource> tlas_sources_storage;
 	uint64_t frame_counter = 0;
+	uint64_t last_update_frame = UINT64_MAX; // Renderer frame of the last update_scene().
 	Stats stats;
 
 	SurfaceClass _classify_material(RID p_material, MaskedRecord &r_record, RID &r_texture) const;
@@ -137,6 +150,23 @@ private:
 public:
 	bool is_supported(); // Lazy init: device ray-query support + shader compiled.
 	void set_instances(const LocalVector<RendererSceneRender::RealismRTInstance> &p_instances);
+
+	// Brings the BLASes, the TLAS and the masked-surface buffers up to date, once per renderer frame
+	// (every RT feature calls it; later calls in the same frame return the cached result).
+	bool update_scene();
+	RID get_tlas() const { return tlas_valid ? tlas : RID(); }
+	uint64_t get_tlas_hash() const { return tlas_hash; }
+	const LocalVector<TLASSource> &get_tlas_sources() const { return tlas_sources_storage; }
+	const LocalVector<RendererSceneRender::RealismRTInstance> &get_instances() const { return instances; }
+	// Masked-surface alpha programs, for other ray-query passes (set layout as in realism_rt_shadows.glsl).
+	RID get_masked_index_buffer() const { return masked_idx_buffer; }
+	RID get_masked_uv_buffer() const { return masked_uv_buffer; }
+	RID get_masked_record_buffer() const { return masked_record_buffer; }
+	Vector<RID> get_masked_textures_rd() const; // MAX_MASK_TEXTURES RD textures (white for unused slots).
+	static constexpr uint32_t get_max_mask_textures() { return MAX_MASK_TEXTURES; }
+
+	// One-time CPU read-back of a surface's positions (decoded to mesh space) and triangle indices.
+	static bool read_surface_geometry(void *p_surface, LocalVector<Vector3> &r_positions, LocalVector<uint32_t> &r_indices);
 
 	// Traces, accumulates and denoises the sun visibility for this frame; returns the R16G16 mask
 	// (r = visibility) at internal resolution, or RID() when unavailable.

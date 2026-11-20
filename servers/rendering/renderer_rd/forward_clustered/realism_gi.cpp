@@ -1,0 +1,709 @@
+/**************************************************************************/
+/*  realism_gi.cpp                                                        */
+/**************************************************************************/
+/*  Realism POC fork: ray-traced dynamic diffuse GI (DDGI probe volume)   */
+/*  for Forward+ on ray queries.                                          */
+/**************************************************************************/
+
+#include "realism_gi.h"
+
+#include "core/io/image.h"
+#include "core/math/random_pcg.h"
+#include "core/os/os.h"
+#include "scene_shader_forward_clustered.h"
+#include "servers/rendering/realism.h"
+#include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
+#include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
+#include "servers/rendering/rendering_server.h"
+#include "servers/rendering/rendering_server_globals.h"
+#include "servers/rendering/shader_language.h"
+
+using namespace RendererRD;
+
+static float _p(const char *p_name, float p_default) {
+	const Realism *rs = Realism::get_singleton();
+	return rs ? rs->get_param(StringName(p_name), p_default) : p_default;
+}
+
+static uint32_t _encode_oct(Vector3 p_n) {
+	// Octahedral snorm16x2, the inverse of oct_to_vec3() in oct_inc.glsl.
+	float l1 = Math::abs(p_n.x) + Math::abs(p_n.y) + Math::abs(p_n.z);
+	if (l1 < 1e-20f) {
+		p_n = Vector3(0, 1, 0);
+		l1 = 1.0f;
+	}
+	p_n /= l1;
+	Vector2 o(p_n.x, p_n.y);
+	if (p_n.z < 0.0f) {
+		o = Vector2((1.0f - Math::abs(p_n.y)) * (p_n.x >= 0.0f ? 1.0f : -1.0f), (1.0f - Math::abs(p_n.x)) * (p_n.y >= 0.0f ? 1.0f : -1.0f));
+	}
+	int x = CLAMP(int(Math::round(o.x * 32767.0f)), -32767, 32767);
+	int y = CLAMP(int(Math::round(o.y * 32767.0f)), -32767, 32767);
+	return uint32_t(uint16_t(int16_t(x))) | (uint32_t(uint16_t(int16_t(y))) << 16);
+}
+
+static void _store_basis(const Basis &p_basis, float *r_mat4) {
+	MaterialStorage::store_transform(Transform3D(p_basis, Vector3()), r_mat4);
+}
+
+bool RealismGI::is_supported() {
+	if (initialized) {
+		return supported;
+	}
+	initialized = true;
+	RD *rd = RD::get_singleton();
+	supported = rd->has_feature(RD::SUPPORTS_RAY_QUERY);
+	if (!supported) {
+		print_line("Realism GI: this rendering device has no ray-query support; rt_gi stays off.");
+		return false;
+	}
+	Vector<String> modes;
+	modes.push_back("\n#define MODE_TRACE\n");
+	modes.push_back("\n#define MODE_BLEND_IRRADIANCE\n");
+	modes.push_back("\n#define MODE_BLEND_DISTANCE\n");
+	modes.push_back("\n#define MODE_RELOCATE\n");
+	shader.initialize(modes, octmap_array ? "\n#define USE_RADIANCE_OCTMAP_ARRAY\n" : "");
+	shader_version = shader.version_create();
+	for (int i = 0; i < MODE_MAX; i++) {
+		RID s = shader.version_get_shader(shader_version, i);
+		if (s.is_null()) {
+			ERR_PRINT("Realism GI: shader mode " + itos(i) + " failed to compile; rt_gi stays off.");
+			supported = false;
+			return false;
+		}
+		pipelines[i] = rd->compute_pipeline_create(s);
+	}
+	params_ubo = rd->uniform_buffer_create(sizeof(ParamsUBO));
+	Vector<uint8_t> zero;
+	zero.resize(sizeof(GIRecord));
+	memset(zero.ptrw(), 0, zero.size());
+	normals_buffer = rd->storage_buffer_create(zero.size(), zero);
+	normals_capacity = zero.size() / 4;
+	records_buffer = rd->storage_buffer_create(zero.size(), zero);
+	records_capacity = 1;
+	print_line("Realism GI: DDGI probe volume ready (ray query).");
+	return true;
+}
+
+RealismGI::~RealismGI() {
+	RD *rd = RD::get_singleton();
+	_free_volume();
+	for (RID b : { params_ubo, records_buffer, normals_buffer }) {
+		if (b.is_valid()) {
+			rd->free_rid(b);
+		}
+	}
+	if (initialized && shader_version.is_valid()) {
+		shader.version_free(shader_version);
+	}
+}
+
+void RealismGI::_free_volume() {
+	RD *rd = RD::get_singleton();
+	for (RID *t : { &irradiance_atlas, &distance_atlas, &probe_data, &ray_data }) {
+		if (t->is_valid()) {
+			rd->free_rid(*t);
+			*t = RID();
+		}
+	}
+	ready = false;
+}
+
+AABB RealismGI::_scene_bounds(RealismRT *p_rt) const {
+	// The volume's box when the app doesn't set one (ddgi_bounds_set != 1): the union of the RT
+	// instances' world AABBs, leaving out anything larger than ddgi_auto_max_extent on a side
+	// (ground planes, terrain, sky geometry). Recomputed whenever the TLAS changes: no baked data.
+	const float max_extent = _p("ddgi_auto_max_extent", 30.0f);
+	MeshStorage *ms = MeshStorage::get_singleton();
+	AABB box;
+	bool first = true;
+	for (const RendererSceneRender::RealismRTInstance &ri : p_rt->get_instances()) {
+		AABB a = ri.transform.xform(ms->mesh_get_aabb(ri.mesh, RID()));
+		if (a.size.x > max_extent || a.size.y > max_extent || a.size.z > max_extent) {
+			continue;
+		}
+		box = first ? a : box.merge(a);
+		first = false;
+	}
+	return first ? AABB(Vector3(-1, -1, -1), Vector3(2, 2, 2)) : box.grow(0.25f);
+}
+
+void RealismGI::_update_grid(RealismRT *p_rt) {
+	Vector3 mn, mx;
+	if (_p("ddgi_bounds_set", 0.0f) > 0.5f) { // Set by the app (e.g. the building's own AABB).
+		mn = Vector3(_p("ddgi_min_x", 0.0f), _p("ddgi_min_y", 0.0f), _p("ddgi_min_z", 0.0f));
+		mx = Vector3(_p("ddgi_max_x", 1.0f), _p("ddgi_max_y", 1.0f), _p("ddgi_max_z", 1.0f));
+	} else {
+		if (p_rt->get_tlas_hash() != bounds_tlas_hash) {
+			bounds_tlas_hash = p_rt->get_tlas_hash();
+			scene_bounds = _scene_bounds(p_rt);
+		}
+		mn = scene_bounds.position;
+		mx = scene_bounds.get_end();
+	}
+	float sp = MAX(_p("ddgi_spacing", 0.75f), 0.1f);
+	Vector3 spacing(sp, MAX(_p("ddgi_spacing_y", sp), 0.1f), sp);
+	Vector3i counts;
+	for (int pass = 0; pass < 8; pass++) {
+		for (int a = 0; a < 3; a++) {
+			counts[a] = CLAMP(int(Math::ceil(MAX(mx[a] - mn[a], 0.0f) / spacing[a])) + 1, 2, 256);
+		}
+		const int64_t n = int64_t(counts.x) * counts.y * counts.z;
+		if (n <= int64_t(_p("ddgi_max_probes", 16384.0f))) {
+			break;
+		}
+		spacing *= float(Math::pow(double(n) / double(_p("ddgi_max_probes", 16384.0f)), 1.0 / 3.0)) * 1.01f; // Too many probes: coarser grid.
+	}
+	int r = CLAMP(int(_p("ddgi_rays", 128.0f)), 32, MAX_RAYS);
+	int fr = CLAMP(int(_p("ddgi_fixed_rays", 32.0f)), 0, r - 16);
+
+	uint64_t h = 14695981039346656037ull;
+	auto mix = [&](const void *p_data, size_t p_len) {
+		for (size_t i = 0; i < p_len; i++) {
+			h = (h ^ ((const uint8_t *)p_data)[i]) * 1099511628211ull;
+		}
+	};
+	mix(&mn, sizeof(mn));
+	mix(&spacing, sizeof(spacing));
+	mix(&counts, sizeof(counts));
+	mix(&r, sizeof(r));
+	mix(&fr, sizeof(fr));
+	if (h == grid_hash && (irradiance_atlas.is_valid() || total_probes == 0)) {
+		return;
+	}
+	grid_hash = h;
+	_free_volume();
+	grid_origin = mn;
+	grid_spacing = spacing;
+	grid_counts = counts;
+	rays = r;
+	fixed_rays = fr;
+	total_probes = uint32_t(counts.x) * uint32_t(counts.y) * uint32_t(counts.z);
+	if (total_probes > 16384) { // The ray image has one row per probe.
+		ERR_PRINT(vformat("Realism GI: %d probes is over the 16384 limit; raise ddgi_spacing or shrink the bounds.", total_probes));
+		total_probes = 0;
+		return;
+	}
+	probes_per_row = 64;
+	const int rows = int((total_probes + probes_per_row - 1) / probes_per_row);
+
+	RD *rd = RD::get_singleton();
+	auto make = [&](RD::DataFormat p_format, int p_w, int p_h, const Color &p_clear) -> RID {
+		RD::TextureFormat tf;
+		tf.texture_type = RD::TEXTURE_TYPE_2D;
+		tf.format = p_format;
+		tf.width = p_w;
+		tf.height = p_h;
+		tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
+		RID t = rd->texture_create(tf, RD::TextureView());
+		rd->texture_clear(t, p_clear, 0, 1, 0, 1);
+		return t;
+	};
+	irradiance_atlas = make(RD::DATA_FORMAT_R16G16B16A16_SFLOAT, probes_per_row * (IRRADIANCE_INTERIOR + 2), rows * (IRRADIANCE_INTERIOR + 2), Color(0, 0, 0, 0));
+	distance_atlas = make(RD::DATA_FORMAT_R16G16B16A16_SFLOAT, // rg = mean, mean^2 (RGBA: read-write on Metal)
+			probes_per_row * (DISTANCE_INTERIOR + 2), rows * (DISTANCE_INTERIOR + 2), Color(0, 0, 0, 0));
+	probe_data = make(RD::DATA_FORMAT_R32G32B32A32_SFLOAT, probes_per_row, rows, Color(0, 0, 0, 1)); // Active, no offset.
+	ray_data = make(RD::DATA_FORMAT_R16G16B16A16_SFLOAT, rays, int(total_probes), Color(0, 0, 0, 0));
+	frames_since_reset = 0;
+	print_line(vformat("Realism GI: probe grid %dx%dx%d = %d probes, spacing %.2f m, %d rays (%d fixed), box %s - %s (%s).", counts.x, counts.y, counts.z, total_probes, spacing.x, rays, fixed_rays, mn, mn + Vector3(counts.x - 1, counts.y - 1, counts.z - 1) * spacing, _p("ddgi_bounds_set", 0.0f) > 0.5f ? "app" : "scene"));
+}
+
+Color RealismGI::_texture_mean(RID p_texture) {
+	if (const Color *c = texture_mean.getptr(p_texture)) {
+		return *c;
+	}
+	Color mean(0.5, 0.5, 0.5);
+	TextureStorage *ts = TextureStorage::get_singleton();
+	if (p_texture.is_valid() && ts->owns_texture(p_texture)) {
+		Ref<Image> img = ts->texture_2d_get(p_texture);
+		if (img.is_valid() && !img->is_empty()) {
+			Ref<Image> m;
+			if (img->has_mipmaps()) {
+				int mip = 0;
+				for (int i = 0; i <= img->get_mipmap_count(); i++) {
+					int64_t ofs, size;
+					int w, h;
+					img->get_mipmap_offset_size_and_dimensions(i, ofs, size, w, h);
+					mip = i;
+					if (MAX(w, h) <= 64) {
+						break;
+					}
+				}
+				int64_t ofs, size;
+				int w, h;
+				img->get_mipmap_offset_size_and_dimensions(mip, ofs, size, w, h);
+				m = Image::create_from_data(w, h, false, img->get_format(), img->get_data().slice(ofs, ofs + size));
+			} else {
+				m = Image::create_from_data(img->get_width(), img->get_height(), false, img->get_format(), img->get_data());
+			}
+			if (m.is_valid() && m->is_compressed()) {
+				m->decompress();
+			}
+			if (m.is_valid() && !m->is_compressed() && !m->is_empty()) {
+				if (MAX(m->get_width(), m->get_height()) > 64) {
+					m->resize(MIN(m->get_width(), 64), MIN(m->get_height(), 64), Image::INTERPOLATE_BILINEAR);
+				}
+				Color sum(0, 0, 0, 0);
+				const int w = m->get_width();
+				const int h = m->get_height();
+				for (int y = 0; y < h; y++) {
+					for (int x = 0; x < w; x++) {
+						Color c = m->get_pixel(x, y).srgb_to_linear(); // Albedo textures are sRGB-encoded.
+						sum.r += c.r;
+						sum.g += c.g;
+						sum.b += c.b;
+					}
+				}
+				const float n = float(MAX(w * h, 1));
+				mean = Color(sum.r / n, sum.g / n, sum.b / n);
+			}
+		}
+	}
+	texture_mean.insert(p_texture, mean);
+	stats.textures = texture_mean.size();
+	return mean;
+}
+
+RealismGI::MaterialInfo RealismGI::_material_info(RID p_material) {
+	if (const MaterialInfo *mi = material_info.getptr(p_material)) {
+		return *mi;
+	}
+	MaterialInfo info;
+	info.albedo = Color(0.8, 0.8, 0.8); // Godot's default material.
+	info.known = p_material.is_null();
+	MaterialStorage *mst = MaterialStorage::get_singleton();
+	using RendererSceneRenderImplementation::SceneShaderForwardClustered;
+	const SceneShaderForwardClustered::ShaderData *sd = nullptr;
+	if (p_material.is_valid()) {
+		MaterialStorage::MaterialData *md = mst->material_get_data(p_material, MaterialStorage::SHADER_TYPE_3D);
+		if (md) {
+			sd = static_cast<SceneShaderForwardClustered::MaterialData *>(md)->shader_data;
+		}
+	}
+	if (sd) {
+		info.two_sided = sd->cull_mode == RSE::CULL_MODE_DISABLED;
+		auto has = [&](const char *p_name) { return sd->uniforms.has(StringName(p_name)); };
+		auto param = [&](const char *p_name) -> Variant {
+			Variant v = mst->material_get_param(p_material, StringName(p_name));
+			return v.get_type() == Variant::NIL ? sd->get_default_parameter(StringName(p_name)) : v;
+		};
+		auto color = [&](const char *p_name, const Color &p_default) -> Color {
+			Variant v = param(p_name);
+			Color c = p_default;
+			switch (v.get_type()) {
+				case Variant::COLOR:
+					c = v;
+					break;
+				case Variant::VECTOR3: {
+					Vector3 x = v;
+					c = Color(x.x, x.y, x.z);
+				} break;
+				case Variant::VECTOR4: {
+					Vector4 x = v;
+					c = Color(x.x, x.y, x.z);
+				} break;
+				default:
+					return p_default;
+			}
+			const ShaderLanguage::ShaderNode::Uniform *u = sd->uniforms.getptr(StringName(p_name));
+			if (u && u->hint == ShaderLanguage::ShaderNode::Uniform::HINT_SOURCE_COLOR) {
+				c = c.srgb_to_linear();
+			}
+			return c;
+		};
+		auto tex_mean = [&](const char *p_name) -> Color {
+			Variant v = param(p_name);
+			if (v.get_type() == Variant::RID) {
+				const RID t = v;
+				if (t.is_valid()) {
+					return _texture_mean(t);
+				}
+			}
+			return Color(1, 1, 1); // Unset sampler: white.
+		};
+		auto num = [&](const char *p_name, float p_default) -> float {
+			Variant v = param(p_name);
+			return (v.get_type() == Variant::FLOAT || v.get_type() == Variant::INT) ? float(v) : p_default;
+		};
+		if (has("mode") && has("base_color") && has("c1")) { // The app's house.gdshader.
+			const int mode = int(num("mode", 0.0f));
+			if (mode == 1) {
+				info.albedo = color("base_color", Color(0.8, 0.8, 0.8)); // Limewash (mottle averages out).
+			} else if (mode == 2) {
+				Color c1 = color("c1", Color(0.6, 0.6, 0.6));
+				Color c2 = color("c2", Color(0.7, 0.7, 0.7));
+				info.albedo = Color((c1.r + c2.r) * 0.5, (c1.g + c2.g) * 0.5, (c1.b + c2.b) * 0.5); // Tiles (grout < 4 %).
+			} else if (mode == 3) {
+				Color b = color("base_color", Color(0.8, 0.8, 0.8));
+				info.albedo = Color(b.r * 0.95, b.g * 0.95, b.b * 0.95); // Linen weave modulation.
+			} else {
+				Color t = tex_mean("albedo_tex");
+				Color tint = color("tint", Color(1, 1, 1));
+				Color c(t.r * tint.r, t.g * tint.g, t.b * tint.b);
+				Variant hv = param("hsv");
+				if (hv.get_type() == Variant::VECTOR3 && Vector3(hv) != Vector3(0.5, 1.0, 1.0)) {
+					Vector3 a = hv;
+					float hh = c.get_h(), ss = c.get_s(), vv = c.get_v();
+					hh = Math::fposmod(hh + a.x - 0.5f, 1.0f);
+					ss = CLAMP(ss * a.y, 0.0f, 1.0f);
+					vv *= a.z;
+					c.set_hsv(hh, ss, vv);
+				}
+				const float contrast = num("contrast", 0.0f);
+				if (contrast != 0.0f) {
+					c = Color(MAX(0.0f, (c.r - 0.5f) * (1.0f + contrast) + 0.5f), MAX(0.0f, (c.g - 0.5f) * (1.0f + contrast) + 0.5f), MAX(0.0f, (c.b - 0.5f) * (1.0f + contrast) + 0.5f));
+				}
+				info.albedo = c;
+			}
+			info.known = true;
+		} else if (has("albedo_mul") && has("albedo_tex")) { // foliage.gdshader
+			Color t = tex_mean("albedo_tex");
+			const float k = num("albedo_mul", 1.0f);
+			info.albedo = Color(t.r * k, t.g * k, t.b * k);
+			info.known = true;
+		} else if (has("pitch") && has("color")) { // perforated.gdshader
+			info.albedo = color("color", Color(0.8, 0.74, 0.64));
+			info.known = true;
+		} else if (has("albedo") && has("texture_albedo")) { // StandardMaterial3D / ORMMaterial3D
+			Color a = color("albedo", Color(1, 1, 1));
+			Color t = tex_mean("texture_albedo");
+			const float metal = CLAMP(num("metallic", 0.0f), 0.0f, 1.0f);
+			info.albedo = Color(a.r * t.r * (1.0f - metal), a.g * t.g * (1.0f - metal), a.b * t.b * (1.0f - metal));
+			info.known = true;
+		} else if (has("albedo_tex")) { // car.gdshader and other single-texture shaders
+			info.albedo = tex_mean("albedo_tex");
+			info.known = true;
+		} else {
+			info.albedo = Color(0.5, 0.5, 0.5);
+		}
+	}
+	info.albedo = Color(CLAMP(info.albedo.r, 0.02f, 0.95f), CLAMP(info.albedo.g, 0.02f, 0.95f), CLAMP(info.albedo.b, 0.02f, 0.95f));
+	material_info.insert(p_material, info);
+	stats.materials = material_info.size();
+	if (!info.known) {
+		stats.materials_unknown++;
+	}
+	return info;
+}
+
+bool RealismGI::_build_normals(const RealismRT::TLASSource &p_src, const RendererSceneRender::RealismRTInstance &p_inst, GeometryNormals &r_geometry) {
+	LocalVector<Vector3> pos;
+	LocalVector<uint32_t> idx;
+	r_geometry = GeometryNormals();
+	if (!RealismRT::read_surface_geometry(p_src.surface_ptr, pos, idx)) {
+		return false;
+	}
+	const uint32_t tris = idx.size() / 3;
+	r_geometry.offset = tri_normals.size();
+	r_geometry.count = tris;
+	LocalVector<Vector3> geo;
+	geo.resize(tris);
+	for (uint32_t t = 0; t < tris; t++) {
+		const uint32_t i0 = idx[t * 3 + 0], i1 = idx[t * 3 + 1], i2 = idx[t * 3 + 2];
+		Vector3 n(0, 1, 0);
+		if (i0 < pos.size() && i1 < pos.size() && i2 < pos.size()) {
+			// Godot's front faces wind clockwise: the outward normal is (c - a) x (b - a).
+			Vector3 c = (pos[i2] - pos[i0]).cross(pos[i1] - pos[i0]);
+			const float l = c.length();
+			if (l > 1e-20f) {
+				n = c / l;
+			}
+		}
+		geo[t] = n;
+		tri_normals.push_back(_encode_oct(n));
+	}
+	normals_dirty = true;
+
+	// Winding check on the first surfaces: geometric normals against the authored vertex normals.
+	if (normal_checks < 24 && p_inst.mesh.is_valid()) {
+		normal_checks++;
+		const MeshStorage *cms = MeshStorage::get_singleton();
+		RenderingServerTypes::SurfaceData sd = cms->mesh_get_surface(p_inst.mesh, int(p_src.surface));
+		Array arrays = RenderingServer::get_singleton()->mesh_create_arrays_from_surface_data(sd);
+		if (arrays.size() == RSE::ARRAY_MAX && arrays[RSE::ARRAY_NORMAL].get_type() == Variant::PACKED_VECTOR3_ARRAY) {
+			PackedVector3Array vn = arrays[RSE::ARRAY_NORMAL];
+			if (uint32_t(vn.size()) == pos.size()) {
+				for (uint32_t t = 0; t < MIN(tris, 4000u); t++) {
+					const uint32_t i0 = idx[t * 3 + 0], i1 = idx[t * 3 + 1], i2 = idx[t * 3 + 2];
+					if (i0 >= pos.size() || i1 >= pos.size() || i2 >= pos.size()) {
+						continue;
+					}
+					Vector3 avg = vn[i0] + vn[i1] + vn[i2];
+					if (avg.length_squared() < 1e-8f) {
+						continue;
+					}
+					normal_check_count++;
+					if (geo[t].dot(avg) > 0.0f) {
+						normal_agree_count++;
+					}
+				}
+				stats.normal_agree = normal_check_count ? float(double(normal_agree_count) / double(normal_check_count)) : -1.0f;
+			}
+		}
+	}
+	return true;
+}
+
+void RealismGI::_update_records(RealismRT *p_rt) {
+	const uint64_t h = p_rt->get_tlas_hash();
+	stats.readbacks = 0;
+	if (h == records_hash && !records_pending && !records.is_empty()) {
+		return;
+	}
+	const LocalVector<RealismRT::TLASSource> &sources = p_rt->get_tlas_sources();
+	const LocalVector<RendererSceneRender::RealismRTInstance> &insts = p_rt->get_instances();
+	const uint32_t budget = uint32_t(MAX(_p("ddgi_readbacks_per_frame", 256.0f), 1.0f));
+	records.resize(sources.size());
+	records_pending = false;
+	stats.pending = 0;
+	for (uint32_t i = 0; i < sources.size(); i++) {
+		const RealismRT::TLASSource &src = sources[i];
+		GIRecord r;
+		const MaterialInfo mi = _material_info(src.material);
+		r.albedo[0] = mi.albedo.r;
+		r.albedo[1] = mi.albedo.g;
+		r.albedo[2] = mi.albedo.b;
+		r.flags = mi.two_sided ? RECORD_FLAG_TWO_SIDED : 0;
+		GeometryNormals *g = geometry_normals.getptr(src.geometry_key);
+		if (g == nullptr && src.instance < insts.size()) {
+			if (stats.readbacks < budget) {
+				stats.readbacks++;
+				GeometryNormals ng;
+				_build_normals(src, insts[src.instance], ng);
+				geometry_normals.insert(src.geometry_key, ng); // Failures are remembered (no normals: hits face the ray).
+				g = geometry_normals.getptr(src.geometry_key);
+			} else {
+				records_pending = true;
+				stats.pending++;
+			}
+		}
+		r.tri_offset = g ? g->offset : NO_NORMALS;
+		if (src.instance < insts.size()) {
+			const Basis &b = insts[src.instance].transform.basis;
+			const Basis nb = Math::abs(b.determinant()) > 1e-12f ? b.inverse().transposed() : Basis();
+			for (int a = 0; a < 3; a++) {
+				r.nx[a] = nb.rows[0][a];
+				r.ny[a] = nb.rows[1][a];
+				r.nz[a] = nb.rows[2][a];
+			}
+		}
+		records[i] = r;
+	}
+	records_hash = h;
+	stats.records = records.size();
+	stats.geometries = geometry_normals.size();
+	stats.triangles = tri_normals.size();
+
+	RD *rd = RD::get_singleton();
+	if (!records.is_empty()) {
+		if (records.size() > records_capacity) {
+			rd->free_rid(records_buffer);
+			records_capacity = Math::next_power_of_2(records.size());
+			records_buffer = rd->storage_buffer_create(records_capacity * sizeof(GIRecord));
+		}
+		rd->buffer_update(records_buffer, 0, records.size() * sizeof(GIRecord), records.ptr());
+	}
+	if (normals_dirty && !tri_normals.is_empty()) {
+		if (tri_normals.size() > normals_capacity) {
+			rd->free_rid(normals_buffer);
+			normals_capacity = Math::next_power_of_2(tri_normals.size());
+			normals_buffer = rd->storage_buffer_create(normals_capacity * 4);
+		}
+		rd->buffer_update(normals_buffer, 0, tri_normals.size() * 4, tri_normals.ptr());
+		normals_dirty = false;
+	}
+}
+
+bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
+	if (!is_supported() || p_rt == nullptr) {
+		return false;
+	}
+	const uint64_t t0 = OS::get_singleton()->get_ticks_usec();
+	if (!p_rt->update_scene()) {
+		return ready; // No TLAS this frame: keep sampling the last volume.
+	}
+	RID tlas = p_rt->get_tlas();
+	_update_grid(p_rt);
+	_update_records(p_rt);
+	if (tlas.is_null() || records.is_empty() || total_probes == 0) {
+		return ready;
+	}
+
+	RD *rd = RD::get_singleton();
+	MaterialStorage *mat_storage = MaterialStorage::get_singleton();
+	TextureStorage *ts = TextureStorage::get_singleton();
+	UniformSetCacheRD *cache = UniformSetCacheRD::get_singleton();
+
+	const uint32_t div = uint32_t(CLAMP(int(_p("ddgi_update_div", 1.0f)), 1, 16));
+	const uint32_t phase = uint32_t(frame % div);
+	const uint32_t slots = phase < total_probes ? (total_probes - phase + div - 1) / div : 0;
+
+	// Per-frame random rotation of the blended rays (uniform random quaternion, Shoemake).
+	static RandomPCG rng(0x5eed);
+	const float u1 = rng.randf(), u2 = rng.randf(), u3 = rng.randf();
+	const Quaternion q(Math::sqrt(1.0f - u1) * Math::sin(Math::TAU * u2), Math::sqrt(1.0f - u1) * Math::cos(Math::TAU * u2), Math::sqrt(u1) * Math::sin(Math::TAU * u3), Math::sqrt(u1) * Math::cos(Math::TAU * u3));
+
+	const int rows = int((total_probes + probes_per_row - 1) / probes_per_row);
+	const float min_spacing = MIN(grid_spacing.x, MIN(grid_spacing.y, grid_spacing.z));
+	ParamsUBO u = {};
+	for (int a = 0; a < 3; a++) {
+		u.grid_origin[a] = grid_origin[a];
+		u.grid_spacing[a] = grid_spacing[a];
+		u.grid_counts[a] = grid_counts[a];
+	}
+	u.grid_spacing[3] = min_spacing;
+	u.grid_counts[3] = int32_t(total_probes);
+	u.atlas[0] = probes_per_row;
+	u.atlas[1] = IRRADIANCE_INTERIOR;
+	u.atlas[2] = DISTANCE_INTERIOR;
+	u.atlas[3] = rays;
+	u.atlas_inv_size[0] = 1.0f / float(probes_per_row * (IRRADIANCE_INTERIOR + 2));
+	u.atlas_inv_size[1] = 1.0f / float(rows * (IRRADIANCE_INTERIOR + 2));
+	u.atlas_inv_size[2] = 1.0f / float(probes_per_row * (DISTANCE_INTERIOR + 2));
+	u.atlas_inv_size[3] = 1.0f / float(rows * (DISTANCE_INTERIOR + 2));
+	u.bias[0] = _p("ddgi_normal_bias", 0.04f);
+	u.bias[1] = _p("ddgi_view_bias", 0.12f);
+	u.bias[2] = grid_spacing.length() * 1.5f;
+	u.bias[3] = _p("ddgi_gain", 1.0f);
+	_store_basis(Basis(q), u.ray_rotation);
+	MaterialStorage::store_transform(p_in.cam_transform, u.cam_to_world);
+	_store_basis(p_in.sky_orientation.inverse(), u.sky_xform);
+	u.sky[0] = p_in.radiance_border_size;
+	u.sky[1] = p_in.ibl_exposure * _p("ddgi_sky_gain", 1.0f);
+	u.sky[2] = _p("ddgi_sky_lod", 0.0f);
+	u.sky[3] = p_in.radiance_valid ? 1.0f : 0.0f;
+	u.trace[0] = CLAMP(_p("ddgi_hysteresis", 0.97f), 0.0f, 0.999f);
+	u.trace[1] = _p("ddgi_bounce_gain", 1.0f);
+	u.trace[2] = _p("ddgi_shadow_bias", 0.02f);
+	u.trace[3] = _p("ddgi_max_distance", 100.0f);
+	u.relocate[0] = _p("ddgi_min_frontface", 0.2f * min_spacing);
+	u.relocate[1] = _p("ddgi_backface_threshold", 0.25f);
+	u.relocate[2] = _p("ddgi_change_threshold", 0.25f);
+	u.relocate[3] = _p("ddgi_brightness_threshold", 4.0f);
+	u.misc[0] = p_in.directional_light_count;
+	u.misc[1] = uint32_t(fixed_rays);
+	u.misc[2] = uint32_t(MIN(frames_since_reset, uint64_t(0x7FFFFFFF)));
+	u.misc[3] = (_p("ddgi_relocate", 1.0f) > 0.5f ? 1u : 0u) | (_p("ddgi_classify", 1.0f) > 0.5f ? 2u : 0u) | (_p("ddgi_shadows", 1.0f) > 0.5f ? 4u : 0u);
+	rd->buffer_update(params_ubo, 0, sizeof(ParamsUBO), &u);
+
+	PushConstant pc = {};
+	pc.probe_phase = phase;
+	pc.probe_div = div;
+	pc.probe_slots = slots;
+	pc.frame = uint32_t(frame & 0xFFFFFFFF);
+
+	auto set0 = [&](Mode p_mode) -> RID {
+		RD::Uniform u_params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, params_ubo);
+		RD::Uniform u_rays(RD::UNIFORM_TYPE_IMAGE, 1, ray_data);
+		RD::Uniform u_probes(RD::UNIFORM_TYPE_IMAGE, 2, probe_data);
+		return cache->get_cache(shader.version_get_shader(shader_version, p_mode), 0, u_params, u_rays, u_probes);
+	};
+	RID linear_mip = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	RID mask_sampler = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED);
+	RID radiance = p_in.radiance_valid && p_in.radiance_texture.is_valid() ? p_in.radiance_texture : ts->texture_rd_get_default(octmap_array ? TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK : TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+
+	RD::ComputeListID cl = rd->compute_list_begin();
+	if (slots > 0) {
+		// 1. Trace.
+		{
+			RID sh = shader.version_get_shader(shader_version, MODE_TRACE);
+			RD::Uniform u_tlas(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, tlas);
+			RD::Uniform u_rec(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, records_buffer);
+			RD::Uniform u_nrm(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, normals_buffer);
+			RD::Uniform u_midx(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, p_rt->get_masked_index_buffer());
+			RD::Uniform u_muv(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, p_rt->get_masked_uv_buffer());
+			RD::Uniform u_mrec(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, p_rt->get_masked_record_buffer());
+			RD::Uniform u_mtex(RD::UNIFORM_TYPE_TEXTURE, 6, p_rt->get_masked_textures_rd());
+			RD::Uniform u_msamp(RD::UNIFORM_TYPE_SAMPLER, 7, mask_sampler);
+			RD::Uniform u_irr(RD::UNIFORM_TYPE_TEXTURE, 8, irradiance_atlas);
+			RD::Uniform u_dist(RD::UNIFORM_TYPE_TEXTURE, 9, distance_atlas);
+			RD::Uniform u_lin(RD::UNIFORM_TYPE_SAMPLER, 10, linear_mip);
+			RD::Uniform u_rad(RD::UNIFORM_TYPE_TEXTURE, 11, radiance);
+			RD::Uniform u_lights(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 12, LightStorage::get_singleton()->get_directional_light_buffer());
+			rd->compute_list_bind_compute_pipeline(cl, pipelines[MODE_TRACE]);
+			rd->compute_list_bind_uniform_set(cl, set0(MODE_TRACE), 0);
+			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_lin, u_rad, u_lights), 1);
+			rd->compute_list_set_push_constant(cl, &pc, sizeof(PushConstant));
+			rd->compute_list_dispatch_threads(cl, uint32_t(rays), slots, 1);
+			rd->compute_list_add_barrier(cl);
+		}
+		// 2. Irradiance and distance blending (one workgroup per probe).
+		{
+			RID sh = shader.version_get_shader(shader_version, MODE_BLEND_IRRADIANCE);
+			RD::Uniform u_atlas(RD::UNIFORM_TYPE_IMAGE, 0, irradiance_atlas);
+			rd->compute_list_bind_compute_pipeline(cl, pipelines[MODE_BLEND_IRRADIANCE]);
+			rd->compute_list_bind_uniform_set(cl, set0(MODE_BLEND_IRRADIANCE), 0);
+			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_atlas), 1);
+			rd->compute_list_set_push_constant(cl, &pc, sizeof(PushConstant));
+			rd->compute_list_dispatch(cl, slots, 1, 1);
+		}
+		{
+			RID sh = shader.version_get_shader(shader_version, MODE_BLEND_DISTANCE);
+			RD::Uniform u_atlas(RD::UNIFORM_TYPE_IMAGE, 0, distance_atlas);
+			rd->compute_list_bind_compute_pipeline(cl, pipelines[MODE_BLEND_DISTANCE]);
+			rd->compute_list_bind_uniform_set(cl, set0(MODE_BLEND_DISTANCE), 0);
+			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_atlas), 1);
+			rd->compute_list_set_push_constant(cl, &pc, sizeof(PushConstant));
+			rd->compute_list_dispatch(cl, slots, 1, 1);
+			rd->compute_list_add_barrier(cl);
+		}
+		// 3. Relocation and classification (for the next frame's trace).
+		{
+			rd->compute_list_bind_compute_pipeline(cl, pipelines[MODE_RELOCATE]);
+			rd->compute_list_bind_uniform_set(cl, set0(MODE_RELOCATE), 0);
+			rd->compute_list_set_push_constant(cl, &pc, sizeof(PushConstant));
+			rd->compute_list_dispatch_threads(cl, slots, 1, 1);
+		}
+	}
+	rd->compute_list_end();
+
+	frame++;
+	frames_since_reset++;
+	ready = frames_since_reset >= div;
+
+	stats.probes = total_probes;
+	stats.probes_updated = slots;
+	stats.rays = slots * uint32_t(rays);
+	stats.update_usec = OS::get_singleton()->get_ticks_usec() - t0;
+	if (Realism *rs = Realism::get_singleton()) {
+		rs->set_stat("gi_probes", stats.probes);
+		rs->set_stat("gi_grid_x", grid_counts.x);
+		rs->set_stat("gi_grid_y", grid_counts.y);
+		rs->set_stat("gi_grid_z", grid_counts.z);
+		rs->set_stat("gi_spacing", grid_spacing.x);
+		rs->set_stat("gi_min_x", grid_origin.x);
+		rs->set_stat("gi_min_y", grid_origin.y);
+		rs->set_stat("gi_min_z", grid_origin.z);
+		rs->set_stat("gi_probes_updated", stats.probes_updated);
+		rs->set_stat("gi_rays", stats.rays);
+		rs->set_stat("gi_records", stats.records);
+		rs->set_stat("gi_geometries", stats.geometries);
+		rs->set_stat("gi_triangles", stats.triangles);
+		rs->set_stat("gi_readbacks", stats.readbacks);
+		rs->set_stat("gi_pending", stats.pending);
+		rs->set_stat("gi_materials", stats.materials);
+		rs->set_stat("gi_materials_unknown", stats.materials_unknown);
+		rs->set_stat("gi_textures", stats.textures);
+		rs->set_stat("gi_normal_agree", stats.normal_agree);
+		rs->set_stat("gi_update_cpu_ms", stats.update_usec / 1000.0);
+		rs->set_stat("gi_frames", double(frames_since_reset));
+		// Optional probe-state read-back (stalls): inactive and relocated probe counts.
+		const int every = int(_p("ddgi_stats_every", 0.0f));
+		if (every > 0 && (frame % uint64_t(every)) == 0) {
+			Vector<uint8_t> d = rd->texture_get_data(probe_data, 0);
+			const float *f = (const float *)d.ptr();
+			uint32_t inactive = 0, moved = 0;
+			for (uint32_t i = 0; i < total_probes && (i + 1) * 16 <= uint32_t(d.size()); i++) {
+				const float *p = f + i * 4;
+				inactive += p[3] < 0.5f ? 1 : 0;
+				moved += (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]) > 1e-4f ? 1 : 0;
+			}
+			rs->set_stat("gi_inactive", inactive);
+			rs->set_stat("gi_relocated", moved);
+		}
+	}
+	return ready;
+}

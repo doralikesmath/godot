@@ -14,6 +14,7 @@
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/rendering_server.h"
+#include "servers/rendering/rendering_server_globals.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 
 using namespace RendererRD;
@@ -64,6 +65,9 @@ RealismRT::~RealismRT() {
 	for (KeyValue<uint64_t, BLASEntry> &E : blas_cache) {
 		if (E.value.blas.is_valid() && rd->acceleration_structure_is_valid(E.value.blas)) {
 			rd->free_rid(E.value.blas); // Not when RD already freed it with its mesh buffers.
+		}
+		if (E.value.float_vertices.is_valid()) {
+			rd->free_rid(E.value.float_vertices);
 		}
 	}
 	blas_cache.clear();
@@ -265,7 +269,13 @@ RID RealismRT::_get_surface_blas(void *p_surface, uint64_t p_format, bool p_opaq
 	if (e) {
 		if (e->blas.is_null() || RD::get_singleton()->acceleration_structure_is_valid(e->blas)) {
 			e->last_used_frame = frame_counter;
+			if (e->decoded) {
+				r_decode_xform = Transform3D(); // Built from decoded float positions.
+			}
 			return e->blas; // (A null entry remembers a failed build.)
+		}
+		if (e->float_vertices.is_valid()) {
+			RD::get_singleton()->free_rid(e->float_vertices);
 		}
 		blas_cache.erase(key); // Freed by RD together with its mesh buffers (RIDs can be reused): rebuild.
 	}
@@ -286,18 +296,126 @@ RID RealismRT::_get_surface_blas(void *p_surface, uint64_t p_format, bool p_opaq
 		return RID();
 	}
 	RD *rd = RD::get_singleton();
+	BLASEntry ne;
+	ne.last_used_frame = frame_counter;
 	RID blas = rd->blas_create(Span<RD::AccelerationStructureGeometry>(&g, 1), RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT);
+	if (blas.is_null() && compressed) {
+		// The device can't build from unorm16 positions (an optional AS vertex format on Vulkan):
+		// decode them once on the CPU and build from float3 (the index buffer stays the mesh's).
+		LocalVector<Vector3> pos;
+		LocalVector<uint32_t> idx;
+		if (read_surface_geometry(p_surface, pos, idx)) {
+			Vector<uint8_t> data;
+			data.resize(pos.size() * sizeof(Vector3));
+			for (uint32_t i = 0; i < pos.size(); i++) {
+				float *f = (float *)(data.ptrw() + i * 12);
+				f[0] = pos[i].x;
+				f[1] = pos[i].y;
+				f[2] = pos[i].z;
+			}
+			ne.float_vertices = rd->vertex_buffer_create(data.size(), data, RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT | RD::BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
+			if (ne.float_vertices.is_valid()) {
+				g.vertex_buffer = ne.float_vertices;
+				g.vertex_stride = 12;
+				g.vertex_format = RD::DATA_FORMAT_R32G32B32_SFLOAT;
+				blas = rd->blas_create(Span<RD::AccelerationStructureGeometry>(&g, 1), RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT);
+			}
+			if (blas.is_valid()) {
+				ne.decoded = true;
+				r_decode_xform = Transform3D();
+				stats.blas_decoded++;
+			} else if (ne.float_vertices.is_valid()) {
+				rd->free_rid(ne.float_vertices);
+				ne.float_vertices = RID();
+			}
+		}
+	}
 	if (blas.is_null()) {
-		blas_cache.insert(key, BLASEntry()); // Remember the failure; don't retry every frame.
+		blas_cache.insert(key, ne); // Remember the failure (null BLAS); don't retry every frame.
 		return RID();
 	}
 	rd->blas_build(blas);
-	BLASEntry ne;
 	ne.blas = blas;
-	ne.last_used_frame = frame_counter;
 	blas_cache.insert(key, ne);
 	stats.blas_built++;
 	return blas;
+}
+
+bool RealismRT::read_surface_geometry(void *p_surface, LocalVector<Vector3> &r_positions, LocalVector<uint32_t> &r_indices) {
+	MeshStorage *ms = MeshStorage::get_singleton();
+	const uint64_t format = ms->mesh_surface_get_format(p_surface);
+	RID vb, ib;
+	uint32_t vcount = 0, icount = 0;
+	ms->mesh_surface_get_rt_geometry(p_surface, vb, vcount, ib, icount);
+	if (vb.is_null() || vcount < 3) {
+		return false;
+	}
+	const bool compressed = (format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES);
+	const uint32_t stride = compressed ? 8 : 12;
+	RD *rd = RD::get_singleton();
+	// Positions are the first stream of the vertex buffer (normals/tangents follow).
+	Vector<uint8_t> vd = rd->buffer_get_data(vb, 0, vcount * stride);
+	if (vd.size() < int64_t(vcount) * stride) {
+		return false;
+	}
+	r_positions.resize(vcount);
+	if (compressed) {
+		const AABB aabb = ms->mesh_surface_get_aabb(p_surface);
+		const uint16_t *src = (const uint16_t *)vd.ptr();
+		for (uint32_t i = 0; i < vcount; i++) {
+			r_positions[i] = aabb.position + aabb.size * Vector3(src[i * 4 + 0], src[i * 4 + 1], src[i * 4 + 2]) / 65535.0;
+		}
+	} else {
+		memcpy((void *)r_positions.ptr(), vd.ptr(), vcount * 12);
+	}
+	r_indices.clear();
+	if (ib.is_valid() && icount >= 3) {
+		const bool index_16 = vcount <= 65536; // MeshStorage's rule.
+		Vector<uint8_t> id = rd->buffer_get_data(ib, 0, icount * (index_16 ? 2 : 4));
+		if (id.size() < int64_t(icount) * (index_16 ? 2 : 4)) {
+			return false;
+		}
+		r_indices.resize(icount - icount % 3);
+		for (uint32_t i = 0; i < r_indices.size(); i++) {
+			r_indices[i] = index_16 ? uint32_t(((const uint16_t *)id.ptr())[i]) : ((const uint32_t *)id.ptr())[i];
+		}
+	} else {
+		if (vcount % 3 != 0) {
+			return false;
+		}
+		r_indices.resize(vcount);
+		for (uint32_t i = 0; i < vcount; i++) {
+			r_indices[i] = i;
+		}
+	}
+	return true;
+}
+
+Vector<RID> RealismRT::get_masked_textures_rd() const {
+	TextureStorage *ts = TextureStorage::get_singleton();
+	RID white = ts->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
+	Vector<RID> mtex;
+	for (uint32_t i = 0; i < MAX_MASK_TEXTURES; i++) {
+		RID t = i < masked_textures.size() ? ts->texture_get_rd_texture(masked_textures[i]) : RID();
+		mtex.push_back(t.is_valid() ? t : white);
+	}
+	return mtex;
+}
+
+bool RealismRT::update_scene() {
+	if (!is_supported()) {
+		return false;
+	}
+	const uint64_t rframe = RSG::rasterizer ? RSG::rasterizer->get_frame_number() : frame_counter + 1;
+	if (rframe == last_update_frame) {
+		return tlas_valid;
+	}
+	last_update_frame = rframe;
+	frame_counter++;
+	stats.frames = frame_counter;
+	_update_scene();
+	_upload_masked();
+	return tlas_valid;
 }
 
 void RealismRT::_update_scene() {
@@ -309,8 +427,9 @@ void RealismRT::_update_scene() {
 	stats.masked_surfaces = 0;
 	stats.masked_unknown = 0;
 	stats.tlas_rebuilt = false;
+	stats.blas_decoded = 0;
 	tlas_instances.clear();
-	tlas_instance_source.clear();
+	tlas_sources_storage.clear();
 
 	uint64_t h = 14695981039346656037ull;
 	for (uint32_t k = 0; k < instances.size(); k++) {
@@ -394,7 +513,13 @@ void RealismRT::_update_scene() {
 			ai.mask = 0xFF;
 			ai.blas = blas;
 			tlas_instances.push_back(ai);
-			tlas_instance_source.push_back((uint64_t(k) << 16) | uint64_t(s));
+			TLASSource src;
+			src.instance = k;
+			src.surface = uint32_t(s);
+			src.geometry_key = gkey;
+			src.material = mat;
+			src.surface_ptr = surface;
+			tlas_sources_storage.push_back(src);
 			h = _fnv64(h, &blas, sizeof(RID));
 			h = _fnv64(h, &id, sizeof(uint32_t));
 			h = _fnv64(h, &ai.transform, sizeof(Transform3D));
@@ -431,6 +556,9 @@ void RealismRT::_update_scene() {
 			if (blas_cache[key].blas.is_valid() && rd->acceleration_structure_is_valid(blas_cache[key].blas)) {
 				rd->free_rid(blas_cache[key].blas);
 			}
+			if (blas_cache[key].float_vertices.is_valid()) {
+				rd->free_rid(blas_cache[key].float_vertices);
+			}
 			blas_cache.erase(key);
 		}
 	}
@@ -441,6 +569,7 @@ void RealismRT::_update_scene() {
 		realism->set_stat("rt_tlas_instances", stats.tlas_instances);
 		realism->set_stat("rt_blas_count", stats.blas_count);
 		realism->set_stat("rt_blas_built", stats.blas_built);
+		realism->set_stat("rt_blas_decoded", stats.blas_decoded);
 		realism->set_stat("rt_skipped_surfaces", stats.skipped_surfaces);
 		realism->set_stat("rt_masked_surfaces", stats.masked_surfaces);
 		realism->set_stat("rt_masked_unknown", stats.masked_unknown);
@@ -469,14 +598,10 @@ RID RealismRT::render_sun_shadows(const Ref<RenderSceneBuffersRD> &p_rb, RID p_d
 	if (!is_supported() || p_rb.is_null() || p_depth.is_null() || p_normal_roughness.is_null()) {
 		return RID();
 	}
-	frame_counter++;
-	stats.frames = frame_counter;
-	_update_scene();
-	if (!tlas_valid) {
+	if (!update_scene()) {
 		return RID();
 	}
 	_ensure_buffers(p_rb);
-	_upload_masked();
 
 	RD *rd = RD::get_singleton();
 	MaterialStorage *mat_storage = MaterialStorage::get_singleton();
@@ -534,14 +659,7 @@ RID RealismRT::render_sun_shadows(const Ref<RenderSceneBuffersRD> &p_rb, RID p_d
 		RD::Uniform u_midx(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, masked_idx_buffer);
 		RD::Uniform u_muv(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, masked_uv_buffer);
 		RD::Uniform u_mrec(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, masked_record_buffer);
-		TextureStorage *ts = TextureStorage::get_singleton();
-		RID white = ts->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
-		Vector<RID> mtex;
-		for (uint32_t i = 0; i < MAX_MASK_TEXTURES; i++) {
-			RID t = i < masked_textures.size() ? ts->texture_get_rd_texture(masked_textures[i]) : RID();
-			mtex.push_back(t.is_valid() ? t : white);
-		}
-		RD::Uniform u_mtex(RD::UNIFORM_TYPE_TEXTURE, 5, mtex);
+		RD::Uniform u_mtex(RD::UNIFORM_TYPE_TEXTURE, 5, get_masked_textures_rd());
 		RD::Uniform u_msamp(RD::UNIFORM_TYPE_SAMPLER, 6, mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED));
 		rd->compute_list_bind_compute_pipeline(cl, pipelines[MODE_TRACE]);
 		rd->compute_list_bind_uniform_set(cl, set0(MODE_TRACE), 0);
@@ -594,9 +712,9 @@ RID RealismRT::render_sun_shadows(const Ref<RenderSceneBuffersRD> &p_rb, RID p_d
 				uint32_t inst = u[0];
 				rs->set_stat("rt_probe_t", inst == 0xFFFFFFFFu ? -1.0 : double(((const float *)u)[2]));
 				rs->set_stat("rt_probe_primitive", double(u[1]));
-				if (inst != 0xFFFFFFFFu && inst < tlas_instance_source.size()) {
-					uint32_t k = uint32_t(tlas_instance_source[inst] >> 16);
-					uint32_t surf = uint32_t(tlas_instance_source[inst] & 0xFFFF);
+				if (inst != 0xFFFFFFFFu && inst < tlas_sources_storage.size()) {
+					uint32_t k = tlas_sources_storage[inst].instance;
+					uint32_t surf = tlas_sources_storage[inst].surface;
 					uint64_t irid = k < instances.size() ? instances[k].instance.get_id() : 0;
 					uint64_t mrid = k < instances.size() ? instances[k].mesh.get_id() : 0;
 					// RID ids are 64-bit: published as two 32-bit halves (doubles hold them exactly).

@@ -12,6 +12,7 @@
 #define SCENE_DATA_FLAGS_USE_PANCAKE_SHADOWS (1 << 6)
 #define SCENE_DATA_FLAGS_IN_SHADOW_PASS (1 << 7)
 #define SCENE_DATA_FLAGS_REALISM_RT_SHADOW (1 << 8) // Realism fork
+#define SCENE_DATA_FLAGS_REALISM_DDGI (1 << 9) // Realism fork: rt_gi probe volume
 
 struct SceneData {
 	mat4 projection_matrix;

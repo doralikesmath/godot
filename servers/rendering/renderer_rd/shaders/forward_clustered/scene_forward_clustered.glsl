@@ -1084,6 +1084,12 @@ layout(location = 2) out vec2 motion_vector;
 
 #include "../scene_forward_gi_inc.glsl"
 
+// Realism fork: DDGI probe-volume sampling (rt_gi).
+#define ddgi realism_ddgi_block.data
+#define DDGI_SAMPLER SAMPLER_LINEAR_CLAMP
+#define DDGI_PROBE_DATA(m_texel) texelFetch(sampler2D(ddgi_probe_data, SAMPLER_NEAREST_CLAMP), m_texel, 0)
+#include "../realism_ddgi_inc.glsl"
+
 #endif //!defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
 
 #ifndef MODE_RENDER_DEPTH
@@ -2134,6 +2140,21 @@ void fragment_shader(in SceneData scene_data) {
 			ambient_light = ambient_accum.rgb;
 		}
 #endif
+	}
+
+	// Realism fork: the ray-traced DDGI volume replaces the ambient light (sky / SH capture / SDFGI /
+	// probe ambient) of every instance without a baked lightmap.
+	if (bool(scene_data.flags & SCENE_DATA_FLAGS_REALISM_DDGI)) {
+#ifdef USE_LIGHTMAP
+		if (!bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP))
+#endif
+		{
+			vec3 ddgi_pos = (inv_view_matrix * vec4(vertex, 1.0)).xyz;
+			vec3 ddgi_normal = normalize(mat3(inv_view_matrix) * indirect_normal);
+			vec3 ddgi_view = normalize(mat3(inv_view_matrix) * view);
+			vec4 ddgi_irr = ddgi_sample_irradiance(ddgi_pos, ddgi_normal, ddgi_view);
+			ambient_light = mix(ambient_light, ddgi_irr.rgb * realism_ddgi_block.data.bias.w, ddgi_irr.a);
+		}
 	}
 
 	//finalize ambient light here

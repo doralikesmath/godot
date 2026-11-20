@@ -93,4 +93,34 @@ The stock editor and the installed export templates are never replaced.
 - **Caster set differs from the shadow map.** Godot's shadow map only takes casters on the camera's visible layers and the light's `shadow_caster_mask`; RT takes every caster in the scenario. The app hides other floors through the camera cull mask, so RT shades with geometry (soffits, door leaves) that the shadow map skips. This is still open: match Godot (a layer filter) or stay physical (all casters, as in Cycles).
 - **GPU cost.** The profile markers `Realism RT Shadows` → `Realism RT Shadows End` bracket it; `godot/tools/rt_perf.gd` measures it in the app.
 
+**RT GI** (`rt_gi`, Q3 stage 1): a DDGI probe volume (Majercik et al. 2019/2021; RTXGI weighting), Lumen-like dynamic diffuse GI on the RT scene.
+- **Shared scene.** `RealismRT::update_scene()` builds BLASes, the TLAS and the masked-surface buffers once per renderer frame, for any RT feature. The scene cull hands instances over when `rt_shadows` or `rt_gi` is on. `get_tlas_sources()` says what each TLAS instance is (instance, surface, geometry key, resolved material).
+- **BLAS format fallback.** When `blas_create` refuses the compressed unorm16 positions (an optional AS vertex format on Vulkan, for the S24), the surface is read back once, decoded to float3 and built from its own vertex buffer (`rt_blas_decoded`). Failures are cached and not retried every frame.
+- **Volume.** `RealismGI` (`renderer_rd/forward_clustered/realism_gi.{h,cpp}`, `effects/realism_gi.glsl`) holds:
+  - a probe grid over the house (`ddgi_min_*`/`ddgi_max_*`, `ddgi_spacing`);
+  - an octahedral irradiance atlas (6×6 texels + border, RGBA16F) and a distance atlas (14×14 + border, mean and mean², RGBA16F, because Metal has no read-write RG16F);
+  - per-probe data (relocation offset, active state, RGBA32F);
+  - a ray image.
+- **Passes**, before the opaque pass, once per frame:
+  1. Trace: one thread per (ray, probe), a closest hit through the TLAS, with masked surfaces running their alpha programs. A hit is shaded as albedo × (directional lights with an RT shadow ray + the last frame's volume at the hit, for multi-bounce). A miss reads the sky radiance map × the IBL exposure normalization. Backfaces store −0.2·t.
+  2. Irradiance blend: cosine weights, hysteresis 0.97, faster adaptation on big changes, spike clamp.
+  3. Distance blend: pow(cos, 50) weights.
+  4. Relocation and classification, from the first `ddgi_fixed_rays` (a fixed spherical-Fibonacci set): a probe is moved out of walls (offset ≤ 0.45 cell) and marked inactive when it's inside geometry or has nothing within one cell.
+- **Hit data.** A per-TLAS-instance record buffer holds an albedo estimate, a two-sided flag, the normal matrix and an offset into a triangle-normal buffer. The triangle normals are geometric normals (Godot winds front faces clockwise), computed once per surface on the CPU from a read-back, at most `ddgi_readbacks_per_frame` surfaces per frame, and stored as octahedral snorm16.
+- **Albedo** comes from material parameters:
+  - the app's `house.gdshader` (by mode: texture mean × tint with its HSV/contrast, limewash base, tile colours, linen);
+  - `foliage.gdshader` (texture × `albedo_mul`) and `perforated.gdshader`;
+  - StandardMaterial3D (albedo × texture mean × (1 − metallic)).
+  
+  Texture means are taken in linear from a ≤64 px mip. Other shaders count as `gi_materials_unknown` (grey 0.5).
+- **Shading.** In the Forward+ scene shader, set 1 bindings 38–41 (the atlases, probe data and parameter UBO) and scene flag bit 9 replace `ambient_light` before the AO multiply, for every instance without a baked lightmap; lightmap-capture (SH probe) instances count as unbaked. Sampling: 8 probes, trilinear × wrap backface weight × Chebyshev visibility, crushed below 0.2, normal and view bias. Coverage fades to the original ambient one cell outside the grid. Reflection-probe captures sample the volume without updating it.
+- **Not yet:**
+  - emissive surfaces and omni/spot/area lights at hits (sun and sky only);
+  - lightmaps read at hits (the baked plan's walls are lit by sun + bounce in the trace);
+  - specular from the volume;
+  - blended (glass) surfaces, which are not in the TLAS.
+- **Params:** `ddgi_min_x/y/z` (−1.5, −0.3, −0.4), `ddgi_max_x/y/z` (19.8, 10.8, 5.7), `ddgi_spacing` (0.75), `ddgi_spacing_y`, `ddgi_rays` (128), `ddgi_fixed_rays` (32), `ddgi_hysteresis` (0.97), `ddgi_update_div` (1: every probe every frame), `ddgi_sky_gain` (1), `ddgi_sky_lod` (0), `ddgi_bounce_gain` (1), `ddgi_gain` (1), `ddgi_normal_bias` (0.04), `ddgi_view_bias` (0.12), `ddgi_shadow_bias` (0.02), `ddgi_max_distance` (100), `ddgi_min_frontface` (0.2 × spacing), `ddgi_backface_threshold` (0.25), `ddgi_change_threshold` (0.25), `ddgi_brightness_threshold` (4), `ddgi_relocate`/`ddgi_classify`/`ddgi_shadows` (1), `ddgi_readbacks_per_frame` (256), `ddgi_stats_every` (0; N = read back probe states every N frames).
+- **Stats:** `gi_probes`, `gi_grid_x/y/z`, `gi_probes_updated`, `gi_rays`, `gi_records`, `gi_geometries`, `gi_triangles`, `gi_readbacks`, `gi_pending`, `gi_materials`, `gi_materials_unknown`, `gi_textures`, `gi_normal_agree` (geometric vs authored vertex normals on the first surfaces: the winding check), `gi_update_cpu_ms`, `gi_frames`, `gi_inactive`/`gi_relocated` (with `ddgi_stats_every`), `rt_blas_decoded`.
+- **GPU cost:** profile markers `Realism RT GI` → `Realism RT GI End`; `godot/tools/rt_perf.gd --feature=rt_gi`. Capture configs: `rt_gi`, `rt_gi_ssil`, `rt_gi+fills` in `godot/tools/realism_capture.gd`.
+
 **Writing a ray-query shader:** GLSL with `#extension GL_EXT_ray_query : require`, `uniform accelerationStructureEXT tlas` bound as `RenderingDevice.UNIFORM_TYPE_ACCELERATION_STRUCTURE`, and opaque geometry (`ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT`). Leave instance `hit_sbt_range` empty. `rayQueryGetIntersectionInstanceCustomIndexEXT` returns the instance `id`.

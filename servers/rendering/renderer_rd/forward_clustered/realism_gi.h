@@ -1,0 +1,179 @@
+/**************************************************************************/
+/*  realism_gi.h                                                          */
+/**************************************************************************/
+/*  Realism POC fork: ray-traced dynamic diffuse GI (DDGI probe volume)   */
+/*  for Forward+ on ray queries.                                          */
+/**************************************************************************/
+
+#pragma once
+
+#include "realism_rt.h"
+#include "servers/rendering/renderer_rd/shaders/effects/realism_gi.glsl.gen.h"
+
+namespace RendererRD {
+
+// A DDGI irradiance volume (Majercik et al. 2019/2021) traced through RealismRT's TLAS. Probes on a
+// regular grid shoot rays every frame; hits are shaded with an albedo estimate, the sun (RT shadow
+// ray), the sky and last frame's volume (multi-bounce). The Forward+ scene shader samples the volume
+// as ambient light for every instance without a lightmap (feature rt_gi).
+class RealismGI {
+public:
+	struct ParamsUBO { // std140; mirrors DDGIParamsData (realism_ddgi_data_inc.glsl).
+		float grid_origin[4];
+		float grid_spacing[4];
+		int32_t grid_counts[4];
+		int32_t atlas[4];
+		float atlas_inv_size[4];
+		float bias[4];
+		float ray_rotation[16];
+		float cam_to_world[16];
+		float sky_xform[16];
+		float sky[4];
+		float trace[4];
+		float relocate[4];
+		uint32_t misc[4];
+	};
+
+	struct FrameInputs {
+		RID radiance_texture; // Sky radiance octmap (2D, or 2D array with texture-array reflections).
+		float radiance_border_size = 0.0;
+		bool radiance_valid = false;
+		Basis sky_orientation;
+		float ibl_exposure = 1.0; // As the scene shader's IBL_exposure_normalization.
+		uint32_t directional_light_count = 0;
+		Transform3D cam_transform; // The directional light buffer is in this camera's view space.
+	};
+
+	struct Stats {
+		uint32_t probes = 0;
+		uint32_t probes_updated = 0;
+		uint32_t rays = 0;
+		uint32_t records = 0;
+		uint32_t triangles = 0;
+		uint32_t geometries = 0;
+		uint32_t readbacks = 0; // Surfaces read back this frame (triangle normals).
+		uint32_t pending = 0; // TLAS instances still waiting for their normals.
+		uint32_t materials = 0;
+		uint32_t materials_unknown = 0; // No recognised albedo source (0.5 grey).
+		uint32_t textures = 0;
+		float normal_agree = -1.0; // Geometric vs vertex normals, first surfaces (winding check).
+		uint64_t update_usec = 0;
+	};
+
+private:
+	enum Mode {
+		MODE_TRACE,
+		MODE_BLEND_IRRADIANCE,
+		MODE_BLEND_DISTANCE,
+		MODE_RELOCATE,
+		MODE_MAX
+	};
+
+	struct PushConstant {
+		uint32_t probe_phase;
+		uint32_t probe_div;
+		uint32_t probe_slots;
+		uint32_t frame;
+	};
+
+	struct GIRecord { // std430, 64 bytes; mirrors realism_gi.glsl.
+		float albedo[3] = { 0.5f, 0.5f, 0.5f };
+		uint32_t tri_offset = 0xFFFFFFFF;
+		float nx[3] = { 1, 0, 0 };
+		uint32_t flags = 0;
+		float ny[3] = { 0, 1, 0 };
+		float pad0 = 0;
+		float nz[3] = { 0, 0, 1 };
+		float pad1 = 0;
+	};
+	static constexpr uint32_t RECORD_FLAG_TWO_SIDED = 1;
+	static constexpr uint32_t NO_NORMALS = 0xFFFFFFFF;
+	static constexpr int IRRADIANCE_INTERIOR = 6;
+	static constexpr int DISTANCE_INTERIOR = 14;
+	static constexpr int MAX_RAYS = 256;
+
+	struct GeometryNormals {
+		uint32_t offset = NO_NORMALS;
+		uint32_t count = 0;
+	};
+	struct MaterialInfo {
+		Color albedo;
+		bool two_sided = false;
+		bool known = false;
+	};
+
+	RealismGiShaderRD shader;
+	RID shader_version;
+	RID pipelines[MODE_MAX];
+	bool initialized = false;
+	bool supported = false;
+	bool octmap_array = false;
+
+	RID params_ubo;
+	RID records_buffer;
+	uint32_t records_capacity = 0;
+	RID normals_buffer;
+	uint32_t normals_capacity = 0;
+	RID irradiance_atlas;
+	RID distance_atlas;
+	RID probe_data;
+	RID ray_data;
+
+	// Grid.
+	Vector3 grid_origin;
+	Vector3 grid_spacing;
+	Vector3i grid_counts;
+	int probes_per_row = 64;
+	int rays = 128;
+	int fixed_rays = 32;
+	uint32_t total_probes = 0;
+	uint64_t grid_hash = 0;
+	AABB scene_bounds;
+	uint64_t bounds_tlas_hash = 0;
+	uint64_t frames_since_reset = 0;
+	uint64_t frame = 0;
+	bool ready = false;
+
+	HashMap<uint64_t, GeometryNormals> geometry_normals;
+	LocalVector<uint32_t> tri_normals;
+	bool normals_dirty = false;
+	int normal_checks = 0;
+	uint64_t normal_agree_count = 0;
+	uint64_t normal_check_count = 0;
+	HashMap<RID, MaterialInfo> material_info;
+	HashMap<RID, Color> texture_mean;
+	LocalVector<GIRecord> records;
+	uint64_t records_hash = 0;
+	bool records_pending = true;
+	Stats stats;
+
+	Color _texture_mean(RID p_texture);
+	MaterialInfo _material_info(RID p_material);
+	bool _build_normals(const RealismRT::TLASSource &p_src, const RendererSceneRender::RealismRTInstance &p_inst, GeometryNormals &r_geometry);
+	void _update_records(RealismRT *p_rt);
+	AABB _scene_bounds(RealismRT *p_rt) const;
+	void _update_grid(RealismRT *p_rt);
+	void _free_volume();
+
+public:
+	void set_radiance_octmap_array(bool p_array) { // Before the first is_supported().
+		if (!initialized) {
+			octmap_array = p_array;
+		}
+	}
+	bool is_supported();
+	// Traces and blends the probes for this frame (once per frame). Returns true when the volume holds data.
+	bool update(RealismRT *p_rt, const FrameInputs &p_inputs);
+	bool is_ready() const { return ready; }
+
+	RID get_irradiance_atlas() const { return irradiance_atlas; }
+	RID get_distance_atlas() const { return distance_atlas; }
+	RID get_probe_data() const { return probe_data; }
+	RID get_params_ubo() const { return params_ubo; }
+	const Stats &get_stats() const { return stats; }
+
+	RealismGI() {}
+	~RealismGI();
+};
+
+} // namespace RendererRD

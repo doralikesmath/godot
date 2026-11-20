@@ -1,0 +1,501 @@
+#[compute]
+
+#version 460
+
+#VERSION_DEFINES
+
+// Realism fork: ray-traced dynamic diffuse GI (DDGI probe volume, Majercik et al. 2019 / 2021).
+//   MODE_TRACE              one thread per (ray, probe): closest hit through the RT scene (masked
+//                           geometry runs its alpha program), hit shading = albedo * (sun with an RT
+//                           shadow ray + previous-frame probe irradiance at the hit); misses read the sky.
+//                           Writes radiance + hit distance (negative * 0.2 for backfaces) to the ray image.
+//   MODE_BLEND_IRRADIANCE   one workgroup per probe: cosine-weighted blend into the octahedral irradiance
+//                           tile (hysteresis), then the 1-texel octahedral border.
+//   MODE_BLEND_DISTANCE     same for mean / mean^2 hit distance (pow(cos, 50) weights), for Chebyshev tests.
+//   MODE_RELOCATE           one thread per probe: moves probes out of walls / away from surfaces (fixed rays)
+//                           and classifies them (inactive inside geometry or with no geometry around).
+// The first `fixed rays` of every probe use a fixed spherical-Fibonacci pattern (relocation and
+// classification); the rest are rotated randomly every frame and feed the blending.
+
+#ifdef MODE_TRACE
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : enable
+#endif
+
+#if defined(MODE_TRACE) || defined(MODE_RELOCATE)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#elif defined(MODE_BLEND_IRRADIANCE)
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+#else
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+#endif
+
+#include "../oct_inc.glsl"
+#include "../realism_ddgi_data_inc.glsl"
+
+#define M_PI 3.14159265359
+#define MAX_RAYS 256
+#define OPAQUE_INSTANCE_ID 0x7FFFFFu
+#define NO_NORMALS 0xFFFFFFFFu
+#define RECORD_FLAG_TWO_SIDED 1u
+
+layout(set = 0, binding = 0, std140) uniform DDGIParamsBlock {
+	DDGIParamsData data;
+}
+ddgi_block;
+#define ddgi ddgi_block.data
+
+// (not "ray_data": an address space in Metal Shading Language)
+layout(rgba16f, set = 0, binding = 1) uniform restrict image2D ddgi_ray_image; // x: ray, y: probe slot
+layout(rgba32f, set = 0, binding = 2) uniform restrict image2D probe_data; // xyz: offset, w: 1 = active
+
+layout(push_constant, std430) uniform Params {
+	uint probe_phase; // probes updated this frame: slot * probe_div + probe_phase
+	uint probe_div;
+	uint probe_slots;
+	uint frame;
+}
+params;
+
+int slot_probe(uint p_slot) {
+	return int(p_slot * params.probe_div + params.probe_phase);
+}
+
+vec3 spherical_fibonacci(float p_i, float p_n) {
+	const float PHI = 1.61803398875;
+	float phi = 2.0 * M_PI * fract(p_i * (PHI - 1.0));
+	float cos_t = 1.0 - (2.0 * p_i + 1.0) / p_n;
+	float sin_t = sqrt(clamp(1.0 - cos_t * cos_t, 0.0, 1.0));
+	return vec3(cos(phi) * sin_t, sin(phi) * sin_t, cos_t);
+}
+
+vec3 ddgi_ray_dir(uint p_ray) {
+	uint fixed_rays = ddgi.misc.y;
+	if (p_ray < fixed_rays) {
+		return spherical_fibonacci(float(p_ray), float(fixed_rays));
+	}
+	uint blended = uint(ddgi.atlas.w) - fixed_rays;
+	return normalize(mat3(ddgi.ray_rotation) * spherical_fibonacci(float(p_ray - fixed_rays), float(blended)));
+}
+
+#ifdef MODE_TRACE
+
+#define MAX_DIRECTIONAL_LIGHTS 8
+#define MAX_MASK_TEXTURES 64
+#define ALPHA_PROGRAM_TEXTURE 1u
+#define ALPHA_PROGRAM_PERFORATED 2u
+
+struct DirectionalLightData {
+	vec3 direction;
+	float energy;
+	vec3 color;
+	float size;
+	float specular;
+	uint mask;
+	float softshadow_angle;
+	float soft_shadow_scale;
+	bool blend_splits;
+	float shadow_opacity;
+	float fade_from;
+	float fade_to;
+	uvec2 pad;
+	uint bake_mode;
+	float volumetric_fog_energy;
+	vec4 shadow_bias;
+	vec4 shadow_normal_bias;
+	vec4 shadow_transmittance_bias;
+	vec4 shadow_z_range;
+	vec4 shadow_range_begin;
+	vec4 shadow_split_offsets;
+	mat4 shadow_matrix1;
+	mat4 shadow_matrix2;
+	mat4 shadow_matrix3;
+	mat4 shadow_matrix4;
+	vec2 uv_scale1;
+	vec2 uv_scale2;
+	vec2 uv_scale3;
+	vec2 uv_scale4;
+};
+
+// One record per TLAS instance (indexed by the instance index, not the custom index).
+struct GIRecord {
+	vec3 albedo; // linear diffuse albedo estimate
+	uint tri_offset; // first triangle normal in tri_normals, NO_NORMALS while the read-back is pending
+	vec3 nx; // rows of the world normal matrix (inverse transpose of the instance basis)
+	uint flags;
+	vec3 ny;
+	float pad0;
+	vec3 nz;
+	float pad1;
+};
+
+struct MaskedRecord {
+	uint idx_offset;
+	uint uv_offset;
+	uint program;
+	uint tex_index;
+	vec4 p0;
+	vec4 p1;
+};
+
+layout(set = 1, binding = 0) uniform accelerationStructureEXT tlas;
+
+layout(set = 1, binding = 1, std430) restrict readonly buffer GIRecords {
+	GIRecord data[];
+}
+gi_records;
+
+layout(set = 1, binding = 2, std430) restrict readonly buffer TriNormals {
+	uint data[]; // octahedral snorm16x2, mesh space
+}
+tri_normals;
+
+layout(set = 1, binding = 3, std430) restrict readonly buffer MaskIndices {
+	uint data[];
+}
+mask_idx;
+
+layout(set = 1, binding = 4, std430) restrict readonly buffer MaskUVs {
+	vec2 data[];
+}
+mask_uv;
+
+layout(set = 1, binding = 5, std430) restrict readonly buffer MaskRecords {
+	MaskedRecord data[];
+}
+mask_rec;
+
+layout(set = 1, binding = 6) uniform texture2D mask_textures[MAX_MASK_TEXTURES];
+layout(set = 1, binding = 7) uniform sampler mask_sampler;
+
+layout(set = 1, binding = 8) uniform texture2D ddgi_irradiance_atlas;
+layout(set = 1, binding = 9) uniform texture2D ddgi_distance_atlas;
+layout(set = 1, binding = 10) uniform sampler ddgi_linear_sampler; // linear, mipmaps, clamp
+
+#ifdef USE_RADIANCE_OCTMAP_ARRAY
+layout(set = 1, binding = 11) uniform texture2DArray radiance_octmap;
+#else
+layout(set = 1, binding = 11) uniform texture2D radiance_octmap;
+#endif
+
+layout(set = 1, binding = 12, std140) uniform DirectionalLights {
+	DirectionalLightData data[MAX_DIRECTIONAL_LIGHTS];
+}
+directional_lights;
+
+#define DDGI_SAMPLER ddgi_linear_sampler
+#define DDGI_PROBE_DATA(m_texel) imageLoad(probe_data, m_texel)
+
+bool masked_hit_blocks(uint rec_i, uint prim, vec2 bary, bool front) {
+	MaskedRecord r = mask_rec.data[rec_i];
+	uint base = r.idx_offset + prim * 3u;
+	vec2 uv = mask_uv.data[r.uv_offset + mask_idx.data[base]] * (1.0 - bary.x - bary.y) +
+			mask_uv.data[r.uv_offset + mask_idx.data[base + 1u]] * bary.x +
+			mask_uv.data[r.uv_offset + mask_idx.data[base + 2u]] * bary.y;
+	if (r.program == ALPHA_PROGRAM_PERFORATED) {
+		vec2 g = uv / r.p0.x + (front ? vec2(0.0) : vec2(0.5));
+		vec2 f = fract(g) - 0.5;
+		float d = r.p0.z > 0.5 ? max(abs(f.x), abs(f.y)) : length(f);
+		return d >= r.p0.y / r.p0.x;
+	}
+	uv = uv * r.p0.yz + vec2(r.p0.w, r.p1.x);
+	vec4 t = textureLod(sampler2D(mask_textures[nonuniformEXT(r.tex_index)], mask_sampler), uv, 0.0);
+	float a = (r.p1.z > 0.5 ? t.r : t.a) * r.p1.y;
+	return a >= r.p0.x;
+}
+
+vec3 sky_radiance(vec3 p_dir) {
+	if (ddgi.sky.w < 0.5) {
+		return vec3(0.0);
+	}
+	vec3 d = normalize(mat3(ddgi.sky_xform) * p_dir);
+	vec2 uv = vec3_to_oct_with_border(d, vec2(ddgi.sky.x, 1.0 - 2.0 * ddgi.sky.x));
+#ifdef USE_RADIANCE_OCTMAP_ARRAY
+	vec3 c = textureLod(sampler2DArray(radiance_octmap, ddgi_linear_sampler), vec3(uv, ddgi.sky.z), 0.0).rgb;
+#else
+	vec3 c = textureLod(sampler2D(radiance_octmap, ddgi_linear_sampler), uv, ddgi.sky.z).rgb;
+#endif
+	return c * ddgi.sky.y;
+}
+
+float sun_visibility(vec3 p_origin, vec3 p_dir) {
+	rayQueryEXT rq;
+	rayQueryInitializeEXT(rq, tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0xFF, p_origin, 0.0005, p_dir, 2000.0);
+	while (rayQueryProceedEXT(rq)) {
+		if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+			uint rec_i = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+			if (rec_i == OPAQUE_INSTANCE_ID ||
+					masked_hit_blocks(rec_i, uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false)), rayQueryGetIntersectionBarycentricsEXT(rq, false), rayQueryGetIntersectionFrontFaceEXT(rq, false))) {
+				rayQueryConfirmIntersectionEXT(rq);
+			}
+		}
+	}
+	return rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT ? 0.0 : 1.0;
+}
+#endif // MODE_TRACE
+
+// Probe indexing helpers for every mode; the volume sampling too in MODE_TRACE (DDGI_SAMPLER defined).
+// Included once: Godot's shader builder drops repeated includes of a file within a stage.
+#include "../realism_ddgi_inc.glsl"
+
+#if defined(MODE_BLEND_IRRADIANCE) || defined(MODE_BLEND_DISTANCE)
+#ifdef MODE_BLEND_IRRADIANCE
+#define TILE_INTERIOR 6
+layout(rgba16f, set = 1, binding = 0) uniform restrict image2D atlas_image;
+#else
+#define TILE_INTERIOR 14
+layout(rgba16f, set = 1, binding = 0) uniform restrict image2D atlas_image; // rgba: Metal has no read-write RG16Float
+#endif
+shared vec4 s_rays[MAX_RAYS];
+shared vec3 s_dirs[MAX_RAYS];
+shared vec4 s_result[TILE_INTERIOR * TILE_INTERIOR];
+
+// Interior texel (0..N-1) that a padded tile texel (0..N+1) copies: the octahedral border mirrors the
+// adjacent edge, corners take the diagonally opposite interior corner.
+ivec2 border_source(ivec2 p_t, int p_n) {
+	bool bx = p_t.x == 0 || p_t.x == p_n + 1;
+	bool by = p_t.y == 0 || p_t.y == p_n + 1;
+	ivec2 i = p_t - 1;
+	if (bx && by) {
+		return ivec2(p_t.x == 0 ? p_n - 1 : 0, p_t.y == 0 ? p_n - 1 : 0);
+	}
+	if (by) {
+		return ivec2(p_n - 1 - i.x, p_t.y == 0 ? 0 : p_n - 1);
+	}
+	if (bx) {
+		return ivec2(p_t.x == 0 ? 0 : p_n - 1, p_n - 1 - i.y);
+	}
+	return i;
+}
+#endif
+
+void main() {
+#ifdef MODE_TRACE
+	uint ray_i = gl_GlobalInvocationID.x; // (not "ray": a type in Metal's raytracing namespace)
+	uint slot = gl_GlobalInvocationID.y;
+	uint rays = uint(ddgi.atlas.w);
+	if (ray_i >= rays || slot >= params.probe_slots) {
+		return;
+	}
+	int probe = slot_probe(slot);
+	if (probe >= ddgi.grid_counts.w) {
+		return;
+	}
+	ivec2 out_texel = ivec2(ray_i, slot);
+	vec4 pdata = imageLoad(probe_data, ddgi_probe_texel(probe));
+	if (pdata.w < 0.5 && ray_i >= ddgi.misc.y) {
+		imageStore(ddgi_ray_image, out_texel, vec4(0.0, 0.0, 0.0, 1e4)); // Inactive: fixed rays only.
+		return;
+	}
+	vec3 origin = ddgi_probe_grid_position(ddgi_probe_coords(probe)) + pdata.xyz;
+	vec3 dir = ddgi_ray_dir(ray_i);
+
+	rayQueryEXT rq;
+	rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0xFF, origin, 0.0, dir, ddgi.trace.w);
+	while (rayQueryProceedEXT(rq)) {
+		if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+			uint rec_i = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+			if (rec_i == OPAQUE_INSTANCE_ID ||
+					masked_hit_blocks(rec_i, uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false)), rayQueryGetIntersectionBarycentricsEXT(rq, false), rayQueryGetIntersectionFrontFaceEXT(rq, false))) {
+				rayQueryConfirmIntersectionEXT(rq);
+			}
+		}
+	}
+	if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+		imageStore(ddgi_ray_image, out_texel, vec4(sky_radiance(dir), 1e4));
+		return;
+	}
+	float t = rayQueryGetIntersectionTEXT(rq, true);
+	uint inst = uint(rayQueryGetIntersectionInstanceIdEXT(rq, true));
+	uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+	GIRecord rec = gi_records.data[inst];
+	vec3 n = -dir;
+	if (rec.tri_offset != NO_NORMALS) {
+		vec3 no = oct_to_vec3(unpackSnorm2x16(tri_normals.data[rec.tri_offset + prim]));
+		n = normalize(vec3(dot(rec.nx, no), dot(rec.ny, no), dot(rec.nz, no)));
+	}
+	if (dot(n, dir) > 0.0) {
+		if ((rec.flags & RECORD_FLAG_TWO_SIDED) != 0u) {
+			n = -n;
+		} else {
+			imageStore(ddgi_ray_image, out_texel, vec4(0.0, 0.0, 0.0, -t * 0.2)); // Backface: the probe may be inside geometry.
+			return;
+		}
+	}
+	vec3 hit = origin + dir * t;
+	vec3 radiance = vec3(0.0);
+	for (uint i = 0u; i < min(ddgi.misc.x, uint(MAX_DIRECTIONAL_LIGHTS)); i++) {
+		vec3 L = normalize(mat3(ddgi.cam_to_world) * directional_lights.data[i].direction);
+		float ndl = dot(n, L);
+		if (ndl <= 0.0) {
+			continue;
+		}
+		float vis = 1.0;
+		if ((ddgi.misc.w & DDGI_FLAG_SHADOWS) != 0u && directional_lights.data[i].shadow_opacity > 0.001) {
+			vis = mix(1.0, sun_visibility(hit + n * ddgi.trace.z, L), directional_lights.data[i].shadow_opacity);
+		}
+		// Lambert: buffer energy is pi * E (non-physical units), outgoing = albedo * E * NdotL.
+		radiance += directional_lights.data[i].color * directional_lights.data[i].energy * (ndl * vis / M_PI);
+	}
+	if (ddgi.misc.z > 0u) {
+		radiance += ddgi_sample_irradiance(hit, n, -dir).rgb * ddgi.trace.y; // Multi-bounce (last frame's volume).
+	}
+	radiance *= rec.albedo;
+	imageStore(ddgi_ray_image, out_texel, vec4(radiance, t));
+#endif // MODE_TRACE
+
+#if defined(MODE_BLEND_IRRADIANCE) || defined(MODE_BLEND_DISTANCE)
+	uint slot = gl_WorkGroupID.x;
+	int probe = slot_probe(slot);
+	if (slot >= params.probe_slots || probe >= ddgi.grid_counts.w) {
+		return; // Uniform for the whole workgroup.
+	}
+	ivec2 ptexel = ddgi_probe_texel(probe);
+	if (imageLoad(probe_data, ptexel).w < 0.5) {
+		return; // Inactive: keep the old data (uniform).
+	}
+	uint rays = uint(ddgi.atlas.w);
+	uint fixed_rays = ddgi.misc.y;
+	uint tid = gl_LocalInvocationIndex;
+	uint group_size = gl_WorkGroupSize.x * gl_WorkGroupSize.y;
+	for (uint r = tid; r < rays; r += group_size) {
+		s_rays[r] = imageLoad(ddgi_ray_image, ivec2(r, slot));
+		s_dirs[r] = ddgi_ray_dir(r);
+	}
+	barrier();
+
+	const int N = TILE_INTERIOR;
+	ivec2 lt = ivec2(gl_LocalInvocationID.xy);
+	ivec2 tile = ptexel * (N + 2);
+	bool first = ddgi.misc.z < params.probe_div;
+	if (all(greaterThanEqual(lt, ivec2(1))) && all(lessThanEqual(lt, ivec2(N)))) {
+		vec2 oct = (vec2(lt - 1) + 0.5) / float(N) * 2.0 - 1.0;
+		vec3 tdir = oct_to_vec3(oct);
+		vec4 prev = imageLoad(atlas_image, tile + lt);
+		float h = first ? 0.0 : ddgi.trace.x;
+#ifdef MODE_BLEND_IRRADIANCE
+		vec3 sum = vec3(0.0);
+		float wsum = 0.0;
+		for (uint r = fixed_rays; r < rays; r++) {
+			vec4 rd = s_rays[r];
+			if (rd.w < 0.0) {
+				continue; // Backface hits carry no light.
+			}
+			float w = max(0.0, dot(tdir, s_dirs[r]));
+			sum += rd.rgb * w;
+			wsum += w;
+		}
+		vec3 res = wsum > 1e-4 ? sum / wsum : prev.rgb;
+		if (!first) {
+			vec3 delta = res - prev.rgb;
+			if (max(abs(delta.x), max(abs(delta.y), abs(delta.z))) > ddgi.relocate.z) {
+				h = max(0.0, h - 0.75); // Large change: adapt faster.
+			}
+			if (length(delta) > ddgi.relocate.w) {
+				res = prev.rgb + delta * 0.25; // Clamp single-frame spikes.
+			}
+		}
+		s_result[(lt.y - 1) * N + (lt.x - 1)] = vec4(mix(res, prev.rgb, h), 1.0);
+#else
+		vec2 sum = vec2(0.0);
+		float wsum = 0.0;
+		for (uint r = fixed_rays; r < rays; r++) {
+			float w = pow(max(0.0, dot(tdir, s_dirs[r])), 50.0);
+			float d = min(abs(s_rays[r].w), ddgi.bias.z);
+			sum += vec2(d, d * d) * w;
+			wsum += w;
+		}
+		vec2 res = wsum > 1e-6 ? sum / wsum : prev.rg;
+		s_result[(lt.y - 1) * N + (lt.x - 1)] = vec4(mix(res, prev.rg, h), 0.0, 0.0);
+#endif
+	}
+	barrier();
+	ivec2 src = border_source(lt, N);
+	imageStore(atlas_image, tile + lt, s_result[src.y * N + src.x]);
+#endif // BLEND
+
+#ifdef MODE_RELOCATE
+	uint slot = gl_GlobalInvocationID.x;
+	if (slot >= params.probe_slots) {
+		return;
+	}
+	int probe = slot_probe(slot);
+	if (probe >= ddgi.grid_counts.w) {
+		return;
+	}
+	uint fixed_rays = ddgi.misc.y;
+	if (fixed_rays == 0u) {
+		return;
+	}
+	ivec2 ptexel = ddgi_probe_texel(probe);
+	vec4 pdata = imageLoad(probe_data, ptexel);
+	vec3 offset = pdata.xyz;
+	vec3 spacing = ddgi.grid_spacing.xyz;
+	float min_front = ddgi.relocate.x;
+
+	int closest_back = -1;
+	float closest_back_d = 1e27;
+	int closest_front = -1;
+	float closest_front_d = 1e27;
+	int farthest_front = -1;
+	float farthest_front_d = 0.0;
+	uint backfaces = 0u;
+	bool near_geometry = false;
+	for (uint r = 0u; r < fixed_rays; r++) {
+		float d = imageLoad(ddgi_ray_image, ivec2(r, slot)).w;
+		if (d < 0.0) {
+			backfaces++;
+			d *= -5.0;
+			if (d < closest_back_d) {
+				closest_back_d = d;
+				closest_back = int(r);
+			}
+			continue;
+		}
+		if (d < closest_front_d) {
+			closest_front_d = d;
+			closest_front = int(r);
+		}
+		if (d > farthest_front_d) {
+			farthest_front_d = d;
+			farthest_front = int(r);
+		}
+		if (d <= length(spacing)) {
+			near_geometry = true; // A surface within one cell diagonal can shade from this probe.
+		}
+	}
+	float back_frac = float(backfaces) / float(fixed_rays);
+
+	if ((ddgi.misc.w & DDGI_FLAG_RELOCATE) != 0u) {
+		vec3 full = vec3(1e27);
+		if (closest_back >= 0 && back_frac > ddgi.relocate.y) {
+			// Inside geometry: move out through the closest backface.
+			full = offset + ddgi_ray_dir(uint(closest_back)) * (closest_back_d + min_front * 0.5);
+		} else if (closest_front >= 0 && closest_front_d < min_front) {
+			// Too close to a surface: move away from it, if the farthest surface lies the other way.
+			vec3 close_dir = ddgi_ray_dir(uint(closest_front));
+			if (farthest_front >= 0) {
+				vec3 far_dir = ddgi_ray_dir(uint(farthest_front));
+				if (dot(close_dir, far_dir) <= 0.0) {
+					full = offset + far_dir * min(farthest_front_d, 1.0);
+				}
+			}
+		} else if (closest_front_d > min_front && dot(offset, offset) > 1e-10) {
+			// Far enough from everything: drift back toward the grid point.
+			float back = min(closest_front_d - min_front, length(offset));
+			full = offset - normalize(offset) * back;
+		}
+		vec3 nrm = full / (spacing * 0.45);
+		if (dot(nrm, nrm) < 1.0) {
+			offset = full;
+		}
+	}
+	float state = 1.0;
+	if ((ddgi.misc.w & DDGI_FLAG_CLASSIFY) != 0u) {
+		if (back_frac > ddgi.relocate.y || !near_geometry) {
+			state = 0.0;
+		}
+	}
+	imageStore(probe_data, ptexel, vec4(offset, state));
+#endif // MODE_RELOCATE
+}

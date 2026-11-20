@@ -483,6 +483,16 @@ layout(set = 1, binding = 36) uniform texture2D ssr_mip_level_buffer;
 // Realism fork: ray-traced sun visibility mask (white when the feature is off).
 layout(set = 1, binding = 37) uniform texture2D realism_rt_shadow_mask;
 
+// Realism fork: DDGI probe volume (rt_gi); black placeholders when the feature is off.
+#include "../realism_ddgi_data_inc.glsl"
+layout(set = 1, binding = 38) uniform texture2D ddgi_irradiance_atlas;
+layout(set = 1, binding = 39) uniform texture2D ddgi_distance_atlas;
+layout(set = 1, binding = 40) uniform texture2D ddgi_probe_data;
+layout(set = 1, binding = 41, std140) uniform RealismDDGIBlock {
+	DDGIParamsData data;
+}
+realism_ddgi_block;
+
 #endif
 
 vec4 normal_roughness_compatibility(vec4 p_normal_roughness) {
