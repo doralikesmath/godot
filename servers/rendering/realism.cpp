@@ -52,19 +52,20 @@ static const RealismPreset _presets[] = {
 	{ "mobile_ultra", "rt_shadows,rt_gi",
 			"rt_trace_scale=0.5,rt_spp=1,rt_temporal_alpha=0.1,rt_denoise_scale=1,"
 			"ddgi_spacing=1.0,ddgi_rays=64,ddgi_fixed_rays=16,ddgi_update_div=4,ddgi_hysteresis=0.98,ddgi_shadows=1,"
-			"ddgi_readbacks_per_frame=64,ddgi_max_probes=4096,rt_release_blas_scratch=1,rt_tlas_refit=1" },
+			"ddgi_readbacks_per_frame=64,ddgi_max_probes=4096,rt_release_blas_scratch=1,rt_tlas_refit=1,"
+			"rt_denoise_skip=1,rt_denoise_taps=9,rt_denoise_passes=2" },
 	{ "mobile_off", "", "" },
 	// Desktop real time (Q3 stage 1, plan #2): RT sun shadows traced at half resolution, RT GI on a real-time
 	// budget, temporal upscaling at 0.67 render scale (upscaler / upscale_scale: applied by the app's
-	// scripts/realism_gi.gd, the viewport is the app's). FSR2 (upscaler=2), not MetalFX temporal (1): on the M5
-	// MetalFX temporal runs a Neural Engine model whose inference intermittently fails ("ANE inference operation
-	// failed"), hanging the GPU (~1 in 60 launches, stage 2). Values from the M5 cost sweeps.
+	// scripts/realism_gi.gd, the viewport is the app's). FSR1 + TAA (upscaler=4): the most stable in the turn test
+	// (stage 0: 2F hall slats worst step 0.087 vs TAA 0.14-0.16) and the cheapest, Godot's own GPU code. Not
+	// FSR2 (2.5x TAA's slat shimmer), not MetalFX temporal (an intermittent GPU hang on the M5; stage 2).
 	{ "realtime_high", "rt_shadows,rt_gi",
-			"rt_trace_scale=0.5,upscaler=2,upscale_scale=0.67,"
+			"rt_trace_scale=0.5,upscaler=4,upscale_scale=0.67,"
 			// GI 96 rays, half the probes per frame + the ones within 4 m of the camera, 1 m spacing: ~2 ms at 1080p on
 			// the M5 (stage 2 matrix) with FLIP vs Cycles S2 0.445 / S4 0.527 (vs 0.472 / 0.538 at 128 rays, all probes, 0.75 m).
 			"ddgi_rays=96,ddgi_fixed_rays=32,ddgi_update_div=2,ddgi_spacing=1.0,ddgi_near_radius=4,ddgi_relocate_every=4,"
-			"rt_release_blas_scratch=1,rt_tlas_refit=1" },
+			"rt_release_blas_scratch=1,rt_tlas_refit=1,rt_denoise_skip=1" },
 };
 
 static void _apply_params(Realism *p_realism, const String &p_list) {
