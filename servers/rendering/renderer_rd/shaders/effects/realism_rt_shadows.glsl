@@ -296,7 +296,7 @@ void main() {
 			vec3 dir = normalize(L + (t * (r * cos(phi)) + b * (r * sin(phi))) * tan_half);
 			rayQueryEXT rq;
 			rayQueryInitializeEXT(rq, tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0xFF, origin, 0.0005, dir, 2000.0);
-			while (rayQueryProceedEXT(rq)) {
+			for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(rq); rq_guard++) {
 				// Only masked geometry is non-opaque, so every candidate runs its alpha program.
 				if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
 					uint rec_i = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);

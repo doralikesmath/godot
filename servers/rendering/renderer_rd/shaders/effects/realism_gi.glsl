@@ -232,7 +232,7 @@ vec3 sky_radiance(vec3 p_dir) {
 float sun_visibility(vec3 p_origin, vec3 p_dir) {
 	rayQueryEXT rq;
 	rayQueryInitializeEXT(rq, tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0xFF, p_origin, 0.0005, p_dir, 2000.0);
-	while (rayQueryProceedEXT(rq)) {
+	for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(rq); rq_guard++) {
 		if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
 			uint rec_i = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
 			if (rec_i == OPAQUE_INSTANCE_ID ||
@@ -303,7 +303,7 @@ void main() {
 
 	rayQueryEXT rq;
 	rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0xFF, origin, 0.0, dir, ddgi.trace.w);
-	while (rayQueryProceedEXT(rq)) {
+	for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(rq); rq_guard++) {
 		if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
 			uint rec_i = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
 			if (rec_i == OPAQUE_INSTANCE_ID ||

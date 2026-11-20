@@ -2627,7 +2627,11 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	const Realism *realism_params = Realism::get_singleton();
 	const bool realism_glass_refl = (realism_rt_refl || (!is_reflection_probe && realism_params != nullptr && realism_params->get_param("rt_glass_reflections", 0.0f) > 0.5f)) &&
 			realism_scene_rq && realism_gi != nullptr && realism_gi->has_records() && realism_rt != nullptr && realism_rt->get_tlas().is_valid();
-	p_render_data->scene_data->realism_flags = (realism_dir_shadow_skipped ? RenderSceneDataRD::REALISM_FLAG_RT_ALPHA_SHADOW : 0) | (realism_gi_ready ? RenderSceneDataRD::REALISM_FLAG_DDGI : 0) |
+	// rt_alpha_rq = 0 / ddgi_transparent = 0 switch the transparent pass's sun ray query / DDGI sampling off (diagnostics).
+	const bool realism_alpha_rq = realism_params == nullptr || realism_params->get_param("rt_alpha_rq", 1.0f) > 0.5f;
+	const bool realism_ddgi_transparent = realism_params == nullptr || realism_params->get_param("ddgi_transparent", 1.0f) > 0.5f;
+	p_render_data->scene_data->realism_flags = (realism_dir_shadow_skipped && realism_alpha_rq ? RenderSceneDataRD::REALISM_FLAG_RT_ALPHA_SHADOW : 0) |
+			(realism_gi_ready && realism_ddgi_transparent ? RenderSceneDataRD::REALISM_FLAG_DDGI : 0) |
 			(realism_glass_refl ? RenderSceneDataRD::REALISM_FLAG_RT_GLASS_REFLECTIONS : 0);
 	uint32_t transparent_pass_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, false);
 	p_render_data->scene_data->realism_flags = 0;

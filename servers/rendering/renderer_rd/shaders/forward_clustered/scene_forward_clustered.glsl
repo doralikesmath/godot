@@ -1134,7 +1134,7 @@ float realism_rt_sun_visibility(vec3 p_world_pos, vec3 p_light_dir_world, float 
 	rayQueryEXT rq;
 	// Transparent receivers are not in the TLAS (blended surfaces are skipped), so no self-hits.
 	rayQueryInitializeEXT(rq, realism_tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT | gl_RayFlagsOpaqueEXT, 0xFF, p_world_pos + L * 0.002, 0.0005, dir, 2000.0);
-	while (rayQueryProceedEXT(rq)) {
+	for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(rq); rq_guard++) {
 	}
 	return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
 }
@@ -1145,7 +1145,7 @@ float realism_rt_sun_visibility(vec3 p_world_pos, vec3 p_light_dir_world, float 
 vec3 realism_rt_glass_reflection(vec3 p_world_pos, vec3 p_world_dir, vec3 p_view_dir, float p_roughness, mat3 p_view_to_world) {
 	rayQueryEXT rq;
 	rayQueryInitializeEXT(rq, realism_tlas, gl_RayFlagsOpaqueEXT, 0xFF, p_world_pos + p_world_dir * 0.002, 0.001, p_world_dir, 200.0);
-	while (rayQueryProceedEXT(rq)) {
+	for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(rq); rq_guard++) {
 	}
 	if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
 		vec3 ref_vec = scene_data_block.data.radiance_inverse_xform * p_view_dir;
@@ -1180,7 +1180,7 @@ vec3 realism_rt_glass_reflection(vec3 p_world_pos, vec3 p_world_dir, vec3 p_view
 		if (directional_lights.data[i].shadow_opacity > 0.001) {
 			rayQueryEXT sq;
 			rayQueryInitializeEXT(sq, realism_tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT | gl_RayFlagsOpaqueEXT, 0xFF, hit + hn * 0.01, 0.0005, L, 2000.0);
-			while (rayQueryProceedEXT(sq)) {
+			for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(sq); rq_guard++) {
 			}
 			vis = rayQueryGetIntersectionTypeEXT(sq, true) != gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 - directional_lights.data[i].shadow_opacity : 1.0;
 		}
@@ -1841,6 +1841,30 @@ void fragment_shader(in SceneData scene_data) {
 		indirect_specular_light *= scene_data.IBL_exposure_normalization;
 		indirect_specular_light *= horizon * horizon;
 		indirect_specular_light *= scene_data.ambient_light_color_energy.a;
+		// Realism fork (ddgi_specular): the sky is only visible where the GI volume sees it. Indoors the open-sky
+		// specular washed rooms out once SDFGI was off. Occlude it by the volume: visibility = volume irradiance /
+		// blurred sky in the reflection direction (1 outdoors keeps the sharp sky), and fill the occluded part with
+		// the volume's irradiance (the room's colour, blurred).
+		if (bool(scene_data.flags & SCENE_DATA_FLAGS_REALISM_DDGI) && realism_ddgi_block.data.ambient.w > 0.0
+#ifdef USE_LIGHTMAP
+				&& !bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP)
+#endif
+		) {
+			vec3 spec_dir_world = normalize(mat3(inv_view_matrix) * mix(reflect(-view, normal), normal, roughness * roughness));
+			vec4 spec_ddgi = ddgi_sample_irradiance((inv_view_matrix * vec4(vertex, 1.0)).xyz, spec_dir_world, normalize(mat3(inv_view_matrix) * view));
+			vec3 spec_irr = spec_ddgi.rgb * realism_ddgi_block.data.bias.w;
+			vec2 blur_uv = vec3_to_oct_with_border(ref_vec, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
+#ifdef USE_RADIANCE_OCTMAP_ARRAY
+			vec3 sky_blur = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(blur_uv, MAX_ROUGHNESS_LOD), 0.0).rgb;
+#else
+			vec3 sky_blur = textureLod(sampler2D(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), blur_uv, MAX_ROUGHNESS_LOD).rgb;
+#endif
+			sky_blur *= scene_data.IBL_exposure_normalization * scene_data.ambient_light_color_energy.a;
+			float sky_l = dot(sky_blur, vec3(0.2126, 0.7152, 0.0722));
+			float vis = clamp(dot(spec_irr, vec3(0.2126, 0.7152, 0.0722)) / max(sky_l, 1e-4), 0.0, 1.0);
+			vec3 occluded = indirect_specular_light * vis + spec_irr * (1.0 - vis) * horizon * horizon;
+			indirect_specular_light = mix(indirect_specular_light, occluded, spec_ddgi.a * realism_ddgi_block.data.ambient.w);
+		}
 	}
 
 #if defined(CUSTOM_RADIANCE_USED)

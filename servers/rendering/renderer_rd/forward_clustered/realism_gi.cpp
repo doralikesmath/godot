@@ -663,6 +663,8 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 	u.ambient[0] = p_in.ambient_color.r;
 	u.ambient[1] = p_in.ambient_color.g;
 	u.ambient[2] = p_in.ambient_color.b;
+	// ddgi_specular: the scene shader occludes the sky's specular by the volume (see scene_forward_clustered.glsl).
+	u.ambient[3] = CLAMP(_p("ddgi_specular", 0.0f), 0.0f, 1.0f);
 	u.misc[3] = (_p("ddgi_relocate", 1.0f) > 0.5f ? 1u : 0u) | (_p("ddgi_classify", 1.0f) > 0.5f ? 2u : 0u) | (_p("ddgi_shadows", 1.0f) > 0.5f ? 4u : 0u);
 	rd->buffer_update(params_ubo, 0, sizeof(ParamsUBO), &u);
 

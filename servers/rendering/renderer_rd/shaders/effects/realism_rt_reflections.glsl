@@ -249,7 +249,7 @@ vec3 sky_radiance(vec3 p_dir, float p_lod) {
 
 // Traversal with the masked surfaces' alpha programs (a macro: ray queries stay out of function parameters).
 #define TRACE_QUERY(m_rq)                                                                                                                                                                                            \
-	while (rayQueryProceedEXT(m_rq)) {                                                                                                                                                                               \
+	for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(m_rq); rq_guard++) {                                                                                                                                                                               \
 		if (rayQueryGetIntersectionTypeEXT(m_rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {                                                                                                            \
 			uint rec_i = rayQueryGetIntersectionInstanceCustomIndexEXT(m_rq, false);                                                                                                                                 \
 			if (rec_i == OPAQUE_INSTANCE_ID || masked_hit_blocks(rec_i, uint(rayQueryGetIntersectionPrimitiveIndexEXT(m_rq, false)), rayQueryGetIntersectionBarycentricsEXT(m_rq, false), rayQueryGetIntersectionFrontFaceEXT(m_rq, false))) { \
