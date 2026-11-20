@@ -59,7 +59,10 @@ static const RealismPreset _presets[] = {
 	// scripts/realism_gi.gd, the viewport is the app's). Values from the M5 cost sweeps.
 	{ "realtime_high", "rt_shadows,rt_gi",
 			"rt_trace_scale=0.5,metalfx_scale=0.67,"
-			"ddgi_rays=96,ddgi_fixed_rays=32,ddgi_update_div=2,ddgi_relocate_every=4,rt_release_blas_scratch=1" },
+			// GI 96 rays, half the probes per frame + the ones within 4 m of the camera, 1 m spacing: ~2 ms at 1080p on
+			// the M5 (stage 2 matrix) with FLIP vs Cycles S2 0.445 / S4 0.527 (vs 0.472 / 0.538 at 128 rays, all probes, 0.75 m).
+			"ddgi_rays=96,ddgi_fixed_rays=32,ddgi_update_div=2,ddgi_spacing=1.0,ddgi_near_radius=4,ddgi_relocate_every=4,"
+			"rt_release_blas_scratch=1" },
 };
 
 static void _apply_params(Realism *p_realism, const String &p_list) {
