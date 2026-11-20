@@ -427,14 +427,19 @@ Vector<String> ShaderRD::_build_variant_stage_sources(uint32_t p_variant, Compil
 	}
 
 	if (_realism_is_ray_query_shader(general_defines) && !_realism_dump_dir().is_empty()) {
-		for (int i = 0; i < RD::SHADER_STAGE_MAX; i++) {
-			if (stage_sources[i].is_empty()) {
-				continue;
-			}
-			const String path = _realism_dump_dir().path_join(vformat("%s_v%d_%s.glsl", String(name).validate_filename(), p_variant, String(RD::SHADER_STAGE_NAMES[i]).to_lower()));
-			Ref<FileAccess> f = FileAccess::open(path, FileAccess::WRITE);
-			if (f.is_valid()) {
-				f->store_string(stage_sources[i]);
+		// Every material is its own version of the scene shader: name files by a hash of the source, so versions don't
+		// overwrite each other and identical sources are written once. Only colour-pass fragment stages carry the
+		// ray query (depth / material / SDF passes don't), so only those are written, at most 400 per run.
+		static int dumped = 0;
+		const String &frag = stage_sources[RD::SHADER_STAGE_FRAGMENT];
+		if (dumped < 400 && !frag.is_empty() && !frag.contains("#define MODE_RENDER_DEPTH")) {
+			const String path = _realism_dump_dir().path_join(vformat("%s_v%d_%s_fragment.glsl", String(name).validate_filename(), p_variant, frag.md5_text().substr(0, 10)));
+			if (!FileAccess::exists(path)) {
+				Ref<FileAccess> f = FileAccess::open(path, FileAccess::WRITE);
+				if (f.is_valid()) {
+					f->store_string(frag);
+					dumped++;
+				}
 			}
 		}
 	}
