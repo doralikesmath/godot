@@ -39,6 +39,46 @@ uint32_t Realism::_parse_features(const String &p_value) {
 	return mask;
 }
 
+// Realism fork (Q3 stage 2): fixed switch sets for the mobile real-time budget, applied before explicit
+// features/params. mobile_ultra = the S24 Ultra (Adreno 750, Vulkan ray queries): RT sun shadows traced at half
+// resolution + RT GI with coarse probes updated a quarter per frame (stage 1's starting values). mobile_off = every
+// ray-traced feature off (the MatePad, or an A/B baseline on the S24).
+struct RealismPreset {
+	const char *name;
+	const char *features; // replaces the feature set
+	const char *params;
+};
+static const RealismPreset _presets[] = {
+	{ "mobile_ultra", "rt_shadows,rt_gi",
+			"rt_trace_scale=0.5,rt_spp=1,rt_temporal_alpha=0.1,rt_denoise_scale=1,"
+			"ddgi_spacing=1.0,ddgi_rays=64,ddgi_fixed_rays=16,ddgi_update_div=4,ddgi_hysteresis=0.98,ddgi_shadows=1,"
+			"ddgi_readbacks_per_frame=64,ddgi_max_probes=4096" },
+	{ "mobile_off", "", "" },
+};
+
+static void _apply_params(Realism *p_realism, const String &p_list) {
+	for (const String &kv : p_list.split(",", false)) {
+		if (kv.contains("=")) {
+			p_realism->set_param(StringName(kv.get_slicec('=', 0).strip_edges()), kv.get_slicec('=', 1).to_float());
+		}
+	}
+}
+
+// "--name=value" from the engine's command line or the user arguments after "--"; the last one wins.
+static bool _cmdline_value(OS *p_os, const String &p_name, String &r_value) {
+	bool found = false;
+	const String prefix = "--" + p_name + "=";
+	for (const List<String> &list : { p_os->get_cmdline_args(), p_os->get_cmdline_user_args() }) {
+		for (const String &arg : list) {
+			if (arg.begins_with(prefix)) {
+				r_value = arg.substr(prefix.length());
+				found = true;
+			}
+		}
+	}
+	return found;
+}
+
 void Realism::register_project_settings() {
 	GLOBAL_DEF("rendering/realism/proof_pass", false);
 	GLOBAL_DEF("rendering/realism/rt_shadows", false);
@@ -60,18 +100,47 @@ void Realism::load_settings() {
 	}
 	OS *os = OS::get_singleton();
 	if (os) {
+		// Environment (REALISM_*) first, then the same switches from the command line (--realism-*), which is the
+		// only route on Android: the export preset's Command Line > Extra Args. In each, a preset applies first and
+		// explicit features/params override it.
+		String v;
+		String preset = os->has_environment("REALISM_PRESET") ? os->get_environment("REALISM_PRESET") : String();
+		if (_cmdline_value(os, "realism-preset", v)) {
+			preset = v;
+		}
+		if (!preset.is_empty()) {
+			bool known = false;
+			for (const RealismPreset &p : _presets) {
+				if (preset.strip_edges() == p.name) {
+					mask = _parse_features(p.features);
+					_apply_params(this, p.params);
+					known = true;
+				}
+			}
+			if (!known) {
+				WARN_PRINT("Realism: unknown preset \"" + preset + "\" (mobile_ultra, mobile_off).");
+			}
+		}
 		if (os->has_environment("REALISM_FEATURES")) {
 			mask = _parse_features(os->get_environment("REALISM_FEATURES"));
+		}
+		if (_cmdline_value(os, "realism-features", v)) {
+			mask = _parse_features(v);
 		}
 		if (os->has_environment("REALISM_DEBUG_VIEW")) {
 			set_debug_view(DebugView(os->get_environment("REALISM_DEBUG_VIEW").to_int()));
 		}
+		if (_cmdline_value(os, "realism-debug-view", v)) {
+			set_debug_view(DebugView(v.to_int()));
+		}
 		if (os->has_environment("REALISM_PARAMS")) {
-			for (const String &kv : os->get_environment("REALISM_PARAMS").split(",", false)) {
-				if (kv.contains("=")) {
-					set_param(StringName(kv.get_slicec('=', 0).strip_edges()), kv.get_slicec('=', 1).to_float());
-				}
-			}
+			_apply_params(this, os->get_environment("REALISM_PARAMS"));
+		}
+		if (_cmdline_value(os, "realism-params", v)) {
+			_apply_params(this, v);
+		}
+		if (!preset.is_empty()) {
+			print_line("Realism: preset " + preset);
 		}
 	}
 	features.store(mask, std::memory_order_relaxed);
