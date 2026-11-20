@@ -106,6 +106,12 @@ RealismGI::~RealismGI() {
 	if (refl_initialized && refl_version.is_valid()) {
 		refl_shader.version_free(refl_version);
 	}
+	if (ao_frame_ubo.is_valid()) {
+		rd->free_rid(ao_frame_ubo);
+	}
+	if (ao_initialized && ao_version.is_valid()) {
+		ao_shader.version_free(ao_version);
+	}
 }
 
 void RealismGI::_free_volume() {
@@ -939,5 +945,129 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		rs->set_stat("rtr_height", tsize.y);
 		rs->set_stat("rtr_frames", double(refl_frame));
 	}
+	return den_b;
+}
+
+/* Short-range RT AO */
+
+bool RealismGI::ao_supported_check() {
+	if (ao_initialized) {
+		return ao_supported;
+	}
+	ao_initialized = true;
+	RD *rd = RD::get_singleton();
+	if (!rd->has_feature(RD::SUPPORTS_RAY_QUERY)) {
+		return false;
+	}
+	Vector<String> modes;
+	modes.push_back("\n#define MODE_TRACE\n");
+	modes.push_back("\n#define MODE_TEMPORAL\n");
+	modes.push_back("\n#define MODE_DENOISE\n");
+	ao_shader.initialize(modes);
+	ao_version = ao_shader.version_create();
+	for (int i = 0; i < REFL_MAX; i++) {
+		RID s = ao_shader.version_get_shader(ao_version, i);
+		if (s.is_null()) {
+			ERR_PRINT("Realism RT AO: shader mode " + itos(i) + " failed to compile; rt_ao stays off.");
+			return false;
+		}
+		ao_pipelines[i] = rd->compute_pipeline_create(s);
+	}
+	ao_frame_ubo = rd->uniform_buffer_create(sizeof(AOFrameUBO));
+	ao_supported = true;
+	print_line("Realism RT AO: ready (ray query).");
+	return true;
+}
+
+RID RealismGI::render_ao(RealismRT *p_rt, const Ref<RenderSceneBuffersRD> &p_rb, RID p_depth, RID p_normal_roughness, const Transform3D &p_cam_transform, const Projection &p_projection, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform) {
+	if (!ao_supported_check() || p_rt == nullptr || p_rb.is_null() || p_depth.is_null() || p_normal_roughness.is_null()) {
+		return RID();
+	}
+	if (!p_rt->update_scene() || p_rt->get_tlas().is_null()) {
+		return RID();
+	}
+	RD *rd = RD::get_singleton();
+	MaterialStorage *mat_storage = MaterialStorage::get_singleton();
+	UniformSetCacheRD *cache = UniformSetCacheRD::get_singleton();
+	const Size2i size = p_rb->get_internal_size();
+	if (!p_rb->has_texture(RB_SCOPE_REALISM_RTAO, SNAME("noisy"))) {
+		const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+		for (const char *name : { "noisy", "history_a", "history_b", "denoise_a", "denoise_b" }) {
+			RID t = p_rb->create_texture(RB_SCOPE_REALISM_RTAO, StringName(name), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size, 1, 1, true);
+			rd->texture_clear(t, Color(1, 0, 0, 1), 0, 1, 0, 1);
+		}
+	}
+	ao_frame++;
+	AOFrameUBO ubo = {};
+	MaterialStorage::store_camera(p_projection.inverse(), ubo.inv_projection);
+	MaterialStorage::store_transform(p_cam_transform, ubo.cam_to_world);
+	MaterialStorage::store_camera(p_prev_projection * Projection(p_prev_cam_transform.affine_inverse()), ubo.prev_world_to_clip);
+	rd->buffer_update(ao_frame_ubo, 0, sizeof(AOFrameUBO), &ubo);
+
+	AOPushConstant pc = {};
+	pc.size[0] = size.x;
+	pc.size[1] = size.y;
+	pc.frame_index = uint32_t(ao_frame & 0xFFFF);
+	pc.spp = uint32_t(CLAMP(int(_p("rt_ao_spp", 1.0f)), 1, 16));
+	pc.radius = MAX(_p("rt_ao_radius", 0.6f), 0.01f);
+	pc.temporal_alpha = CLAMP(_p("rt_ao_temporal_alpha", 0.1f), 0.01f, 1.0f);
+	pc.normal_bias = _p("rt_ao_normal_bias", 0.005f);
+	pc.power = MAX(_p("rt_ao_power", 1.0f), 0.1f);
+
+	RID nearest = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	RID linear = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	RID noisy = p_rb->get_texture(RB_SCOPE_REALISM_RTAO, SNAME("noisy"));
+	RID hist_prev = p_rb->get_texture(RB_SCOPE_REALISM_RTAO, (ao_frame & 1) ? SNAME("history_a") : SNAME("history_b"));
+	RID hist_cur = p_rb->get_texture(RB_SCOPE_REALISM_RTAO, (ao_frame & 1) ? SNAME("history_b") : SNAME("history_a"));
+	RID den_a = p_rb->get_texture(RB_SCOPE_REALISM_RTAO, SNAME("denoise_a"));
+	RID den_b = p_rb->get_texture(RB_SCOPE_REALISM_RTAO, SNAME("denoise_b"));
+	auto set0 = [&](int p_mode) -> RID {
+		RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, p_depth }));
+		RD::Uniform u_nr(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest, p_normal_roughness }));
+		RD::Uniform u_frame(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 2, ao_frame_ubo);
+		return cache->get_cache(ao_shader.version_get_shader(ao_version, p_mode), 0, u_depth, u_nr, u_frame);
+	};
+
+	RENDER_TIMESTAMP("Realism RT AO Trace");
+	RD::ComputeListID cl = rd->compute_list_begin();
+	{
+		RD::Uniform u_tlas(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, p_rt->get_tlas());
+		RD::Uniform u_out(RD::UNIFORM_TYPE_IMAGE, 1, noisy);
+		rd->compute_list_bind_compute_pipeline(cl, ao_pipelines[REFL_TRACE]);
+		rd->compute_list_bind_uniform_set(cl, set0(REFL_TRACE), 0);
+		rd->compute_list_bind_uniform_set(cl, cache->get_cache(ao_shader.version_get_shader(ao_version, REFL_TRACE), 1, u_tlas, u_out), 1);
+		rd->compute_list_set_push_constant(cl, &pc, sizeof(AOPushConstant));
+		rd->compute_list_dispatch_threads(cl, size.x, size.y, 1);
+		rd->compute_list_add_barrier(cl);
+	}
+	{
+		RD::Uniform u_cur(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, noisy }));
+		RD::Uniform u_prev(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ linear, hist_prev }));
+		RD::Uniform u_out(RD::UNIFORM_TYPE_IMAGE, 2, hist_cur);
+		rd->compute_list_bind_compute_pipeline(cl, ao_pipelines[REFL_TEMPORAL]);
+		rd->compute_list_bind_uniform_set(cl, set0(REFL_TEMPORAL), 0);
+		rd->compute_list_bind_uniform_set(cl, cache->get_cache(ao_shader.version_get_shader(ao_version, REFL_TEMPORAL), 1, u_cur, u_prev, u_out), 1);
+		rd->compute_list_set_push_constant(cl, &pc, sizeof(AOPushConstant));
+		rd->compute_list_dispatch_threads(cl, size.x, size.y, 1);
+		rd->compute_list_add_barrier(cl);
+	}
+	{
+		const int steps[2] = { 1, 2 };
+		RID src[2] = { hist_cur, den_a };
+		RID dst[2] = { den_a, den_b };
+		rd->compute_list_bind_compute_pipeline(cl, ao_pipelines[REFL_DENOISE]);
+		rd->compute_list_bind_uniform_set(cl, set0(REFL_DENOISE), 0);
+		for (int i = 0; i < 2; i++) {
+			RD::Uniform u_in(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, src[i] }));
+			RD::Uniform u_out(RD::UNIFORM_TYPE_IMAGE, 1, dst[i]);
+			pc.step_size = steps[i];
+			pc.last_step = i == 1 ? 1u : 0u;
+			rd->compute_list_bind_uniform_set(cl, cache->get_cache(ao_shader.version_get_shader(ao_version, REFL_DENOISE), 1, u_in, u_out), 1);
+			rd->compute_list_set_push_constant(cl, &pc, sizeof(AOPushConstant));
+			rd->compute_list_dispatch_threads(cl, size.x, size.y, 1);
+			rd->compute_list_add_barrier(cl);
+		}
+	}
+	rd->compute_list_end();
 	return den_b;
 }

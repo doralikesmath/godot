@@ -9,10 +9,12 @@
 
 #include "realism_rt.h"
 #include "servers/rendering/renderer_rd/shaders/effects/realism_gi.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/effects/realism_rt_ao.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/realism_rt_reflections.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
 
 #define RB_SCOPE_REALISM_RTR SNAME("realism_rtr")
+#define RB_SCOPE_REALISM_RTAO SNAME("realism_rtao")
 
 namespace RendererRD {
 
@@ -192,6 +194,32 @@ private:
 	bool refl_supported = false;
 	uint64_t refl_frame = 0;
 
+	// Short-range RT AO (rt_ao).
+	struct AOPushConstant {
+		int32_t size[2];
+		uint32_t frame_index;
+		uint32_t spp;
+		float radius;
+		float temporal_alpha;
+		int32_t step_size;
+		float normal_bias;
+		float power;
+		uint32_t last_step;
+		uint32_t pad[2];
+	};
+	struct AOFrameUBO {
+		float inv_projection[16];
+		float cam_to_world[16];
+		float prev_world_to_clip[16];
+	};
+	RealismRtAoShaderRD ao_shader;
+	RID ao_version;
+	RID ao_pipelines[REFL_MAX]; // trace, temporal, denoise (same order as the reflection modes)
+	RID ao_frame_ubo;
+	bool ao_initialized = false;
+	bool ao_supported = false;
+	uint64_t ao_frame = 0;
+
 	Color _texture_mean(RID p_texture);
 	MaterialInfo _material_info(RID p_material);
 	bool _build_normals(const RealismRT::TLASSource &p_src, const RendererSceneRender::RealismRTInstance &p_inst, GeometryNormals &r_geometry);
@@ -210,6 +238,10 @@ public:
 	// Traces and blends the probes for this frame (once per frame). Returns true when the volume holds data.
 	bool update(RealismRT *p_rt, const FrameInputs &p_inputs);
 	bool is_ready() const { return ready; }
+
+	bool ao_supported_check();
+	// Short-range ray-traced AO (r = AO) at internal resolution, or RID().
+	RID render_ao(RealismRT *p_rt, const Ref<RenderSceneBuffersRD> &p_rb, RID p_depth, RID p_normal_roughness, const Transform3D &p_cam_transform, const Projection &p_projection, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform);
 
 	bool reflections_supported();
 	// Traces, accumulates and denoises reflections for this frame; returns the RGBA16F result (rgb radiance,

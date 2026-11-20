@@ -494,6 +494,8 @@ layout(set = 1, binding = 41, std140) uniform RealismDDGIBlock {
 realism_ddgi_block;
 // Realism fork: ray-traced reflections (rt_reflections): rgb radiance, a = weight; black when off.
 layout(set = 1, binding = 43) uniform texture2D realism_rt_reflection;
+// Realism fork: short-range ray-traced AO (rt_ao): r = AO; white when off.
+layout(set = 1, binding = 44) uniform texture2D realism_rt_ao;
 
 #endif
 

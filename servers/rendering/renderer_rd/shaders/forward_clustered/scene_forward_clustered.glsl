@@ -2072,6 +2072,11 @@ void fragment_shader(in SceneData scene_data) {
 		ao_light_affect = mix(ao_light_affect, max(ao_light_affect, implementation_data.ssao_light_affect), implementation_data.ssao_ao_affect);
 	}
 
+	// Realism fork: short-range ray-traced AO; it also darkens lightmapped ambient (hybrid mode's moving-object occlusion).
+	if (bool(scene_data.flags & SCENE_DATA_FLAGS_REALISM_RT_AO)) {
+		ao = min(ao, texelFetch(sampler2D(realism_rt_ao, SAMPLER_NEAREST_CLAMP), ivec2(gl_FragCoord.xy), 0).r);
+	}
+
 	{ // process reflections
 
 		vec4 reflection_accum = vec4(0.0, 0.0, 0.0, 0.0);

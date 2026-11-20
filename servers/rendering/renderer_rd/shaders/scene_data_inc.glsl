@@ -15,6 +15,7 @@
 #define SCENE_DATA_FLAGS_REALISM_DDGI (1 << 9) // Realism fork: rt_gi probe volume
 #define SCENE_DATA_FLAGS_REALISM_RT_ALPHA_SHADOW (1 << 10) // Realism fork: ray-queried sun visibility (non-opaque passes)
 #define SCENE_DATA_FLAGS_REALISM_RT_REFLECTIONS (1 << 11) // Realism fork: ray-traced reflections replace probe/SSR specular
+#define SCENE_DATA_FLAGS_REALISM_RT_AO (1 << 12) // Realism fork: short-range ray-traced AO
 
 struct SceneData {
 	mat4 projection_matrix;

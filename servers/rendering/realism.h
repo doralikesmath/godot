@@ -31,6 +31,7 @@ public:
 		FEATURE_RT_SHADOWS = 1, // Reserved: ray-traced shadows (Metal ray query).
 		FEATURE_RT_REFLECTIONS = 2, // Reserved: ray-traced reflections.
 		FEATURE_RT_GI = 3, // Reserved: ray-traced dynamic GI.
+		FEATURE_RT_AO = 4, // Short-range ray-traced ambient occlusion (contact).
 		FEATURE_MAX = 32,
 	};
 

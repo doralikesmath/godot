@@ -47,6 +47,7 @@ public:
 	static constexpr uint32_t REALISM_FLAG_DDGI = 1u << 9; // == SCENE_DATA_FLAGS_REALISM_DDGI
 	static constexpr uint32_t REALISM_FLAG_RT_ALPHA_SHADOW = 1u << 10; // == SCENE_DATA_FLAGS_REALISM_RT_ALPHA_SHADOW
 	static constexpr uint32_t REALISM_FLAG_RT_REFLECTIONS = 1u << 11; // == SCENE_DATA_FLAGS_REALISM_RT_REFLECTIONS
+	static constexpr uint32_t REALISM_FLAG_RT_AO = 1u << 12; // == SCENE_DATA_FLAGS_REALISM_RT_AO
 	Transform3D cam_transform;
 	Projection cam_projection;
 	Vector2 taa_jitter;

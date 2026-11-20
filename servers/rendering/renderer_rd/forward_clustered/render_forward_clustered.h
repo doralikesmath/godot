@@ -817,6 +817,9 @@ protected:
 	// Realism fork: ray-traced reflections with hit lighting (rt_reflections).
 	RID realism_rt_reflection; // Valid only between the RT pass and the end of this frame's opaque pass.
 	bool _realism_rt_reflections_active(bool p_is_reflection_probe, const Ref<RenderSceneBuffersRD> &p_rb);
+	// Realism fork: short-range ray-traced AO (rt_ao).
+	RID realism_rt_ao;
+	bool _realism_rt_ao_active(bool p_is_reflection_probe, const Ref<RenderSceneBuffersRD> &p_rb);
 	// Realism fork: fragment-stage ray queries (REALISM_RAY_QUERY scene shader define, set at init on
 	// ray-query devices when rt_shadows starts on or REALISM_PARAMS has scene_ray_query=1). With RT
 	// shadows on, the RT sun skips its shadow map; non-opaque passes ray-query the sun instead.

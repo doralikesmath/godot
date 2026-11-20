@@ -12,7 +12,7 @@
 
 Realism *Realism::singleton = nullptr;
 
-static const char *_feature_names[] = { "proof_pass", "rt_shadows", "rt_reflections", "rt_gi" };
+static const char *_feature_names[] = { "proof_pass", "rt_shadows", "rt_reflections", "rt_gi", "rt_ao" };
 static constexpr uint32_t FEATURE_NAME_COUNT = sizeof(_feature_names) / sizeof(_feature_names[0]);
 
 uint32_t Realism::_parse_features(const String &p_value) {
@@ -55,10 +55,12 @@ static const RealismPreset _presets[] = {
 			"ddgi_readbacks_per_frame=64,ddgi_max_probes=4096,rt_release_blas_scratch=1" },
 	{ "mobile_off", "", "" },
 	// Desktop real time (Q3 stage 1, plan #2): RT sun shadows traced at half resolution, RT GI on a real-time
-	// budget, MetalFX temporal upscaling at 0.67 render scale (metalfx_scale: applied by the app's
-	// scripts/realism_gi.gd, the viewport is the app's). Values from the M5 cost sweeps.
+	// budget, temporal upscaling at 0.67 render scale (upscaler / upscale_scale: applied by the app's
+	// scripts/realism_gi.gd, the viewport is the app's). FSR2 (upscaler=2), not MetalFX temporal (1): on the M5
+	// MetalFX temporal runs a Neural Engine model whose inference intermittently fails ("ANE inference operation
+	// failed"), hanging the GPU (~1 in 60 launches, stage 2). Values from the M5 cost sweeps.
 	{ "realtime_high", "rt_shadows,rt_gi",
-			"rt_trace_scale=0.5,metalfx_scale=0.67,"
+			"rt_trace_scale=0.5,upscaler=2,upscale_scale=0.67,"
 			// GI 96 rays, half the probes per frame + the ones within 4 m of the camera, 1 m spacing: ~2 ms at 1080p on
 			// the M5 (stage 2 matrix) with FLIP vs Cycles S2 0.445 / S4 0.527 (vs 0.472 / 0.538 at 128 rays, all probes, 0.75 m).
 			"ddgi_rays=96,ddgi_fixed_rays=32,ddgi_update_div=2,ddgi_spacing=1.0,ddgi_near_radius=4,ddgi_relocate_every=4,"
@@ -93,6 +95,7 @@ void Realism::register_project_settings() {
 	GLOBAL_DEF("rendering/realism/rt_shadows", false);
 	GLOBAL_DEF("rendering/realism/rt_reflections", false);
 	GLOBAL_DEF("rendering/realism/rt_gi", false);
+	GLOBAL_DEF("rendering/realism/rt_ao", false);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/realism/debug_view", PROPERTY_HINT_ENUM, "None,Proof Grayscale,False Color Luminance"), 0);
 	GLOBAL_DEF("rendering/realism/preset", ""); // A preset name (realtime_high, mobile_ultra, mobile_off); env/args override it.
 }
@@ -258,6 +261,7 @@ void Realism::_bind_methods() {
 	BIND_ENUM_CONSTANT(FEATURE_RT_SHADOWS);
 	BIND_ENUM_CONSTANT(FEATURE_RT_REFLECTIONS);
 	BIND_ENUM_CONSTANT(FEATURE_RT_GI);
+	BIND_ENUM_CONSTANT(FEATURE_RT_AO);
 	BIND_ENUM_CONSTANT(FEATURE_MAX);
 
 	BIND_ENUM_CONSTANT(DEBUG_VIEW_NONE);

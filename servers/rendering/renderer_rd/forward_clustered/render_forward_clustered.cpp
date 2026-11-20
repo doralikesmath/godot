@@ -1789,6 +1789,17 @@ bool RenderForwardClustered::_realism_rt_gi_enabled() {
 	return _realism_gi_object()->is_supported();
 }
 
+bool RenderForwardClustered::_realism_rt_ao_active(bool p_is_reflection_probe, const Ref<RenderSceneBuffersRD> &p_rb) {
+	const Realism *realism = Realism::get_singleton();
+	if (p_is_reflection_probe || realism == nullptr || !realism->is_feature_enabled(Realism::FEATURE_RT_AO) || realism_rt == nullptr || !realism_rt->is_supported()) {
+		return false;
+	}
+	if (p_rb.is_null() || p_rb->get_view_count() != 1) {
+		return false;
+	}
+	return _realism_gi_object()->ao_supported_check();
+}
+
 bool RenderForwardClustered::_realism_rt_reflections_active(bool p_is_reflection_probe, const Ref<RenderSceneBuffersRD> &p_rb) {
 	const Realism *realism = Realism::get_singleton();
 	if (p_is_reflection_probe || realism == nullptr || !realism->is_feature_enabled(Realism::FEATURE_RT_REFLECTIONS) || realism_rt == nullptr || !realism_rt->is_supported()) {
@@ -1820,6 +1831,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	realism_rt_mask = RID();
 	const bool realism_rt_refl = rb_data.is_valid() && _realism_rt_reflections_active(is_reflection_probe, rb);
 	realism_rt_reflection = RID();
+	const bool realism_rt_ao_on = rb_data.is_valid() && _realism_rt_ao_active(is_reflection_probe, rb);
+	realism_rt_ao = RID();
 	const bool realism_rt_gi = _realism_rt_gi_enabled();
 	realism_dir_shadow_skipped = false;
 	if (realism_scene_rq && realism_rt != nullptr && !is_reflection_probe && realism_rt->is_supported()) {
@@ -2047,10 +2060,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 					ce_needs_normal_roughness ||
 					get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_NORMAL_BUFFER ||
 					scene_state.used_normal_texture ||
-					realism_rt_shadows || realism_rt_refl) {
+					realism_rt_shadows || realism_rt_refl || realism_rt_ao_on) {
 				depth_pass_mode = PASS_MODE_DEPTH_NORMAL_ROUGHNESS;
 			}
-		} else if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_NORMAL_BUFFER || scene_state.used_normal_texture || realism_rt_shadows || realism_rt_refl) {
+		} else if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_NORMAL_BUFFER || scene_state.used_normal_texture || realism_rt_shadows || realism_rt_refl || realism_rt_ao_on) {
 			depth_pass_mode = PASS_MODE_DEPTH_NORMAL_ROUGHNESS;
 		}
 
@@ -2351,6 +2364,20 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		RENDER_TIMESTAMP("Realism RT Reflections End");
 	}
 
+	if (realism_rt_ao_on && rb_data->has_normal_roughness()) {
+		// Realism fork: short-range ray-traced AO (trace + temporal + denoise).
+		RENDER_TIMESTAMP("Realism RT AO");
+		RD::get_singleton()->draw_command_begin_label("Realism RT AO");
+		const RenderSceneDataRD *sd = p_render_data->scene_data;
+		Projection prev_correction;
+		prev_correction.set_depth_correction(sd->flip_y);
+		prev_correction.add_jitter_offset(sd->prev_taa_jitter);
+		realism_rt_ao = realism_gi->render_ao(realism_rt, rb, rb->get_depth_texture(0), rb_data->get_normal_roughness(0), sd->cam_transform,
+				sd->get_cam_projection(), prev_correction * sd->prev_cam_projection, sd->prev_cam_transform);
+		RD::get_singleton()->draw_command_end_label();
+		RENDER_TIMESTAMP("Realism RT AO End");
+	}
+
 	if (current_cluster_builder) {
 		base_specialization.cluster_has_area_light = current_cluster_builder->get_cluster_count_by_type(ClusterBuilderRD::ELEMENT_TYPE_AREA_LIGHT) != 0;
 	}
@@ -2365,7 +2392,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	// Shadow pass can change the base uniform set samplers.
 	_update_render_base_uniform_set();
 
-	p_render_data->scene_data->realism_flags = (realism_rt_mask.is_valid() ? RenderSceneDataRD::REALISM_FLAG_RT_SHADOW : 0) | (realism_gi_ready ? RenderSceneDataRD::REALISM_FLAG_DDGI : 0) | (realism_rt_reflection.is_valid() ? RenderSceneDataRD::REALISM_FLAG_RT_REFLECTIONS : 0);
+	p_render_data->scene_data->realism_flags = (realism_rt_mask.is_valid() ? RenderSceneDataRD::REALISM_FLAG_RT_SHADOW : 0) | (realism_gi_ready ? RenderSceneDataRD::REALISM_FLAG_DDGI : 0) | (realism_rt_reflection.is_valid() ? RenderSceneDataRD::REALISM_FLAG_RT_REFLECTIONS : 0) | (realism_rt_ao.is_valid() ? RenderSceneDataRD::REALISM_FLAG_RT_AO : 0);
 	if (realism_dir_shadow_skipped && !realism_rt_mask.is_valid()) {
 		p_render_data->scene_data->realism_flags |= RenderSceneDataRD::REALISM_FLAG_RT_ALPHA_SHADOW; // No mask this frame: ray query.
 	}
@@ -3975,6 +4002,15 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
 		const bool use_refl = realism_rt_reflection.is_valid() && (p_render_list == RENDER_LIST_OPAQUE || p_render_list == RENDER_LIST_MOTION);
 		u.append_id(use_refl ? realism_rt_reflection : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
+		uniforms.push_back(u);
+	}
+	{
+		// Realism fork: short-range RT AO (r = AO) for the opaque passes; white when off.
+		RD::Uniform u;
+		u.binding = 44;
+		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		const bool use_ao = realism_rt_ao.is_valid() && (p_render_list == RENDER_LIST_OPAQUE || p_render_list == RENDER_LIST_MOTION);
+		u.append_id(use_ao ? realism_rt_ao : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE));
 		uniforms.push_back(u);
 	}
 	if (realism_scene_rq) {
