@@ -516,6 +516,26 @@ void RealismRT::_update_scene() {
 	MeshStorage *ms = MeshStorage::get_singleton();
 	stats.instances = instances.size();
 	stats.blas_built = 0;
+	// After a GPU error, the builds of a discarded command buffer never ran, yet their BLASes are cached as valid: a
+	// later ray query would traverse uninitialised memory (the next watchdog hang). Rebuild everything.
+	const uint32_t err_epoch = Realism::gpu_error_epoch.load();
+	if (err_epoch != gpu_error_epoch_seen) {
+		gpu_error_epoch_seen = err_epoch;
+		RD *rde = RD::get_singleton();
+		for (KeyValue<uint64_t, BLASEntry> &E : blas_cache) {
+			if (E.value.blas.is_valid() && rde->acceleration_structure_is_valid(E.value.blas)) {
+				rde->free_rid(E.value.blas);
+			}
+			if (E.value.float_vertices.is_valid()) {
+				rde->free_rid(E.value.float_vertices);
+			}
+		}
+		blas_cache.clear();
+		blas_cache_changed = true;
+		tlas_valid = false;
+		gpu_error_resets++;
+		print_line(vformat("Realism RT: GPU error reported (epoch %d): rebuilding every acceleration structure.", err_epoch));
+	}
 	stats.blas_deferred = 0;
 	stats.skipped_surfaces = 0;
 	stats.masked_surfaces = 0;
@@ -749,6 +769,7 @@ void RealismRT::_update_scene() {
 		realism->set_stat("rt_blas_count", stats.blas_count);
 		realism->set_stat("rt_blas_built", stats.blas_built);
 		realism->set_stat("rt_blas_deferred", stats.blas_deferred);
+		realism->set_stat("rt_gpu_error_resets", gpu_error_resets);
 		realism->set_stat("rt_blas_decoded", stats.blas_decoded);
 		realism->set_stat("rt_blas_triangles", double(stats.blas_triangles));
 		realism->set_stat("rt_lod_instances", stats.lod_instances);

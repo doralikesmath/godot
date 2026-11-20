@@ -26,6 +26,14 @@ class Realism : public Object {
 	static Realism *singleton;
 
 public:
+	// GPU error epoch: bumped by a rendering driver whenever a command buffer completes with an error (a watchdog
+	// hang, or a buffer discarded during GPU recovery). Its work may be lost, so the RT scene rebuilds every
+	// acceleration structure and the GI volume when it changes (RealismRT::update_scene).
+	static inline std::atomic<uint32_t> gpu_error_epoch{ 0 };
+
+private:
+
+public:
 	enum Feature {
 		FEATURE_PROOF_PASS = 0, // Scaffold round trip: grayscale in the tonemap pass.
 		FEATURE_RT_SHADOWS = 1, // Reserved: ray-traced shadows (Metal ray query).

@@ -48,6 +48,7 @@
 /* permissions and limitations under the License.                         */
 /**************************************************************************/
 
+#include "servers/rendering/realism.h"
 #include "metal3_objects.h"
 
 #include "drivers/metal/metal_utils.h"
@@ -81,6 +82,7 @@ static void realism_report_cb_error(MTL::CommandBuffer *p_cb) {
 	if (p_cb->status() != MTL::CommandBufferStatusError) {
 		return;
 	}
+	Realism::gpu_error_epoch.fetch_add(1); // Lost work (e.g. acceleration-structure builds): the RT scene rebuilds.
 	const uint32_t n = realism_cb_error_reports.fetch_add(1);
 	if (n >= 16) {
 		return;

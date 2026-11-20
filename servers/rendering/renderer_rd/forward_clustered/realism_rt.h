@@ -136,6 +136,8 @@ private:
 		uint32_t capacity = 0;
 	};
 	LocalVector<TLASSlot> tlas_ring;
+	uint32_t gpu_error_epoch_seen = 0; // Realism::gpu_error_epoch at the last full rebuild.
+	uint32_t gpu_error_resets = 0;
 	uint32_t tlas_ring_index = 0;
 	uint64_t tlas_hash = 0;
 	bool tlas_valid = false;

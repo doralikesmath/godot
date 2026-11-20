@@ -202,6 +202,7 @@ private:
 	RID gather_frame_ubo;
 	bool gather_supported = false;
 	uint64_t gather_frame = 0;
+	uint32_t gpu_error_epoch_seen = 0; // Realism::gpu_error_epoch when the volume was last (re)created.
 
 	// Short-range RT AO (rt_ao).
 	struct AOPushConstant {

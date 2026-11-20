@@ -191,6 +191,11 @@ void RealismGI::_update_grid(RealismRT *p_rt) {
 	mix(&counts, sizeof(counts));
 	mix(&r, sizeof(r));
 	mix(&fr, sizeof(fr));
+	const uint32_t err_epoch = Realism::gpu_error_epoch.load();
+	if (err_epoch != gpu_error_epoch_seen) { // A failed command buffer may have left the atlases half written.
+		gpu_error_epoch_seen = err_epoch;
+		grid_hash = 0;
+	}
 	if (h == grid_hash && (irradiance_atlas.is_valid() || total_probes == 0)) {
 		return;
 	}
