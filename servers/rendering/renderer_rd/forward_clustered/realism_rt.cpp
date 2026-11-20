@@ -117,7 +117,45 @@ RealismRT::SurfaceClass RealismRT::_classify_material(RID p_material, MaskedReco
 		return SURFACE_OPAQUE;
 	}
 	// Alpha-tested or discarding: recognise the alpha program from the material's parameters.
-	auto param = [&](const char *p_name) -> Variant { return mst->material_get_param(p_material, StringName(p_name)); };
+	auto param = [&](const char *p_name) -> Variant {
+		Variant v = mst->material_get_param(p_material, StringName(p_name));
+		return v.get_type() == Variant::NIL && sd->uniforms.has(StringName(p_name)) ? sd->get_default_parameter(StringName(p_name)) : v;
+	};
+	// 1. The documented contract (any shader): realism_alpha_program = 1 (texture) with realism_alpha_texture,
+	//    realism_alpha_channel (0 = alpha, 1 = red), realism_alpha_threshold (0.5), realism_alpha_uv_scale /
+	//    realism_alpha_uv_offset (Vector2); or = 2 (holes on a UV grid) with realism_holes_pitch, realism_holes_radius,
+	//    realism_holes_square.
+	Variant prog = param("realism_alpha_program");
+	if (prog.get_type() == Variant::INT || prog.get_type() == Variant::FLOAT) {
+		const int pr = int(prog);
+		if (pr == 2) {
+			r_record.program = ALPHA_PROGRAM_PERFORATED;
+			r_record.p0[0] = MAX(float(param("realism_holes_pitch")), 1e-4f);
+			r_record.p0[1] = float(param("realism_holes_radius"));
+			r_record.p0[2] = bool(param("realism_holes_square")) ? 1.0f : 0.0f;
+			return SURFACE_MASKED;
+		}
+		Variant at = param("realism_alpha_texture");
+		if (pr == 1 && at.get_type() == Variant::RID && RID(at).is_valid()) {
+			r_record.program = ALPHA_PROGRAM_TEXTURE;
+			Variant th = param("realism_alpha_threshold");
+			r_record.p0[0] = (th.get_type() == Variant::FLOAT || th.get_type() == Variant::INT) ? float(th) : 0.5f;
+			Variant us = param("realism_alpha_uv_scale");
+			Variant uo = param("realism_alpha_uv_offset");
+			const Vector2 scale = us.get_type() == Variant::VECTOR2 ? Vector2(us) : Vector2(1, 1);
+			const Vector2 offset = uo.get_type() == Variant::VECTOR2 ? Vector2(uo) : Vector2();
+			r_record.p0[1] = scale.x;
+			r_record.p0[2] = scale.y;
+			r_record.p0[3] = offset.x;
+			r_record.p1[0] = offset.y;
+			r_record.p1[1] = 1.0f;
+			r_record.p1[2] = int(param("realism_alpha_channel")) == 1 ? 1.0f : 0.0f;
+			r_texture = at;
+			return SURFACE_MASKED;
+		}
+	}
+	// 2. Deprecated name detection (kept until apps declare the contract): pitch/radius/square holes; opacity_tex /
+	//    albedo_tex alpha; StandardMaterial3D's texture_albedo + alpha_scissor_threshold (not deprecated).
 	Variant pitch = param("pitch");
 	Variant radius = param("radius");
 	if (pitch.get_type() == Variant::FLOAT && radius.get_type() == Variant::FLOAT) {
