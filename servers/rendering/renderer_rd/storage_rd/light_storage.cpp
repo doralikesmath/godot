@@ -30,6 +30,8 @@
 
 #include "light_storage.h"
 
+#include "servers/rendering/realism.h"
+
 #include "core/config/project_settings.h"
 #include "core/math/geometry_3d.h"
 #include "core/os/os.h"
@@ -1790,6 +1792,7 @@ bool LightStorage::reflection_probe_instance_begin_render(RID p_instance, RID p_
 		atlas->update_always = update_always;
 	}
 
+	const bool fix = _realism_probe_atlas_fix();
 	if (rpi->atlas_index == -1) {
 		for (int i = 0; i < atlas->reflections.size(); i++) {
 			if (atlas->reflections[i].owner.is_null()) {
@@ -1800,16 +1803,33 @@ bool LightStorage::reflection_probe_instance_begin_render(RID p_instance, RID p_
 		//find the one used last
 		if (rpi->atlas_index == -1) {
 			//everything is in use, find the one least used via LRU
-			uint64_t pass_min = 0;
+			// Realism fork (probe_atlas_fix): the stock search starts at 0, so "last_pass < pass_min" never holds and a
+			// full atlas never hands out a slot. Take the least recently used one that wasn't used this frame, and
+			// tell its previous owner it lost the slot.
+			uint64_t pass_min = fix ? UINT64_MAX : 0;
+			const uint64_t this_frame = RSG::rasterizer->get_frame_number();
 
 			for (int i = 0; i < atlas->reflections.size(); i++) {
 				ReflectionProbeInstance *rpi2 = reflection_probe_instance_owner.get_or_null(atlas->reflections[i].owner);
+				if (fix && (rpi2 == nullptr || rpi2->last_pass >= this_frame || rpi2->rendering)) {
+					continue;
+				}
 				if (rpi2->last_pass < pass_min) {
 					pass_min = rpi2->last_pass;
 					rpi->atlas_index = i;
 				}
 			}
+			if (fix && rpi->atlas_index != -1) {
+				ReflectionProbeInstance *prev = reflection_probe_instance_owner.get_or_null(atlas->reflections[rpi->atlas_index].owner);
+				if (prev) {
+					prev->atlas_index = -1;
+					prev->ready = false;
+					prev->dirty = true;
+					prev->rendering = false;
+				}
+			}
 		}
+		rpi->ready = false; // A new slot holds nothing of this probe yet.
 	}
 
 	if (rpi->atlas_index != -1) { // should we fail if this is still -1 ?
@@ -1867,6 +1887,7 @@ bool LightStorage::reflection_probe_instance_postprocess_step(RID p_instance) {
 		atlas->reflections.write[rpi->atlas_index].data.create_reflection_fast_filter(false);
 		rpi->rendering = false;
 		rpi->processing_layer = 1;
+		rpi->ready = true;
 		return true;
 	}
 
@@ -1876,6 +1897,7 @@ bool LightStorage::reflection_probe_instance_postprocess_step(RID p_instance) {
 	if (rpi->processing_layer == (int)atlas->reflections[rpi->atlas_index].data.layers[0].mipmaps.size()) {
 		rpi->rendering = false;
 		rpi->processing_layer = 1;
+		rpi->ready = true;
 		return true;
 	}
 
@@ -1955,6 +1977,13 @@ void LightStorage::set_max_reflection_probes(const uint32_t p_max_reflection_pro
 	reflection_buffer = RD::get_singleton()->storage_buffer_create(sizeof(ReflectionData) * max_reflections);
 }
 
+// Realism fork: reflection-atlas fixes (LRU slot reuse, owner reset, skip probes without a complete render) behind
+// the probe_atlas_fix param (default off: stock behaviour).
+bool LightStorage::_realism_probe_atlas_fix() const {
+	const Realism *r = Realism::get_singleton();
+	return r && r->get_param("probe_atlas_fix", 0.0f) > 0.5f;
+}
+
 void LightStorage::update_reflection_probe_buffer(RenderDataRD *p_render_data, const PagedArray<RID> &p_reflections, const Transform3D &p_camera_inverse_transform, RID p_environment) {
 	ForwardIDStorage *forward_id_storage = ForwardIDStorage::get_singleton();
 
@@ -1967,6 +1996,11 @@ void LightStorage::update_reflection_probe_buffer(RenderDataRD *p_render_data, c
 
 		ReflectionProbeInstance *rpi = reflection_probe_instance_owner.get_or_null(p_reflections[i]);
 		if (!rpi) {
+			continue;
+		}
+		if (_realism_probe_atlas_fix() && (rpi->atlas_index < 0 || !rpi->ready)) {
+			// Realism fork: no slot yet, or a slot still being (re)rendered: sampling it reads another probe's
+			// data or, at index -1, black (the interior blackouts of grown/overlapping probes). Leave it out.
 			continue;
 		}
 		ReflectionProbe *probe = reflection_probe_owner.get_or_null(rpi->probe);

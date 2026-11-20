@@ -293,6 +293,7 @@ private:
 
 		bool dirty = true;
 		bool rendering = false;
+		bool ready = false; // Realism fork (probe_atlas_fix): its atlas slot holds a complete render of this probe.
 		int processing_layer = 1;
 
 		uint64_t last_pass = 0;
@@ -1004,6 +1005,7 @@ public:
 	void free_reflection_data();
 	void set_max_reflection_probes(const uint32_t p_max_reflection_probes);
 	RID get_reflection_probe_buffer() { return reflection_buffer; }
+	bool _realism_probe_atlas_fix() const;
 	void update_reflection_probe_buffer(RenderDataRD *p_render_data, const PagedArray<RID> &p_reflections, const Transform3D &p_camera_inverse_transform, RID p_environment);
 	static RD::DataFormat get_reflection_probe_color_format();
 	static uint32_t get_reflection_probe_color_usage_bits(bool p_storage);
