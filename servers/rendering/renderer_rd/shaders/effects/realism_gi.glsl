@@ -49,8 +49,15 @@ ddgi_block;
 layout(rgba16f, set = 0, binding = 1) uniform restrict image2D ddgi_ray_image; // x: ray, y: probe slot
 layout(rgba32f, set = 0, binding = 2) uniform restrict image2D probe_data; // xyz: offset, w: 1 = active
 
+// The probes updated this frame (dispatch slot -> probe index), built on the CPU: all probes, or the ones near
+// the camera plus a round-robin share of the rest (later: the ones around moving objects, for the hybrid mode).
+layout(set = 0, binding = 3, std430) restrict readonly buffer ProbeList {
+	uint data[];
+}
+probe_list;
+
 layout(push_constant, std430) uniform Params {
-	uint probe_phase; // probes updated this frame: slot * probe_div + probe_phase
+	uint probe_phase; // (unused: see probe_list)
 	uint probe_div;
 	uint probe_slots;
 	uint frame;
@@ -62,7 +69,7 @@ layout(push_constant, std430) uniform Params {
 params;
 
 int slot_probe(uint p_slot) {
-	return int(p_slot * params.probe_div + params.probe_phase);
+	return int(probe_list.data[p_slot]);
 }
 
 vec3 spherical_fibonacci(float p_i, float p_n) {
@@ -371,7 +378,7 @@ void main() {
 	const int N = TILE_INTERIOR;
 	ivec2 lt = ivec2(gl_LocalInvocationID.xy);
 	ivec2 tile = ptexel * (N + 2);
-	bool first = ddgi.misc.z < params.probe_div;
+	bool first = ddgi.misc.z == 0u; // The first frame after a reset updates every probe with no history.
 	if (all(greaterThanEqual(lt, ivec2(1))) && all(lessThanEqual(lt, ivec2(N)))) {
 		vec2 oct = (vec2(lt - 1) + 0.5) / float(N) * 2.0 - 1.0;
 		vec3 tdir = oct_to_vec3(oct);

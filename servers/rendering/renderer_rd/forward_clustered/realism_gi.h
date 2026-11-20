@@ -51,6 +51,7 @@ public:
 	struct Stats {
 		uint32_t probes = 0;
 		uint32_t probes_updated = 0;
+		uint32_t probes_near = 0; // Updated this frame for being within ddgi_near_radius of the camera.
 		uint32_t rays = 0;
 		uint32_t records = 0;
 		uint32_t triangles = 0;
@@ -124,6 +125,8 @@ private:
 	RID distance_atlas;
 	RID probe_data;
 	RID ray_data;
+	RID probe_list_buffer; // uint per updated probe (capacity: total probes)
+	LocalVector<uint32_t> probe_list;
 
 	// Grid.
 	Vector3 grid_origin;

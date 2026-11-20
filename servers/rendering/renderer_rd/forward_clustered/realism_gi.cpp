@@ -110,7 +110,7 @@ RealismGI::~RealismGI() {
 
 void RealismGI::_free_volume() {
 	RD *rd = RD::get_singleton();
-	for (RID *t : { &irradiance_atlas, &distance_atlas, &probe_data, &ray_data }) {
+	for (RID *t : { &irradiance_atlas, &distance_atlas, &probe_data, &ray_data, &probe_list_buffer }) {
 		if (t->is_valid()) {
 			rd->free_rid(*t);
 			*t = RID();
@@ -214,6 +214,7 @@ void RealismGI::_update_grid(RealismRT *p_rt) {
 			probes_per_row * (DISTANCE_INTERIOR + 2), rows * (DISTANCE_INTERIOR + 2), Color(0, 0, 0, 0));
 	probe_data = make(RD::DATA_FORMAT_R32G32B32A32_SFLOAT, probes_per_row, rows, Color(0, 0, 0, 1)); // Active, no offset.
 	ray_data = make(RD::DATA_FORMAT_R16G16B16A16_SFLOAT, rays, int(total_probes), Color(0, 0, 0, 0));
+	probe_list_buffer = rd->storage_buffer_create(total_probes * sizeof(uint32_t));
 	frames_since_reset = 0;
 	print_line(vformat("Realism GI: probe grid %dx%dx%d = %d probes, spacing %.2f m, %d rays (%d fixed), box %s - %s (%s).", counts.x, counts.y, counts.z, total_probes, spacing.x, rays, fixed_rays, mn, mn + Vector3(counts.x - 1, counts.y - 1, counts.z - 1) * spacing, _p("ddgi_bounds_set", 0.0f) > 0.5f ? "app" : "scene"));
 }
@@ -544,9 +545,36 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 	TextureStorage *ts = TextureStorage::get_singleton();
 	UniformSetCacheRD *cache = UniformSetCacheRD::get_singleton();
 
+	// Probes updated this frame: every probe for the first frames after a reset; then the ones within
+	// ddgi_near_radius of the camera every frame, and a 1/ddgi_update_div round-robin share of the rest.
 	const uint32_t div = uint32_t(CLAMP(int(_p("ddgi_update_div", 1.0f)), 1, 16));
 	const uint32_t phase = uint32_t(frame % div);
-	const uint32_t slots = phase < total_probes ? (total_probes - phase + div - 1) / div : 0;
+	const float near_r = _p("ddgi_near_radius", 4.0f);
+	const Vector3 cam = p_in.cam_transform.origin;
+	probe_list.clear();
+	{
+		const bool all = div == 1 || frames_since_reset < 4;
+		uint32_t near_count = 0;
+		for (uint32_t i = 0; i < total_probes; i++) {
+			if (all || (i % div) == phase) {
+				probe_list.push_back(i);
+				continue;
+			}
+			const uint32_t x = i % uint32_t(grid_counts.x);
+			const uint32_t y = (i / uint32_t(grid_counts.x)) % uint32_t(grid_counts.y);
+			const uint32_t z = i / uint32_t(grid_counts.x * grid_counts.y);
+			const Vector3 pos = grid_origin + Vector3(x, y, z) * grid_spacing;
+			if (pos.distance_squared_to(cam) < near_r * near_r) {
+				probe_list.push_back(i);
+				near_count++;
+			}
+		}
+		stats.probes_near = near_count;
+	}
+	const uint32_t slots = probe_list.size();
+	if (slots > 0) {
+		rd->buffer_update(probe_list_buffer, 0, slots * sizeof(uint32_t), probe_list.ptr());
+	}
 
 	// Per-frame random rotation of the blended rays (uniform random quaternion, Shoemake).
 	static RandomPCG rng(0x5eed);
@@ -612,7 +640,8 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 		RD::Uniform u_params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, params_ubo);
 		RD::Uniform u_rays(RD::UNIFORM_TYPE_IMAGE, 1, ray_data);
 		RD::Uniform u_probes(RD::UNIFORM_TYPE_IMAGE, 2, probe_data);
-		return cache->get_cache(shader.version_get_shader(shader_version, p_mode), 0, u_params, u_rays, u_probes);
+		RD::Uniform u_list(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, probe_list_buffer);
+		return cache->get_cache(shader.version_get_shader(shader_version, p_mode), 0, u_params, u_rays, u_probes, u_list);
 	};
 	RID linear_mip = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 	RID mask_sampler = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED);
@@ -680,7 +709,7 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 
 	frame++;
 	frames_since_reset++;
-	ready = frames_since_reset >= div;
+	ready = frames_since_reset >= 1; // The first frame after a reset updates every probe.
 
 	stats.probes = total_probes;
 	stats.probes_updated = slots;
@@ -696,6 +725,7 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 		rs->set_stat("gi_min_y", grid_origin.y);
 		rs->set_stat("gi_min_z", grid_origin.z);
 		rs->set_stat("gi_probes_updated", stats.probes_updated);
+		rs->set_stat("gi_probes_near", stats.probes_near);
 		rs->set_stat("gi_rays", stats.rays);
 		rs->set_stat("gi_records", stats.records);
 		rs->set_stat("gi_geometries", stats.geometries);

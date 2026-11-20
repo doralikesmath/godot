@@ -1822,6 +1822,11 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	realism_rt_reflection = RID();
 	const bool realism_rt_gi = _realism_rt_gi_enabled();
 	realism_dir_shadow_skipped = false;
+	if (realism_scene_rq && realism_rt != nullptr && !is_reflection_probe && realism_rt->is_supported()) {
+		// The fragment-stage ray-query variants bind the scene TLAS: build it before the first pass of the frame
+		// (a dummy TLAS bound every frame while no RT feature runs stalled the GPU on Metal).
+		realism_rt->update_scene();
+	}
 	// Skip the RT sun's shadow map when its visibility is ray traced everywhere: the opaque pass has the
 	// RT mask, non-opaque passes a ray query (needs REALISM_RAY_QUERY); rt_shadow_map=1 keeps the map (A/B).
 	realism_skip_dir_shadow_map = realism_rt_shadows && realism_scene_rq && realism_rt->get_tlas().is_valid() && Realism::get_singleton()->get_param("rt_shadow_map", 0.0f) < 0.5f;

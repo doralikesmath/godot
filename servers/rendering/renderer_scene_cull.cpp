@@ -3704,7 +3704,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 	}
 
 	// Realism fork: ray-traced shadows and GI need every shadow caster, not only what this camera sees.
-	if (p_reflection_probe.is_null() && Realism::get_singleton() && (Realism::get_singleton()->is_feature_enabled(Realism::FEATURE_RT_SHADOWS) || Realism::get_singleton()->is_feature_enabled(Realism::FEATURE_RT_GI) || Realism::get_singleton()->is_feature_enabled(Realism::FEATURE_RT_REFLECTIONS))) {
+	if (p_reflection_probe.is_null() && Realism::get_singleton() && (Realism::get_singleton()->is_feature_enabled(Realism::FEATURE_RT_SHADOWS) || Realism::get_singleton()->is_feature_enabled(Realism::FEATURE_RT_GI) || Realism::get_singleton()->is_feature_enabled(Realism::FEATURE_RT_REFLECTIONS) || Realism::get_singleton()->get_param("scene_ray_query", 0.0f) > 0.5f)) {
 		thread_local LocalVector<RendererSceneRender::RealismRTInstance> rt_instances;
 		rt_instances.clear();
 		for (SelfList<Instance> *E = scenario->instances.first(); E; E = E->next()) {
