@@ -45,6 +45,8 @@ public:
 	uint32_t realism_flags = 0; // Realism fork: OR'ed into the UBO flags of the next update_ubo().
 	static constexpr uint32_t REALISM_FLAG_RT_SHADOW = 1u << 8; // == SCENE_DATA_FLAGS_REALISM_RT_SHADOW
 	static constexpr uint32_t REALISM_FLAG_DDGI = 1u << 9; // == SCENE_DATA_FLAGS_REALISM_DDGI
+	static constexpr uint32_t REALISM_FLAG_RT_ALPHA_SHADOW = 1u << 10; // == SCENE_DATA_FLAGS_REALISM_RT_ALPHA_SHADOW
+	static constexpr uint32_t REALISM_FLAG_RT_REFLECTIONS = 1u << 11; // == SCENE_DATA_FLAGS_REALISM_RT_REFLECTIONS
 	Transform3D cam_transform;
 	Projection cam_projection;
 	Vector2 taa_jitter;

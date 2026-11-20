@@ -1,0 +1,462 @@
+#[compute]
+
+#version 460
+
+#VERSION_DEFINES
+
+// Realism fork: ray-traced reflections with hit lighting (rt_reflections; Lumen-reflections style).
+//   MODE_TRACE     one GGX (VNDF) sample per traced pixel (full or half resolution, jittered 2x2), closest hit
+//                  through the RT scene (masked alpha programs), hit lighting = albedo * (sun with an RT shadow
+//                  ray + the DDGI volume at the hit, or the sky's irradiance without rt_gi); misses read the sky
+//                  at a roughness lod. Pixels rougher than max_roughness (and sky) are skipped.
+//   MODE_TEMPORAL  depth-aware upsample of the trace, reprojection with the surface motion, 3x3 clamp, blend.
+//   MODE_DENOISE   edge-aware a-trous step whose footprint follows roughness (mirrors stay sharp).
+// Output rgb = pre-integrated specular radiance (what a reflection probe returns), a = blend weight.
+
+#ifdef MODE_TRACE
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : enable
+#endif
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#include "../oct_inc.glsl"
+#include "../realism_ddgi_data_inc.glsl"
+
+#define M_PI 3.14159265359
+
+layout(set = 0, binding = 0) uniform sampler2D source_depth;
+layout(set = 0, binding = 1) uniform sampler2D source_normal_roughness;
+
+layout(set = 0, binding = 2, std140) uniform Frame {
+	mat4 inv_projection;
+	mat4 cam_to_world;
+	mat4 prev_world_to_clip;
+	mat4 sky_xform; // world direction -> radiance map direction
+	vec4 sky; // x: border size, y: IBL exposure, z: max lod, w: 1 = radiance valid
+	vec4 misc; // x: directional light count, y: normal bias, z: max distance, w: 1 = DDGI valid
+}
+frame;
+
+layout(push_constant, std430) uniform Params {
+	ivec2 size;
+	ivec2 trace_size;
+	uint frame_index;
+	uint trace_div;
+	float max_roughness;
+	float temporal_alpha;
+	int step_size;
+	float denoise_scale;
+	uint pad0;
+	uint pad1;
+}
+params;
+
+ivec2 trace_jitter() {
+	if (params.trace_div <= 1u) {
+		return ivec2(0);
+	}
+	uint k = params.frame_index & 3u;
+	return ivec2(k & 1u, k >> 1u);
+}
+
+vec3 view_from_depth(vec2 uv, float depth) {
+	vec4 p = frame.inv_projection * vec4(uv * 2.0 - 1.0, depth, 1.0);
+	return p.xyz / p.w;
+}
+
+vec4 normal_roughness_at(ivec2 p) {
+	vec4 nr = texelFetch(source_normal_roughness, p, 0);
+	float r = nr.w;
+	if (r > 0.5) {
+		r = 1.0 - r; // dynamic objects store 1 - roughness
+	}
+	r /= (127.0 / 255.0);
+	return vec4(normalize(nr.xyz * 2.0 - 1.0), clamp(r, 0.0, 1.0));
+}
+
+float blend_weight(float roughness) {
+	return 1.0 - smoothstep(params.max_roughness * 0.75, params.max_roughness, roughness);
+}
+
+float ign(vec2 p) {
+	return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+#ifdef MODE_TRACE
+#define MAX_DIRECTIONAL_LIGHTS 8
+#define MAX_MASK_TEXTURES 64
+#define ALPHA_PROGRAM_TEXTURE 1u
+#define ALPHA_PROGRAM_PERFORATED 2u
+#define OPAQUE_INSTANCE_ID 0x7FFFFFu
+#define NO_NORMALS 0xFFFFFFFFu
+#define RECORD_FLAG_TWO_SIDED 1u
+
+struct DirectionalLightData {
+	vec3 direction;
+	float energy;
+	vec3 color;
+	float size;
+	float specular;
+	uint mask;
+	float softshadow_angle;
+	float soft_shadow_scale;
+	bool blend_splits;
+	float shadow_opacity;
+	float fade_from;
+	float fade_to;
+	uvec2 pad;
+	uint bake_mode;
+	float volumetric_fog_energy;
+	vec4 shadow_bias;
+	vec4 shadow_normal_bias;
+	vec4 shadow_transmittance_bias;
+	vec4 shadow_z_range;
+	vec4 shadow_range_begin;
+	vec4 shadow_split_offsets;
+	mat4 shadow_matrix1;
+	mat4 shadow_matrix2;
+	mat4 shadow_matrix3;
+	mat4 shadow_matrix4;
+	vec2 uv_scale1;
+	vec2 uv_scale2;
+	vec2 uv_scale3;
+	vec2 uv_scale4;
+};
+
+struct GIRecord {
+	vec3 albedo;
+	uint tri_offset;
+	vec3 nx;
+	uint flags;
+	vec3 ny;
+	float pad0;
+	vec3 nz;
+	float pad1;
+};
+
+struct MaskedRecord {
+	uint idx_offset;
+	uint uv_offset;
+	uint program;
+	uint tex_index;
+	vec4 p0;
+	vec4 p1;
+};
+
+layout(set = 1, binding = 0) uniform accelerationStructureEXT tlas;
+layout(rgba16f, set = 1, binding = 1) uniform restrict writeonly image2D out_radiance;
+
+layout(set = 1, binding = 2, std430) restrict readonly buffer GIRecords {
+	GIRecord data[];
+}
+gi_records;
+
+layout(set = 1, binding = 3, std430) restrict readonly buffer TriNormals {
+	uint data[];
+}
+tri_normals;
+
+layout(set = 1, binding = 4, std430) restrict readonly buffer MaskIndices {
+	uint data[];
+}
+mask_idx;
+
+layout(set = 1, binding = 5, std430) restrict readonly buffer MaskUVs {
+	vec2 data[];
+}
+mask_uv;
+
+layout(set = 1, binding = 6, std430) restrict readonly buffer MaskRecords {
+	MaskedRecord data[];
+}
+mask_rec;
+
+layout(set = 1, binding = 7) uniform texture2D mask_textures[MAX_MASK_TEXTURES];
+layout(set = 1, binding = 8) uniform sampler mask_sampler;
+
+layout(set = 1, binding = 9) uniform texture2D ddgi_irradiance_atlas;
+layout(set = 1, binding = 10) uniform texture2D ddgi_distance_atlas;
+layout(set = 1, binding = 11) uniform texture2D ddgi_probe_data;
+layout(set = 1, binding = 12) uniform sampler linear_sampler; // linear, mipmaps, clamp
+
+#ifdef USE_RADIANCE_OCTMAP_ARRAY
+layout(set = 1, binding = 13) uniform texture2DArray radiance_octmap;
+#else
+layout(set = 1, binding = 13) uniform texture2D radiance_octmap;
+#endif
+
+layout(set = 1, binding = 14, std140) uniform DirectionalLights {
+	DirectionalLightData data[MAX_DIRECTIONAL_LIGHTS];
+}
+directional_lights;
+
+layout(set = 1, binding = 15, std140) uniform DDGIParamsBlock {
+	DDGIParamsData data;
+}
+ddgi_block;
+#define ddgi ddgi_block.data
+#define DDGI_SAMPLER linear_sampler
+#define DDGI_PROBE_DATA(m_texel) texelFetch(sampler2D(ddgi_probe_data, linear_sampler), m_texel, 0)
+#endif // MODE_TRACE
+
+#ifdef MODE_TEMPORAL
+layout(set = 1, binding = 0) uniform sampler2D current_noisy;
+layout(set = 1, binding = 1) uniform sampler2D history_prev;
+layout(rgba16f, set = 1, binding = 2) uniform restrict writeonly image2D history_out;
+#endif
+
+#ifdef MODE_DENOISE
+layout(set = 1, binding = 0) uniform sampler2D denoise_in;
+layout(rgba16f, set = 1, binding = 1) uniform restrict writeonly image2D denoise_out;
+#endif
+
+#ifdef MODE_TRACE
+#include "../realism_ddgi_inc.glsl"
+
+bool masked_hit_blocks(uint rec_i, uint prim, vec2 bary, bool front) {
+	MaskedRecord r = mask_rec.data[rec_i];
+	uint base = r.idx_offset + prim * 3u;
+	vec2 uv = mask_uv.data[r.uv_offset + mask_idx.data[base]] * (1.0 - bary.x - bary.y) +
+			mask_uv.data[r.uv_offset + mask_idx.data[base + 1u]] * bary.x +
+			mask_uv.data[r.uv_offset + mask_idx.data[base + 2u]] * bary.y;
+	if (r.program == ALPHA_PROGRAM_PERFORATED) {
+		vec2 g = uv / r.p0.x + (front ? vec2(0.0) : vec2(0.5));
+		vec2 f = fract(g) - 0.5;
+		float d = r.p0.z > 0.5 ? max(abs(f.x), abs(f.y)) : length(f);
+		return d >= r.p0.y / r.p0.x;
+	}
+	uv = uv * r.p0.yz + vec2(r.p0.w, r.p1.x);
+	vec4 t = textureLod(sampler2D(mask_textures[nonuniformEXT(r.tex_index)], mask_sampler), uv, 0.0);
+	float a = (r.p1.z > 0.5 ? t.r : t.a) * r.p1.y;
+	return a >= r.p0.x;
+}
+
+vec3 sky_radiance(vec3 p_dir, float p_lod) {
+	if (frame.sky.w < 0.5) {
+		return vec3(0.0);
+	}
+	vec3 d = normalize(mat3(frame.sky_xform) * p_dir);
+	vec2 uv = vec3_to_oct_with_border(d, vec2(frame.sky.x, 1.0 - 2.0 * frame.sky.x));
+#ifdef USE_RADIANCE_OCTMAP_ARRAY
+	vec3 c = textureLod(sampler2DArray(radiance_octmap, linear_sampler), vec3(uv, floor(p_lod + 0.5)), 0.0).rgb;
+#else
+	vec3 c = textureLod(sampler2D(radiance_octmap, linear_sampler), uv, p_lod).rgb;
+#endif
+	return c * frame.sky.y;
+}
+
+// Traversal with the masked surfaces' alpha programs (a macro: ray queries stay out of function parameters).
+#define TRACE_QUERY(m_rq)                                                                                                                                                                                            \
+	while (rayQueryProceedEXT(m_rq)) {                                                                                                                                                                               \
+		if (rayQueryGetIntersectionTypeEXT(m_rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {                                                                                                            \
+			uint rec_i = rayQueryGetIntersectionInstanceCustomIndexEXT(m_rq, false);                                                                                                                                 \
+			if (rec_i == OPAQUE_INSTANCE_ID || masked_hit_blocks(rec_i, uint(rayQueryGetIntersectionPrimitiveIndexEXT(m_rq, false)), rayQueryGetIntersectionBarycentricsEXT(m_rq, false), rayQueryGetIntersectionFrontFaceEXT(m_rq, false))) { \
+				rayQueryConfirmIntersectionEXT(m_rq);                                                                                                                                                                \
+			}                                                                                                                                                                                                    \
+		}                                                                                                                                                                                                        \
+	}
+
+// GGX visible-normal sample (Heitz 2018) in tangent space (z = normal).
+vec3 sample_ggx_vndf(vec3 v, float alpha, vec2 u) {
+	vec3 vh = normalize(vec3(alpha * v.x, alpha * v.y, v.z));
+	float lensq = vh.x * vh.x + vh.y * vh.y;
+	vec3 t1 = lensq > 0.0 ? vec3(-vh.y, vh.x, 0.0) * inversesqrt(lensq) : vec3(1.0, 0.0, 0.0);
+	vec3 t2 = cross(vh, t1);
+	float r = sqrt(u.x);
+	float phi = 2.0 * M_PI * u.y;
+	float p1 = r * cos(phi);
+	float p2 = r * sin(phi);
+	float s = 0.5 * (1.0 + vh.z);
+	p2 = (1.0 - s) * sqrt(max(0.0, 1.0 - p1 * p1)) + s * p2;
+	vec3 nh = p1 * t1 + p2 * t2 + sqrt(max(0.0, 1.0 - p1 * p1 - p2 * p2)) * vh;
+	return normalize(vec3(alpha * nh.x, alpha * nh.y, max(0.0, nh.z)));
+}
+#endif // MODE_TRACE
+
+void main() {
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+#ifdef MODE_TRACE
+	ivec2 tp = p;
+	if (any(greaterThanEqual(tp, params.trace_size))) {
+		return;
+	}
+	p = min(tp * int(params.trace_div) + trace_jitter(), params.size - 1);
+#endif
+	if (any(greaterThanEqual(p, params.size))) {
+		return;
+	}
+	vec2 uv = (vec2(p) + 0.5) / vec2(params.size);
+	float depth = texelFetch(source_depth, p, 0).r;
+	vec3 view_pos = view_from_depth(uv, depth);
+	float lin_depth = -view_pos.z;
+	bool sky = depth <= 0.0;
+
+#ifdef MODE_TRACE
+	vec4 nr = normal_roughness_at(p);
+	if (sky || nr.w > params.max_roughness) {
+		imageStore(out_radiance, tp, vec4(0.0, 0.0, 0.0, -1.0)); // Sky / too rough: not traced.
+		return;
+	}
+	vec3 world_pos = (frame.cam_to_world * vec4(view_pos, 1.0)).xyz;
+	vec3 n = normalize(mat3(frame.cam_to_world) * nr.xyz);
+	vec3 v = normalize(frame.cam_to_world[3].xyz - world_pos);
+	// Tangent frame around n.
+	vec3 tx = normalize(abs(n.y) < 0.99 ? cross(n, vec3(0.0, 1.0, 0.0)) : cross(n, vec3(1.0, 0.0, 0.0)));
+	vec3 ty = cross(n, tx);
+	float alpha = max(nr.w * nr.w, 0.001);
+	float g = float(params.frame_index);
+	vec2 u = vec2(fract(ign(vec2(p) + 5.588238 * g)), fract(ign(vec2(p.yx) + 3.17 * g) + 0.61803398875 * g));
+	vec3 vt = vec3(dot(v, tx), dot(v, ty), dot(v, n));
+	vec3 h = sample_ggx_vndf(vt, alpha, u);
+	h = normalize(tx * h.x + ty * h.y + n * h.z);
+	vec3 dir = reflect(-v, h);
+	if (dot(dir, n) <= 0.0) {
+		dir = reflect(-v, n);
+	}
+	vec3 origin = world_pos + n * (frame.misc.y * (1.0 + 0.02 * lin_depth));
+
+	rayQueryEXT rq;
+	rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0xFF, origin, 0.0005, dir, frame.misc.z);
+	TRACE_QUERY(rq);
+	vec3 radiance;
+	if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+		radiance = sky_radiance(dir, nr.w * frame.sky.z);
+	} else {
+		float t = rayQueryGetIntersectionTEXT(rq, true);
+		GIRecord rec = gi_records.data[uint(rayQueryGetIntersectionInstanceIdEXT(rq, true))];
+		uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+		vec3 hn = -dir;
+		if (rec.tri_offset != NO_NORMALS) {
+			vec3 no = oct_to_vec3(unpackSnorm2x16(tri_normals.data[rec.tri_offset + prim]));
+			hn = normalize(vec3(dot(rec.nx, no), dot(rec.ny, no), dot(rec.nz, no)));
+		}
+		if (dot(hn, dir) > 0.0) {
+			hn = -hn; // Seen from behind (two-sided, or a backface): shade the facing side.
+		}
+		vec3 hit = origin + dir * t;
+		vec3 light = vec3(0.0);
+		for (uint i = 0u; i < min(uint(frame.misc.x), uint(MAX_DIRECTIONAL_LIGHTS)); i++) {
+			vec3 L = normalize(mat3(frame.cam_to_world) * directional_lights.data[i].direction);
+			float ndl = dot(hn, L);
+			if (ndl <= 0.0) {
+				continue;
+			}
+			float vis = 1.0;
+			if (directional_lights.data[i].shadow_opacity > 0.001) {
+				rayQueryEXT sq;
+				rayQueryInitializeEXT(sq, tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0xFF, hit + hn * 0.01, 0.0005, L, 2000.0);
+				TRACE_QUERY(sq);
+				vis = rayQueryGetIntersectionTypeEXT(sq, true) != gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 - directional_lights.data[i].shadow_opacity : 1.0;
+			}
+			light += directional_lights.data[i].color * directional_lights.data[i].energy * (ndl * vis / M_PI);
+		}
+		if (frame.misc.w > 0.5) {
+			light += ddgi_sample_irradiance(hit, hn, -dir).rgb * ddgi.bias.w;
+		} else {
+			light += sky_radiance(hn, frame.sky.z); // No volume: the sky's (blurred) light from above the hit.
+		}
+		radiance = rec.albedo * light;
+	}
+	imageStore(out_radiance, tp, vec4(radiance, lin_depth));
+#endif // MODE_TRACE
+
+#ifdef MODE_TEMPORAL
+	if (sky) {
+		imageStore(history_out, p, vec4(0.0));
+		return;
+	}
+	vec4 nr = normal_roughness_at(p);
+	// Current: depth-aware weights over the nearest traced texels.
+	vec3 cur = vec3(0.0);
+	vec3 mn = vec3(1e9);
+	vec3 mx = vec3(-1e9);
+	{
+		vec2 f = vec2(p - trace_jitter()) / float(params.trace_div);
+		ivec2 b = ivec2(floor(f));
+		vec2 w = f - vec2(b);
+		float wsum = 0.0;
+		for (int y = -1; y <= 2; y++) {
+			for (int x = -1; x <= 2; x++) {
+				vec4 s = texelFetch(current_noisy, clamp(b + ivec2(x, y), ivec2(0), params.trace_size - 1), 0);
+				if (s.a <= 0.0) {
+					continue;
+				}
+				float dz = abs(s.a - lin_depth);
+				float dw = exp(-dz / (0.02 * lin_depth + 0.01));
+				if (dw > 0.1) {
+					mn = min(mn, s.rgb);
+					mx = max(mx, s.rgb);
+				}
+				if (x < 0 || y < 0 || x > 1 || y > 1) {
+					continue; // The 4x4 ring only feeds the clamp range.
+				}
+				float wb = (x == 0 ? 1.0 - w.x : w.x) * (y == 0 ? 1.0 - w.y : w.y);
+				float ww = (wb + 1e-3) * dw;
+				cur += s.rgb * ww;
+				wsum += ww;
+			}
+		}
+		cur = wsum > 1e-4 ? cur / wsum : vec3(0.0);
+		if (mn.x > mx.x) {
+			mn = cur;
+			mx = cur;
+		}
+	}
+	vec3 result = cur;
+	vec3 world_pos = (frame.cam_to_world * vec4(view_pos, 1.0)).xyz;
+	vec4 pc = frame.prev_world_to_clip * vec4(world_pos, 1.0);
+	if (pc.w > 0.0) {
+		vec2 puv = (pc.xy / pc.w) * 0.5 + 0.5;
+		if (all(greaterThanEqual(puv, vec2(0.0))) && all(lessThanEqual(puv, vec2(1.0)))) {
+			vec4 hist = textureLod(history_prev, puv, 0.0);
+			float prev_lin = pc.w; // view-space distance of this point in the previous frame
+			if (hist.a > 0.0 && abs(hist.a - prev_lin) < 0.05 * prev_lin + 0.02) {
+				// Mirrors move with the view: shorter history; rough lobes accumulate longer.
+				float a = mix(0.5, params.temporal_alpha, clamp(nr.w / 0.3, 0.0, 1.0));
+				vec3 h = clamp(hist.rgb, mn, mx);
+				result = mix(h, cur, a);
+			}
+		}
+	}
+	imageStore(history_out, p, vec4(result, lin_depth));
+#endif // MODE_TEMPORAL
+
+#ifdef MODE_DENOISE
+	vec4 c = texelFetch(denoise_in, p, 0);
+	vec4 nr = normal_roughness_at(p);
+	float wgt = sky ? 0.0 : blend_weight(nr.w);
+	// Alpha: linear depth between steps (edge weights), the blend weight after the last step (pad0 = 1).
+	float out_a = params.pad0 == 1u ? wgt : (sky ? 0.0 : lin_depth);
+	// Footprint ~ roughness: rougher lobes blur more (in pixels at step 1); mirrors are left sharp.
+	float radius_px = nr.w * 8.0 * params.denoise_scale;
+	if (sky || params.denoise_scale <= 0.0 || nr.w < 0.05 || float(params.step_size) > radius_px * 1.5) {
+		imageStore(denoise_out, p, vec4(c.rgb, out_a));
+		return;
+	}
+	vec3 acc = c.rgb;
+	float wsum = 1.0;
+	for (int y = -1; y <= 1; y++) {
+		for (int x = -1; x <= 1; x++) {
+			if (x == 0 && y == 0) {
+				continue;
+			}
+			ivec2 q = clamp(p + ivec2(x, y) * params.step_size, ivec2(0), params.size - 1);
+			vec4 s = texelFetch(denoise_in, q, 0);
+			if (s.a <= 0.0) {
+				continue;
+			}
+			vec4 nq = normal_roughness_at(q);
+			float wz = exp(-abs(s.a - lin_depth) / (0.02 * lin_depth + 0.01));
+			float wn = pow(max(dot(nr.xyz, nq.xyz), 0.0), 32.0);
+			float wr = exp(-abs(nq.w - nr.w) * 10.0);
+			float ws = (x == 0 || y == 0) ? 0.5 : 0.25;
+			float w = ws * wz * wn * wr;
+			acc += s.rgb * w;
+			wsum += w;
+		}
+	}
+	// Keep the depth in alpha for the next step; the last step writes the weight (see the C++ side).
+	imageStore(denoise_out, p, vec4(acc / wsum, out_a));
+#endif // MODE_DENOISE
+}

@@ -54,6 +54,12 @@ static const RealismPreset _presets[] = {
 			"ddgi_spacing=1.0,ddgi_rays=64,ddgi_fixed_rays=16,ddgi_update_div=4,ddgi_hysteresis=0.98,ddgi_shadows=1,"
 			"ddgi_readbacks_per_frame=64,ddgi_max_probes=4096" },
 	{ "mobile_off", "", "" },
+	// Desktop real time (Q3 stage 1, plan #2): RT sun shadows traced at half resolution, RT GI on a real-time
+	// budget, MetalFX temporal upscaling at 0.67 render scale (metalfx_scale: applied by the app's
+	// scripts/realism_gi.gd, the viewport is the app's). Values from the M5 cost sweeps.
+	{ "realtime_high", "rt_shadows,rt_gi",
+			"rt_trace_scale=0.5,metalfx_scale=0.67,"
+			"ddgi_rays=96,ddgi_fixed_rays=32,ddgi_update_div=2,ddgi_relocate_every=4" },
 };
 
 static void _apply_params(Realism *p_realism, const String &p_list) {
@@ -85,6 +91,7 @@ void Realism::register_project_settings() {
 	GLOBAL_DEF("rendering/realism/rt_reflections", false);
 	GLOBAL_DEF("rendering/realism/rt_gi", false);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/realism/debug_view", PROPERTY_HINT_ENUM, "None,Proof Grayscale,False Color Luminance"), 0);
+	GLOBAL_DEF("rendering/realism/preset", ""); // A preset name (realtime_high, mobile_ultra, mobile_off); env/args override it.
 }
 
 void Realism::load_settings() {
@@ -97,6 +104,14 @@ void Realism::load_settings() {
 			}
 		}
 		debug_view.store(int32_t(GLOBAL_GET("rendering/realism/debug_view")), std::memory_order_relaxed);
+		const String ps_preset = GLOBAL_GET("rendering/realism/preset");
+		for (const RealismPreset &p : _presets) {
+			if (!ps_preset.is_empty() && ps_preset.strip_edges() == p.name) {
+				mask = _parse_features(p.features); // The project's preset; REALISM_PRESET / --realism-preset replace it below.
+				_apply_params(this, p.params);
+				print_line("Realism: project preset " + ps_preset);
+			}
+		}
 	}
 	OS *os = OS::get_singleton();
 	if (os) {
@@ -118,7 +133,7 @@ void Realism::load_settings() {
 				}
 			}
 			if (!known) {
-				WARN_PRINT("Realism: unknown preset \"" + preset + "\" (mobile_ultra, mobile_off).");
+				WARN_PRINT("Realism: unknown preset \"" + preset + "\" (realtime_high, mobile_ultra, mobile_off).");
 			}
 		}
 		if (os->has_environment("REALISM_FEATURES")) {

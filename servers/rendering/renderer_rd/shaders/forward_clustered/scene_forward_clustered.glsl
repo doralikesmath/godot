@@ -880,6 +880,14 @@ void main() {
 
 #include "scene_forward_clustered_inc.glsl"
 
+// Realism fork: ray queries in the fragment stage, compiled only on ray-query devices when the renderer
+// asks for them (REALISM_RAY_QUERY): sun visibility of transparent receivers when rt_shadows replaces
+// the directional shadow map. The extension stays inside the #if so no other variant carries RQ types.
+#if defined(REALISM_RAY_QUERY) && !defined(MODE_RENDER_SDF)
+#extension GL_EXT_ray_query : enable
+layout(set = 1, binding = 42) uniform accelerationStructureEXT realism_tlas;
+#endif
+
 /* Varyings */
 
 layout(location = 0) in vec3 vertex_interp;
@@ -1089,6 +1097,29 @@ layout(location = 2) out vec2 motion_vector;
 #define DDGI_SAMPLER SAMPLER_LINEAR_CLAMP
 #define DDGI_PROBE_DATA(m_texel) texelFetch(sampler2D(ddgi_probe_data, SAMPLER_NEAREST_CLAMP), m_texel, 0)
 #include "../realism_ddgi_inc.glsl"
+
+#ifdef REALISM_RAY_QUERY
+// Realism fork: one shadow ray toward a jittered point on the sun disc (TAA resolves the noise).
+// Masked geometry is traced as opaque here (no alpha programs in the scene shader).
+float realism_rt_sun_visibility(vec3 p_world_pos, vec3 p_light_dir_world, float p_size) {
+	float tan_half = p_size > 0.0 ? tan(0.5 * acos(clamp(1.0 - p_size, -1.0, 1.0))) : 0.0052;
+	vec3 L = normalize(p_light_dir_world);
+	vec3 t = normalize(abs(L.y) < 0.99 ? cross(L, vec3(0.0, 1.0, 0.0)) : cross(L, vec3(1.0, 0.0, 0.0)));
+	vec3 b = cross(L, t);
+	float g = scene_data_block.data.taa_frame_count;
+	float u1 = fract(52.9829189 * fract(dot(gl_FragCoord.xy + 5.588238 * g, vec2(0.06711056, 0.00583715))));
+	float u2 = fract(52.9829189 * fract(dot(gl_FragCoord.yx + 3.17 * g, vec2(0.06711056, 0.00583715))) + 0.61803398875 * g);
+	float r = sqrt(u1);
+	float phi = 6.28318530718 * u2;
+	vec3 dir = normalize(L + (t * (r * cos(phi)) + b * (r * sin(phi))) * tan_half);
+	rayQueryEXT rq;
+	// Transparent receivers are not in the TLAS (blended surfaces are skipped), so no self-hits.
+	rayQueryInitializeEXT(rq, realism_tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT | gl_RayFlagsOpaqueEXT, 0xFF, p_world_pos + L * 0.002, 0.0005, dir, 2000.0);
+	while (rayQueryProceedEXT(rq)) {
+	}
+	return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
+}
+#endif
 
 #endif //!defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
 
@@ -2247,6 +2278,12 @@ void fragment_shader(in SceneData scene_data) {
 			// Alpha is premultiplied.
 			indirect_specular_light = indirect_specular_light * (1.0 - ssr.a) + ssr.rgb;
 		}
+
+		// Realism fork: ray-traced reflections replace the probe / SSR specular where the surface is smooth enough.
+		if (bool(scene_data.flags & SCENE_DATA_FLAGS_REALISM_RT_REFLECTIONS)) {
+			vec4 rtr = texelFetch(sampler2D(realism_rt_reflection, SAMPLER_NEAREST_CLAMP), ivec2(gl_FragCoord.xy), 0);
+			indirect_specular_light = mix(indirect_specular_light, rtr.rgb, rtr.a);
+		}
 	}
 #endif // AMBIENT_LIGHT_DISABLED
 
@@ -2363,7 +2400,11 @@ void fragment_shader(in SceneData scene_data) {
 
 				float shadow = 1.0;
 
-				if (directional_lights.data[i].shadow_opacity > 0.001) {
+				// Realism fork: the first shadowed directional light gets ray-traced visibility (the RT mask in
+				// the opaque pass, a ray query in non-opaque passes) and skips the shadow map entirely.
+				bool realism_rt_light = !realism_rt_used && directional_lights.data[i].shadow_opacity > 0.001 && bool(scene_data.flags & (SCENE_DATA_FLAGS_REALISM_RT_SHADOW | SCENE_DATA_FLAGS_REALISM_RT_ALPHA_SHADOW));
+
+				if (directional_lights.data[i].shadow_opacity > 0.001 && !realism_rt_light) {
 					float depth_z = -vertex.z;
 					vec3 light_dir = directional_lights.data[i].direction;
 					vec3 base_normal_bias = geo_normal * (1.0 - max(0.0, dot(light_dir, -geo_normal)));
@@ -2567,10 +2608,16 @@ void fragment_shader(in SceneData scene_data) {
 #undef BIAS_FUNC
 				} // shadows
 
-				// Realism fork: ray-traced visibility for the first shadowed directional light (opaque
-				// pass only; the transparent pass keeps the shadow map).
-				if (bool(scene_data.flags & SCENE_DATA_FLAGS_REALISM_RT_SHADOW) && !realism_rt_used && directional_lights.data[i].shadow_opacity > 0.001) {
-					shadow = texelFetch(sampler2D(realism_rt_shadow_mask, SAMPLER_NEAREST_CLAMP), ivec2(gl_FragCoord.xy), 0).r;
+				if (realism_rt_light) {
+					if (bool(scene_data.flags & SCENE_DATA_FLAGS_REALISM_RT_SHADOW)) {
+						shadow = texelFetch(sampler2D(realism_rt_shadow_mask, SAMPLER_NEAREST_CLAMP), ivec2(gl_FragCoord.xy), 0).r; // Opaque pass.
+					}
+#ifdef REALISM_RAY_QUERY
+					else {
+						shadow = realism_rt_sun_visibility((inv_view_matrix * vec4(vertex, 1.0)).xyz, mat3(inv_view_matrix) * directional_lights.data[i].direction, directional_lights.data[i].size);
+					}
+#endif
+					shadow = mix(1.0, shadow, directional_lights.data[i].shadow_opacity);
 					realism_rt_used = true;
 				}
 

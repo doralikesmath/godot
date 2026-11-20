@@ -9,6 +9,10 @@
 
 #include "realism_rt.h"
 #include "servers/rendering/renderer_rd/shaders/effects/realism_gi.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/effects/realism_rt_reflections.glsl.gen.h"
+#include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
+
+#define RB_SCOPE_REALISM_RTR SNAME("realism_rtr")
 
 namespace RendererRD {
 
@@ -74,6 +78,8 @@ private:
 		uint32_t probe_div;
 		uint32_t probe_slots;
 		uint32_t frame;
+		uint32_t ray_offset;
+		uint32_t pad[3];
 	};
 
 	struct GIRecord { // std430, 64 bytes; mirrors realism_gi.glsl.
@@ -147,6 +153,42 @@ private:
 	bool records_pending = true;
 	Stats stats;
 
+	// RT reflections (rt_reflections): screen-space traced rays with hit lighting from the GI records,
+	// the sun (RT shadow ray) and the DDGI volume when rt_gi runs.
+	enum ReflMode {
+		REFL_TRACE,
+		REFL_TEMPORAL,
+		REFL_DENOISE,
+		REFL_MAX
+	};
+	struct ReflPushConstant {
+		int32_t size[2];
+		int32_t trace_size[2];
+		uint32_t frame_index;
+		uint32_t trace_div;
+		float max_roughness;
+		float temporal_alpha;
+		int32_t step_size;
+		float denoise_scale;
+		uint32_t last_step;
+		uint32_t pad;
+	};
+	struct ReflFrameUBO {
+		float inv_projection[16];
+		float cam_to_world[16];
+		float prev_world_to_clip[16];
+		float sky_xform[16];
+		float sky[4];
+		float misc[4];
+	};
+	RealismRtReflectionsShaderRD refl_shader;
+	RID refl_version;
+	RID refl_pipelines[REFL_MAX];
+	RID refl_frame_ubo;
+	bool refl_initialized = false;
+	bool refl_supported = false;
+	uint64_t refl_frame = 0;
+
 	Color _texture_mean(RID p_texture);
 	MaterialInfo _material_info(RID p_material);
 	bool _build_normals(const RealismRT::TLASSource &p_src, const RendererSceneRender::RealismRTInstance &p_inst, GeometryNormals &r_geometry);
@@ -165,6 +207,11 @@ public:
 	// Traces and blends the probes for this frame (once per frame). Returns true when the volume holds data.
 	bool update(RealismRT *p_rt, const FrameInputs &p_inputs);
 	bool is_ready() const { return ready; }
+
+	bool reflections_supported();
+	// Traces, accumulates and denoises reflections for this frame; returns the RGBA16F result (rgb radiance,
+	// a = blend weight) at internal resolution, or RID().
+	RID render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersRD> &p_rb, RID p_depth, RID p_normal_roughness, const FrameInputs &p_inputs, const Projection &p_projection, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform);
 
 	RID get_irradiance_atlas() const { return irradiance_atlas; }
 	RID get_distance_atlas() const { return distance_atlas; }

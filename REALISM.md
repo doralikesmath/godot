@@ -119,8 +119,64 @@ The stock editor and the installed export templates are never replaced.
   - lightmaps read at hits (the baked plan's walls are lit by sun + bounce in the trace);
   - specular from the volume;
   - blended (glass) surfaces, which are not in the TLAS.
+- **Two modes (design; hybrid not built yet).**
+  - **(a) Full dynamic, the default:** every probe is updated (round-robin with `ddgi_update_div`). Hits are shaded with the sun, the sky and multi-bounce from the volume.
+  - **(b) Hybrid, for a frozen layout baked static-only** (movable furniture excluded, sun kept real time: the app's `sun_realtime: true`). Each piece fits the current passes without a rewrite:
+    1. **Hits on baked surfaces.** A hit on a lightmapped surface reads its lightmap, the baked sky and bounce light, so the lightmap serves as a radiance cache and multi-bounce isn't needed. The real-time sun with an RT shadow ray is added as now. Needs:
+       - lightmap RID, slice and UV scale/offset in `RealismRTInstance` (the scene cull already has them per instance), and from there in the GI record;
+       - a per-surface UV2 read-back next to the triangle normals;
+       - the lightmap texture arrays bound to the trace (`LightStorage::lightmap_get_texture`).
+       
+       Records without a lightmap keep the multi-bounce path.
+    2. **Probe update list.** The trace, blend and relocate passes map a dispatch slot to a probe through `slot_probe()`. That becomes an index buffer built on the CPU:
+       - mode a: all probes, round-robin;
+       - mode b: only the probes within one cell of a non-lightmapped (dynamic) instance's AABB, plus a slow refresh of the rest.
+       
+       Frozen probes stay valid for sampling.
+    3. **Moving objects darkening the bake.** Lightmapped receivers keep their lightmap ambient (the DDGI override skips them), multiplied by an RT AO / contact-shadow term. That's a screen-space ray-query pass, short rays against the TLAS of dynamic instances only (TLAS instance mask bit), bound like the RT shadow mask and applied where lightmapped ambient is finalized. This is the same pass as contact shadows (R19).
+  - **Import pipeline needs for hybrid:**
+    - a static-only bake (furniture flagged as movable and left out);
+    - sky + bounce only in the maps, with the sun real time;
+    - lightmap UV2 kept on the runtime meshes, which is already the case.
+    
+    No new data format: the existing LightmapGIData arrays are sampled as they are.
 - **Params:** `ddgi_min_x/y/z` (−1.5, −0.3, −0.4), `ddgi_max_x/y/z` (19.8, 10.8, 5.7), `ddgi_spacing` (0.75), `ddgi_spacing_y`, `ddgi_rays` (128), `ddgi_fixed_rays` (32), `ddgi_hysteresis` (0.97), `ddgi_update_div` (1: every probe every frame), `ddgi_sky_gain` (1), `ddgi_sky_lod` (0), `ddgi_bounce_gain` (1), `ddgi_gain` (1), `ddgi_normal_bias` (0.04), `ddgi_view_bias` (0.12), `ddgi_shadow_bias` (0.02), `ddgi_max_distance` (100), `ddgi_min_frontface` (0.2 × spacing), `ddgi_backface_threshold` (0.25), `ddgi_change_threshold` (0.25), `ddgi_brightness_threshold` (4), `ddgi_relocate`/`ddgi_classify`/`ddgi_shadows` (1), `ddgi_readbacks_per_frame` (256), `ddgi_stats_every` (0; N = read back probe states every N frames).
 - **Stats:** `gi_probes`, `gi_grid_x/y/z`, `gi_probes_updated`, `gi_rays`, `gi_records`, `gi_geometries`, `gi_triangles`, `gi_readbacks`, `gi_pending`, `gi_materials`, `gi_materials_unknown`, `gi_textures`, `gi_normal_agree` (geometric vs authored vertex normals on the first surfaces: the winding check), `gi_update_cpu_ms`, `gi_frames`, `gi_inactive`/`gi_relocated` (with `ddgi_stats_every`), `rt_blas_decoded`.
 - **GPU cost:** profile markers `Realism RT GI` → `Realism RT GI End`; `godot/tools/rt_perf.gd --feature=rt_gi`. Capture configs: `rt_gi`, `rt_gi_ssil`, `rt_gi+fills` in `godot/tools/realism_capture.gd`.
+
+**RT shadows without the shadow map** (Q3 stage 1, plan #1):
+- **Skip.** With `rt_shadows` on and exactly one shadowed directional light, its shadow-map passes are skipped. Stat `rt_shadow_map_skipped`; `rt_shadow_map=1` keeps the map for A/B. Every pass then gets the sun's visibility by ray tracing:
+  - the opaque pass reads the RT mask;
+  - non-opaque passes (glass, sheers) trace one ray query toward a jittered point on the sun disc, in the fragment shader (scene flag bit 10). TAA resolves the noise. Masked geometry is traced as opaque there.
+  
+  The opaque pass also stops sampling the shadow map for that light (it used to compute it, then overwrite it with the mask).
+- **Fragment ray queries** come from the `REALISM_RAY_QUERY` general define of the Forward+ scene shader. It's set at init on ray-query devices when `rt_shadows` is on at startup, or with `REALISM_PARAMS scene_ray_query=1`.
+  - The define gates the extension and set 1 binding 42 (the TLAS, or a one-triangle dummy). No other variant or device carries ray-query types.
+  - GL_EXT_ray_query needs GLSL 4.60, so ShaderRD raises those fragment stages from 450 to 460.
+  - **SPIRV-Cross (MSL) fixes:** an argument-buffer slot holding a TLAS that a stage doesn't use (the vertex stage) looped forever in the padding pass, then padded as a pointer to an acceleration structure, which Metal rejects. It now pads with a `uint*`.
+- **Not handled:** volumetric fog loses sun shadows when the map is skipped. Fog is off in the app; plan #19.
+- **Debug:** `REALISM_DUMP_MSL_DIR=<dir>` writes the MSL of every shader that fails to compile on Metal.
+
+**RT reflections** (`rt_reflections`, plan #14, first version):
+- **Trace.** `RealismGI::render_reflections` (`effects/realism_rt_reflections.glsl`) traces one GGX VNDF sample per pixel. It runs at full resolution, or half (`rt_refl_trace_scale` ≤ 0.75 → 2×2 jitter). Only pixels up to `rt_refl_max_roughness` (0.5) are traced.
+- **Hit lighting** uses the GI records:
+  - albedo × (directional lights with an RT shadow ray + the DDGI volume at the hit);
+  - the sky's blurred light instead, without `rt_gi`.
+  
+  Misses read the sky at a roughness lod.
+- **Filtering.** A temporal pass (depth-aware upsample, reprojection, 4×4 clamp; mirrors keep a shorter history), then 2 roughness-scaled à-trous steps.
+- **Composite.** The opaque pass mixes the result into the indirect specular after SSR, by its weight (set 1 binding 43, scene flag bit 11). The capture token `rt_refl` also turns SSR off.
+- **Params:** `rt_refl_trace_scale` (1), `rt_refl_max_roughness` (0.5), `rt_refl_temporal_alpha` (0.12), `rt_refl_denoise_scale` (1), `rt_refl_normal_bias` (0.01), `rt_refl_max_distance` (100), `rt_refl_sky_gain`, `rt_refl_sky_max_lod` (6).
+- **Stats:** `rtr_width`/`rtr_height`/`rtr_frames`.
+- **Markers:** `Realism RT Reflections Trace/Temporal/Denoise`.
+
+**GI cost controls:**
+- The fixed (relocation) rays are traced, and relocation runs, only every `ddgi_relocate_every` frames (4), plus every frame for the first 30 after a reset.
+- The distance blend skips rays below cos 0.6.
+- The GI section is split into `Realism RT GI Trace/Blend/Relocate` markers.
+
+**Presets:**
+- `realtime_high`: `rt_shadows`, `rt_gi`, `rt_trace_scale=0.5`, `metalfx_scale=0.67` (applied to the viewport by the app's `scripts/realism_gi.gd`), GI with 96 rays and half the probes per frame.
+- The `rendering/realism/preset` project setting selects a preset. REALISM_PRESET or `--realism-preset` replace it, and explicit features or params override it.
 
 **Writing a ray-query shader:** GLSL with `#extension GL_EXT_ray_query : require`, `uniform accelerationStructureEXT tlas` bound as `RenderingDevice.UNIFORM_TYPE_ACCELERATION_STRUCTURE`, and opaque geometry (`ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT`). Leave instance `hit_sbt_range` empty. `rayQueryGetIntersectionInstanceCustomIndexEXT` returns the instance `id`.

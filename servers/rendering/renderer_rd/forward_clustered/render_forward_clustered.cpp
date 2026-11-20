@@ -1567,6 +1567,22 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 			}
 		}
 
+		if (realism_skip_dir_shadow_map && p_render_data->directional_shadows.size()) {
+			// Realism fork: one shadowed directional light (all its splits) whose visibility is ray traced.
+			RID light = p_render_data->render_shadows[p_render_data->directional_shadows[0]].light;
+			bool single = true;
+			for (uint32_t i = 1; i < p_render_data->directional_shadows.size(); i++) {
+				single = single && p_render_data->render_shadows[p_render_data->directional_shadows[i]].light == light;
+			}
+			if (single) {
+				p_render_data->directional_shadows.clear();
+				realism_dir_shadow_skipped = true;
+			}
+		}
+		if (Realism *rs = Realism::get_singleton()) {
+			rs->set_stat("rt_shadow_map_skipped", realism_dir_shadow_skipped ? 1.0 : 0.0);
+		}
+
 		if (p_render_data->directional_shadows.size()) {
 			//open the pass for directional shadows
 			light_storage->update_directional_shadow_atlas();
@@ -1721,16 +1737,67 @@ bool RenderForwardClustered::_realism_rt_shadows_active(bool p_is_reflection_pro
 	return realism_rt->is_supported();
 }
 
+RID RenderForwardClustered::_realism_tlas_binding() {
+	// The scene TLAS when RealismRT has one, else a one-triangle TLAS far away (the binding must be valid).
+	if (realism_rt != nullptr) {
+		RID t = realism_rt->get_tlas();
+		if (t.is_valid()) {
+			return t;
+		}
+	}
+	if (realism_dummy_tlas.is_null()) {
+		RD *rd = RD::get_singleton();
+		const float tri[9] = { 1e6f, 1e6f, 1e6f, 1e6f + 0.01f, 1e6f, 1e6f, 1e6f, 1e6f + 0.01f, 1e6f };
+		Vector<uint8_t> d;
+		d.resize(sizeof(tri));
+		memcpy(d.ptrw(), tri, sizeof(tri));
+		realism_dummy_vb = rd->vertex_buffer_create(d.size(), d, RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT | RD::BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
+		RD::AccelerationStructureGeometry g;
+		g.flags = RD::ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT;
+		g.vertex_buffer = realism_dummy_vb;
+		g.vertex_offset = 0;
+		g.vertex_stride = 12;
+		g.vertex_count = 3;
+		g.vertex_format = RD::DATA_FORMAT_R32G32B32_SFLOAT;
+		realism_dummy_blas = rd->blas_create(Span<RD::AccelerationStructureGeometry>(&g, 1), RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT);
+		ERR_FAIL_COND_V(realism_dummy_blas.is_null(), RID());
+		rd->blas_build(realism_dummy_blas);
+		realism_dummy_tlas = rd->tlas_create(1, RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT);
+		RD::AccelerationStructureInstance ai;
+		ai.transform = Transform3D();
+		ai.id = 0;
+		ai.mask = 0xFF;
+		ai.blas = realism_dummy_blas;
+		rd->tlas_build(realism_dummy_tlas, Span<RD::AccelerationStructureInstance>(&ai, 1));
+	}
+	return realism_dummy_tlas;
+}
+
+RendererRD::RealismGI *RenderForwardClustered::_realism_gi_object() {
+	if (realism_gi == nullptr) {
+		realism_gi = memnew(RendererRD::RealismGI);
+		realism_gi->set_radiance_octmap_array(is_using_radiance_octmap_array());
+	}
+	return realism_gi;
+}
+
 bool RenderForwardClustered::_realism_rt_gi_enabled() {
 	const Realism *realism = Realism::get_singleton();
 	if (realism == nullptr || !realism->is_feature_enabled(Realism::FEATURE_RT_GI) || realism_rt == nullptr || !realism_rt->is_supported()) {
 		return false;
 	}
-	if (realism_gi == nullptr) {
-		realism_gi = memnew(RendererRD::RealismGI);
-		realism_gi->set_radiance_octmap_array(is_using_radiance_octmap_array());
+	return _realism_gi_object()->is_supported();
+}
+
+bool RenderForwardClustered::_realism_rt_reflections_active(bool p_is_reflection_probe, const Ref<RenderSceneBuffersRD> &p_rb) {
+	const Realism *realism = Realism::get_singleton();
+	if (p_is_reflection_probe || realism == nullptr || !realism->is_feature_enabled(Realism::FEATURE_RT_REFLECTIONS) || realism_rt == nullptr || !realism_rt->is_supported()) {
+		return false;
 	}
-	return realism_gi->is_supported();
+	if (p_rb.is_null() || p_rb->get_view_count() != 1) {
+		return false;
+	}
+	return _realism_gi_object()->reflections_supported();
 }
 
 void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Color &p_default_bg_color) {
@@ -1751,7 +1818,13 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	bool is_reflection_probe = p_render_data->reflection_probe.is_valid();
 	const bool realism_rt_shadows = rb_data.is_valid() && _realism_rt_shadows_active(is_reflection_probe, rb);
 	realism_rt_mask = RID();
+	const bool realism_rt_refl = rb_data.is_valid() && _realism_rt_reflections_active(is_reflection_probe, rb);
+	realism_rt_reflection = RID();
 	const bool realism_rt_gi = _realism_rt_gi_enabled();
+	realism_dir_shadow_skipped = false;
+	// Skip the RT sun's shadow map when its visibility is ray traced everywhere: the opaque pass has the
+	// RT mask, non-opaque passes a ray query (needs REALISM_RAY_QUERY); rt_shadow_map=1 keeps the map (A/B).
+	realism_skip_dir_shadow_map = realism_rt_shadows && realism_scene_rq && realism_rt->get_tlas().is_valid() && Realism::get_singleton()->get_param("rt_shadow_map", 0.0f) < 0.5f;
 	realism_gi_ready = realism_rt_gi && is_reflection_probe && realism_gi->is_ready(); // Probes sample, the main view updates.
 
 	static const int texture_multisamples[RSE::VIEWPORT_MSAA_MAX] = { 1, 2, 4, 8 };
@@ -1969,10 +2042,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 					ce_needs_normal_roughness ||
 					get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_NORMAL_BUFFER ||
 					scene_state.used_normal_texture ||
-					realism_rt_shadows) {
+					realism_rt_shadows || realism_rt_refl) {
 				depth_pass_mode = PASS_MODE_DEPTH_NORMAL_ROUGHNESS;
 			}
-		} else if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_NORMAL_BUFFER || scene_state.used_normal_texture || realism_rt_shadows) {
+		} else if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_NORMAL_BUFFER || scene_state.used_normal_texture || realism_rt_shadows || realism_rt_refl) {
 			depth_pass_mode = PASS_MODE_DEPTH_NORMAL_ROUGHNESS;
 		}
 
@@ -2218,11 +2291,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	}
 	_pre_opaque_render(p_render_data, using_ssao, using_ssil, using_ssr, using_sdfgi || using_voxelgi, normal_roughness_views, rb_data.is_valid() && rb_data->has_voxelgi() ? rb_data->get_voxelgi() : RID());
 
-	if (realism_rt_gi && !is_reflection_probe && rb_data.is_valid()) {
-		// Realism fork: DDGI probe volume (trace + blend + relocate), world space, once per frame.
-		RENDER_TIMESTAMP("Realism RT GI");
-		RD::get_singleton()->draw_command_begin_label("Realism RT GI");
-		RendererRD::RealismGI::FrameInputs gi_in;
+	RendererRD::RealismGI::FrameInputs gi_in; // Realism fork: sky, lights and camera for the RT GI / reflection passes.
+	if ((realism_rt_gi || realism_rt_refl) && !is_reflection_probe && rb_data.is_valid()) {
 		gi_in.directional_light_count = p_render_data->directional_light_count;
 		gi_in.cam_transform = p_render_data->scene_data->cam_transform;
 		if (p_render_data->environment.is_valid()) {
@@ -2238,6 +2308,11 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 				}
 			}
 		}
+	}
+	if (realism_rt_gi && !is_reflection_probe && rb_data.is_valid()) {
+		// Realism fork: DDGI probe volume (trace + blend + relocate), world space, once per frame.
+		RENDER_TIMESTAMP("Realism RT GI");
+		RD::get_singleton()->draw_command_begin_label("Realism RT GI");
 		realism_gi_ready = realism_gi->update(realism_rt, gi_in);
 		RD::get_singleton()->draw_command_end_label();
 		RENDER_TIMESTAMP("Realism RT GI End");
@@ -2257,6 +2332,20 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		RENDER_TIMESTAMP("Realism RT Shadows End");
 	}
 
+	if (realism_rt_refl && rb_data->has_normal_roughness()) {
+		// Realism fork: ray-traced reflections with hit lighting (trace + temporal + denoise).
+		RENDER_TIMESTAMP("Realism RT Reflections");
+		RD::get_singleton()->draw_command_begin_label("Realism RT Reflections");
+		const RenderSceneDataRD *sd = p_render_data->scene_data;
+		Projection prev_correction;
+		prev_correction.set_depth_correction(sd->flip_y);
+		prev_correction.add_jitter_offset(sd->prev_taa_jitter);
+		realism_rt_reflection = realism_gi->render_reflections(realism_rt, rb, rb->get_depth_texture(0), rb_data->get_normal_roughness(0), gi_in,
+				sd->get_cam_projection(), prev_correction * sd->prev_cam_projection, sd->prev_cam_transform);
+		RD::get_singleton()->draw_command_end_label();
+		RENDER_TIMESTAMP("Realism RT Reflections End");
+	}
+
 	if (current_cluster_builder) {
 		base_specialization.cluster_has_area_light = current_cluster_builder->get_cluster_count_by_type(ClusterBuilderRD::ELEMENT_TYPE_AREA_LIGHT) != 0;
 	}
@@ -2271,7 +2360,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	// Shadow pass can change the base uniform set samplers.
 	_update_render_base_uniform_set();
 
-	p_render_data->scene_data->realism_flags = (realism_rt_mask.is_valid() ? RenderSceneDataRD::REALISM_FLAG_RT_SHADOW : 0) | (realism_gi_ready ? RenderSceneDataRD::REALISM_FLAG_DDGI : 0);
+	p_render_data->scene_data->realism_flags = (realism_rt_mask.is_valid() ? RenderSceneDataRD::REALISM_FLAG_RT_SHADOW : 0) | (realism_gi_ready ? RenderSceneDataRD::REALISM_FLAG_DDGI : 0) | (realism_rt_reflection.is_valid() ? RenderSceneDataRD::REALISM_FLAG_RT_REFLECTIONS : 0);
+	if (realism_dir_shadow_skipped && !realism_rt_mask.is_valid()) {
+		p_render_data->scene_data->realism_flags |= RenderSceneDataRD::REALISM_FLAG_RT_ALPHA_SHADOW; // No mask this frame: ray query.
+	}
 	uint32_t opaque_pass_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, true, using_motion_pass);
 	p_render_data->scene_data->realism_flags = 0; // Transparent / other passes keep the shadow map.
 
@@ -2490,7 +2582,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	RD::get_singleton()->draw_command_begin_label("Render 3D Transparent Pass");
 
+	p_render_data->scene_data->realism_flags = realism_dir_shadow_skipped ? RenderSceneDataRD::REALISM_FLAG_RT_ALPHA_SHADOW : 0; // Realism fork: ray-queried sun.
 	uint32_t transparent_pass_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, false);
+	p_render_data->scene_data->realism_flags = 0;
 
 	rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, radiance_texture, samplers, transparent_pass_uniform_buffer_index, true);
 
@@ -3867,6 +3961,23 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		u.binding = 41;
 		u.uniform_type = RD::UNIFORM_TYPE_UNIFORM_BUFFER;
 		u.append_id(use_gi ? realism_gi->get_params_ubo() : realism_gi_dummy_ubo);
+		uniforms.push_back(u);
+	}
+	{
+		// Realism fork: ray-traced reflections (rgb radiance, a = weight) for the opaque passes.
+		RD::Uniform u;
+		u.binding = 43;
+		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		const bool use_refl = realism_rt_reflection.is_valid() && (p_render_list == RENDER_LIST_OPAQUE || p_render_list == RENDER_LIST_MOTION);
+		u.append_id(use_refl ? realism_rt_reflection : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
+		uniforms.push_back(u);
+	}
+	if (realism_scene_rq) {
+		// Realism fork: the RT scene for fragment-stage ray queries (REALISM_RAY_QUERY variants only).
+		RD::Uniform u;
+		u.binding = 42;
+		u.uniform_type = RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE;
+		u.append_id(_realism_tlas_binding());
 		uniforms.push_back(u);
 	}
 
@@ -5254,6 +5365,17 @@ RenderForwardClustered::RenderForwardClustered() {
 			defines += "\n#define USE_DOUBLE_PRECISION \n";
 		}
 #endif
+		{
+			// Realism fork: fragment ray queries only on ray-query devices, and only when asked for at startup
+			// (rt_shadows on, or REALISM_PARAMS scene_ray_query=1). Other devices never see RQ types.
+			const Realism *realism = Realism::get_singleton();
+			realism_scene_rq = RD::get_singleton()->has_feature(RD::SUPPORTS_RAY_QUERY) && realism != nullptr &&
+					(realism->is_feature_enabled(Realism::FEATURE_RT_SHADOWS) || realism->get_param("scene_ray_query", 0.0f) > 0.5f);
+			if (realism_scene_rq) {
+				defines += "\n#define REALISM_RAY_QUERY\n";
+				print_line("Realism: Forward+ scene shader with fragment ray queries (REALISM_RAY_QUERY).");
+			}
+		}
 
 		scene_shader.init(defines);
 	}
@@ -5360,6 +5482,11 @@ RenderForwardClustered::~RenderForwardClustered() {
 	}
 	if (realism_gi_dummy_ubo.is_valid()) {
 		RD::get_singleton()->free_rid(realism_gi_dummy_ubo);
+	}
+	for (RID r : { realism_dummy_tlas, realism_dummy_blas, realism_dummy_vb }) {
+		if (r.is_valid()) {
+			RD::get_singleton()->free_rid(r);
+		}
 	}
 	if (realism_rt != nullptr) {
 		memdelete(realism_rt);

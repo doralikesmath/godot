@@ -813,6 +813,20 @@ protected:
 	bool realism_gi_ready = false; // This frame's opaque passes sample the volume.
 	RID realism_gi_dummy_ubo;
 	bool _realism_rt_gi_enabled();
+	RendererRD::RealismGI *_realism_gi_object();
+	// Realism fork: ray-traced reflections with hit lighting (rt_reflections).
+	RID realism_rt_reflection; // Valid only between the RT pass and the end of this frame's opaque pass.
+	bool _realism_rt_reflections_active(bool p_is_reflection_probe, const Ref<RenderSceneBuffersRD> &p_rb);
+	// Realism fork: fragment-stage ray queries (REALISM_RAY_QUERY scene shader define, set at init on
+	// ray-query devices when rt_shadows starts on or REALISM_PARAMS has scene_ray_query=1). With RT
+	// shadows on, the RT sun skips its shadow map; non-opaque passes ray-query the sun instead.
+	bool realism_scene_rq = false;
+	bool realism_skip_dir_shadow_map = false; // Asked for this frame (set before _pre_opaque_render).
+	bool realism_dir_shadow_skipped = false; // Done this frame.
+	RID realism_dummy_vb;
+	RID realism_dummy_blas;
+	RID realism_dummy_tlas;
+	RID _realism_tlas_binding();
 
 public:
 	virtual void realism_set_rt_instances(const LocalVector<RealismRTInstance> &p_instances) override;

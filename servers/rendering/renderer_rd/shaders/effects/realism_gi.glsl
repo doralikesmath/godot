@@ -54,6 +54,10 @@ layout(push_constant, std430) uniform Params {
 	uint probe_div;
 	uint probe_slots;
 	uint frame;
+	uint ray_offset; // fixed rays are traced only on relocation frames (offset = fixed rays otherwise)
+	uint pad0;
+	uint pad1;
+	uint pad2;
 }
 params;
 
@@ -271,7 +275,7 @@ ivec2 border_source(ivec2 p_t, int p_n) {
 
 void main() {
 #ifdef MODE_TRACE
-	uint ray_i = gl_GlobalInvocationID.x; // (not "ray": a type in Metal's raytracing namespace)
+	uint ray_i = gl_GlobalInvocationID.x + params.ray_offset; // (not "ray": a type in Metal's raytracing namespace)
 	uint slot = gl_GlobalInvocationID.y;
 	uint rays = uint(ddgi.atlas.w);
 	if (ray_i >= rays || slot >= params.probe_slots) {
@@ -400,7 +404,11 @@ void main() {
 		vec2 sum = vec2(0.0);
 		float wsum = 0.0;
 		for (uint r = fixed_rays; r < rays; r++) {
-			float w = pow(max(0.0, dot(tdir, s_dirs[r])), 50.0);
+			float c = dot(tdir, s_dirs[r]);
+			if (c < 0.6) {
+				continue; // pow(0.6, 50) < 1e-11
+			}
+			float w = pow(c, 50.0);
 			float d = min(abs(s_rays[r].w), ddgi.bias.z);
 			sum += vec2(d, d * d) * w;
 			wsum += w;
