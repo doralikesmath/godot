@@ -193,5 +193,8 @@ The stock editor and the installed export templates are never replaced.
   - **GI:** 96 rays, update_div 2 with near radius 4 m, 1.0 m spacing. That's ~2 ms at 1080p; FLIP is S2 0.445, S4 0.527;
   - BLAS scratch release.
 - The `rendering/realism/preset` project setting selects a preset. REALISM_PRESET or `--realism-preset` replace it, and explicit features or params override it.
+- **The app's macOS default** (`godot/project.godot`: `rendering/realism/preset.macos="realtime_high"`, since 2026-11-20 ~16:35) makes every fork run on macOS use `realtime_high`. Stock Godot and Android ignore it.
+  - **Opt out:** `REALISM_PRESET=none` (or `--realism-preset=none`, `ccf59da`) clears the preset's features and every param, its upscaler included. Any other env preset replaces only the feature mask, and the project preset's params stay.
+  - **Gates passed:** 72 uncontended launches with 0 hangs and 0 fence timeouts (stage 1: 52/52 on `0a3b5b0`; stage 2: 20/20 on `8a8d09e`). The 8 contended launches during Cycles renders recovered. The motion gate (turn test, TAA + FSR1) passed too.
 
 **Writing a ray-query shader:** GLSL with `#extension GL_EXT_ray_query : require`, `uniform accelerationStructureEXT tlas` bound as `RenderingDevice.UNIFORM_TYPE_ACCELERATION_STRUCTURE`, and opaque geometry (`ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT`). Leave instance `hit_sbt_range` empty. `rayQueryGetIntersectionInstanceCustomIndexEXT` returns the instance `id`.
