@@ -2439,7 +2439,7 @@ void fragment_shader(in SceneData scene_data) {
 		}
 #ifdef REALISM_RAY_QUERY
 		// Realism fork: transparent surfaces (glass) trace their own mirror reflection (no screen buffer to use).
-		if (bool(scene_data.flags & SCENE_DATA_FLAGS_REALISM_RT_GLASS_REFLECTIONS) && roughness < 0.5) {
+		if (sc_realism_rq_glass() && bool(scene_data.flags & SCENE_DATA_FLAGS_REALISM_RT_GLASS_REFLECTIONS) && roughness < 0.5) {
 			vec3 glass_ref_view = normalize(reflect(-view, normal));
 			vec3 glass_rt = realism_rt_glass_reflection((inv_view_matrix * vec4(vertex, 1.0)).xyz, normalize(mat3(inv_view_matrix) * glass_ref_view), glass_ref_view, roughness, mat3(inv_view_matrix));
 			indirect_specular_light = mix(glass_rt, indirect_specular_light, smoothstep(0.3, 0.5, roughness));
@@ -2774,7 +2774,7 @@ void fragment_shader(in SceneData scene_data) {
 						shadow = texelFetch(sampler2D(realism_rt_shadow_mask, SAMPLER_NEAREST_CLAMP), ivec2(gl_FragCoord.xy), 0).r; // Opaque pass.
 					}
 #ifdef REALISM_RAY_QUERY
-					else {
+					else if (sc_realism_rq_sun()) {
 						shadow = realism_rt_sun_visibility((inv_view_matrix * vec4(vertex, 1.0)).xyz, mat3(inv_view_matrix) * directional_lights.data[i].direction, directional_lights.data[i].size);
 					}
 #endif

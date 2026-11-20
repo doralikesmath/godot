@@ -128,6 +128,11 @@ public:
 				uint32_t multimesh_has_custom_data : 1;
 				uint32_t fog_use_legacy_blending : 1;
 				uint32_t cluster_has_area_light : 1;
+				// Realism fork: which fragment ray queries this pass runs (REALISM_RAY_QUERY shaders); a specialised
+				// pipeline drops the code (and the registers) of the others.
+				uint32_t realism_rq_sun : 1; // sun visibility (non-opaque passes, or no RT mask this frame)
+				uint32_t realism_rq_local : 1; // rt_local_shadows
+				uint32_t realism_rq_glass : 1; // glass reflections
 			};
 		};
 

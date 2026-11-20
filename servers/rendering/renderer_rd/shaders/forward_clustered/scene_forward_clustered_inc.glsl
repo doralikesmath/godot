@@ -146,6 +146,20 @@ bool sc_cluster_has_area_light() {
 	return ((sc_packed_1() >> 5) & 1U) != 0;
 }
 
+// Realism fork: the fragment ray queries this pass may run (sun visibility, local-light shadows, glass reflections).
+// Specialised pipelines drop the code (and the registers) of the others; the opaque pass reads the RT sun mask.
+bool sc_realism_rq_sun() {
+	return ((sc_packed_1() >> 6) & 1U) != 0;
+}
+
+bool sc_realism_rq_local() {
+	return ((sc_packed_1() >> 7) & 1U) != 0;
+}
+
+bool sc_realism_rq_glass() {
+	return ((sc_packed_1() >> 8) & 1U) != 0;
+}
+
 float sc_luminance_multiplier() {
 	// Not used in clustered renderer but we share some code with the mobile renderer that requires this.
 	return 1.0;

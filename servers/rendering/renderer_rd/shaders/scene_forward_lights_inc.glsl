@@ -500,7 +500,7 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 #ifndef SHADOWS_DISABLED
 #if defined(REALISM_RAY_QUERY) && !defined(MODE_RENDER_SDF)
 	// Realism fork (rt_local_shadows): a shadow ray toward the light's sphere replaces the shadow map.
-	bool realism_rt_local = bool(scene_data_block.data.flags & SCENE_DATA_FLAGS_REALISM_RT_LOCAL_SHADOWS) && omni_lights.data[idx].shadow_opacity > 0.001;
+	bool realism_rt_local = sc_realism_rq_local() && bool(scene_data_block.data.flags & SCENE_DATA_FLAGS_REALISM_RT_LOCAL_SHADOWS) && omni_lights.data[idx].shadow_opacity > 0.001;
 	if (realism_rt_local && omni_attenuation > HALF_FLT_MIN) {
 		shadow = half(mix(1.0, realism_rt_local_visibility(vertex, vec3(normal), omni_lights.data[idx].position, omni_lights.data[idx].size, vec3(0.0), vec3(0.0)), omni_lights.data[idx].shadow_opacity));
 	}
@@ -818,7 +818,7 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	half shadow = half(1.0);
 #ifndef SHADOWS_DISABLED
 #if defined(REALISM_RAY_QUERY) && !defined(MODE_RENDER_SDF)
-	bool realism_rt_local = bool(scene_data_block.data.flags & SCENE_DATA_FLAGS_REALISM_RT_LOCAL_SHADOWS) && spot_lights.data[idx].shadow_opacity > 0.001;
+	bool realism_rt_local = sc_realism_rq_local() && bool(scene_data_block.data.flags & SCENE_DATA_FLAGS_REALISM_RT_LOCAL_SHADOWS) && spot_lights.data[idx].shadow_opacity > 0.001;
 	if (realism_rt_local && spot_attenuation > HALF_FLT_MIN) {
 		shadow = half(mix(1.0, realism_rt_local_visibility(vertex, vec3(normal), spot_lights.data[idx].position, spot_lights.data[idx].size, vec3(0.0), vec3(0.0)), spot_lights.data[idx].shadow_opacity));
 	}
@@ -1024,7 +1024,7 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 
 #ifndef SHADOWS_DISABLED
 #if defined(REALISM_RAY_QUERY) && !defined(MODE_RENDER_SDF)
-	bool realism_rt_local = bool(scene_data_block.data.flags & SCENE_DATA_FLAGS_REALISM_RT_LOCAL_SHADOWS) && area_lights.data[idx].shadow_opacity > 0.001;
+	bool realism_rt_local = sc_realism_rq_local() && bool(scene_data_block.data.flags & SCENE_DATA_FLAGS_REALISM_RT_LOCAL_SHADOWS) && area_lights.data[idx].shadow_opacity > 0.001;
 	if (realism_rt_local && light_attenuation_raw > HALF_FLT_MIN) {
 		shadow = half(mix(1.0, realism_rt_local_visibility(vertex, vec3(normal), area_lights.data[idx].position, -1.0, area_lights.data[idx].area_width, area_lights.data[idx].area_height), area_lights.data[idx].shadow_opacity));
 	}
