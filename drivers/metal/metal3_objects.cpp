@@ -56,8 +56,57 @@
 #include "drivers/metal/rendering_shader_container_metal.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 
 using namespace MTL3;
+
+// Realism fork: report command buffers that end in an error. A GPU fault (e.g. a page fault on a freed or
+// non-resident resource) can leave later command buffers unexecuted, and then every frame fence times out
+// ("timeout waiting for fence") with no other message. At most 16 reports per run, on stderr (the handler
+// runs on a Metal thread). GODOT_MTL_CB_ERRORS=1 also asks Metal for each encoder's execution state and its
+// debug groups (the RenderingDevice labels), which names the faulting pass; that option has a small cost.
+static std::atomic<uint32_t> realism_cb_error_reports{ 0 };
+
+static bool realism_cb_error_detail() {
+	static const bool detail = []() {
+		const char *e = getenv("GODOT_MTL_CB_ERRORS");
+		return e != nullptr && e[0] == '1';
+	}();
+	return detail;
+}
+
+static void realism_report_cb_error(MTL::CommandBuffer *p_cb) {
+	if (p_cb->status() != MTL::CommandBufferStatusError) {
+		return;
+	}
+	const uint32_t n = realism_cb_error_reports.fetch_add(1);
+	if (n >= 16) {
+		return;
+	}
+	NS::Error *err = p_cb->error();
+	NS::String *desc = err ? err->localizedDescription() : nullptr;
+	fprintf(stderr, "Metal: command buffer error %u: %s (code %ld)\n", n, desc ? desc->utf8String() : "unknown", err ? long(err->code()) : 0L);
+	NS::Dictionary *info = err ? err->userInfo() : nullptr;
+	NS::Array *encoders = info ? info->object<NS::Array>(MTL::CommandBufferEncoderInfoErrorKey) : nullptr;
+	for (NS::UInteger i = 0; encoders && i < encoders->count(); i++) {
+		MTL::CommandBufferEncoderInfo *e = encoders->object<MTL::CommandBufferEncoderInfo>(i);
+		if (e == nullptr || e->errorState() == MTL::CommandEncoderErrorStateCompleted) {
+			continue;
+		}
+		const char *states[] = { "unknown", "completed", "affected", "pending", "faulted" };
+		const NS::Integer st = e->errorState();
+		fprintf(stderr, "  encoder %lu %s '%s'", (unsigned long)i, (st >= 0 && st <= 4) ? states[st] : "?", e->label() ? e->label()->utf8String() : "");
+		NS::Array *groups = e->debugSignposts();
+		for (NS::UInteger j = 0; groups && j < groups->count(); j++) {
+			NS::String *g = groups->object<NS::String>(j);
+			fprintf(stderr, " / %s", g ? g->utf8String() : "");
+		}
+		fprintf(stderr, "\n");
+	}
+	fflush(stderr);
+}
 
 MDCommandBuffer::MDCommandBuffer(MTL::CommandQueue *p_queue, ::RenderingDeviceDriverMetal *p_device_driver) :
 		_scratch(p_queue->device()), queue(p_queue) {
@@ -172,6 +221,7 @@ void MDCommandBuffer::commit() {
 			_frame_state.rs->commit();
 		}
 	}
+	commandBuffer->addCompletedHandler(realism_report_cb_error); // Realism fork.
 	commandBuffer->commit();
 	commandBuffer.reset();
 	state_begin = false;
@@ -180,7 +230,13 @@ void MDCommandBuffer::commit() {
 MTL::CommandBuffer *MDCommandBuffer::command_buffer() {
 	DEV_ASSERT(state_begin);
 	if (commandBuffer.get() == nullptr) {
-		commandBuffer = NS::RetainPtr(queue->commandBuffer());
+		if (realism_cb_error_detail()) { // Realism fork: per-encoder execution state in error reports.
+			NS::SharedPtr<MTL::CommandBufferDescriptor> desc = NS::TransferPtr(MTL::CommandBufferDescriptor::alloc()->init());
+			desc->setErrorOptions(MTL::CommandBufferErrorOptionEncoderExecutionStatus);
+			commandBuffer = NS::RetainPtr(queue->commandBuffer(desc.get()));
+		} else {
+			commandBuffer = NS::RetainPtr(queue->commandBuffer());
+		}
 		if (use_barriers) {
 			commandBuffer->useResidencySet(_frame_state.rs.get());
 		}
