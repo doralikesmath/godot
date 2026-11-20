@@ -635,6 +635,10 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 	const bool relocate_frame = fixed_rays == 0 || frames_since_reset < 30 || (frame % relocate_every) == 0;
 	pc.ray_offset = relocate_frame ? 0u : uint32_t(fixed_rays);
 	const uint32_t traced_rays = uint32_t(rays) - pc.ray_offset;
+	// Mean/mean^2 distances only change with geometry: blend them every ddgi_distance_every round-robin cycles
+	// (cycles, not frames, so every probe phase gets its turn).
+	const uint64_t distance_every = uint64_t(MAX(int(_p("ddgi_distance_every", 2.0f)), 1));
+	const bool distance_frame = frames_since_reset < 4 || ((frame / div) % distance_every) == 0;
 
 	auto set0 = [&](Mode p_mode) -> RID {
 		RD::Uniform u_params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, params_ubo);
@@ -685,7 +689,7 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 			rd->compute_list_set_push_constant(cl, &pc, sizeof(PushConstant));
 			rd->compute_list_dispatch(cl, slots, 1, 1);
 		}
-		{
+		if (distance_frame) {
 			RID sh = shader.version_get_shader(shader_version, MODE_BLEND_DISTANCE);
 			RD::Uniform u_atlas(RD::UNIFORM_TYPE_IMAGE, 0, distance_atlas);
 			rd->compute_list_bind_compute_pipeline(cl, pipelines[MODE_BLEND_DISTANCE]);
