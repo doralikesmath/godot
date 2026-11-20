@@ -30,10 +30,13 @@
 
 #include "fog.h"
 
+#include "servers/rendering/realism.h"
+
 #include "servers/rendering/renderer_rd/cluster_builder_rd.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
+#include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/rendering_server_default.h"
 
 using namespace RendererRD;
@@ -305,6 +308,17 @@ ALBEDO = vec3(1.0);
 		defines += "\n#define MAX_SKY_LOD " + itos(p_roughness_layers - 1) + ".0\n";
 		if (p_is_using_radiance_octmap_array) {
 			defines += "\n#define USE_RADIANCE_OCTMAP_ARRAY \n";
+		}
+		{
+			// Realism fork (rt_fog_shadows, plan #19): the density pass traces the sun's visibility when the directional
+			// shadow map is skipped. Same condition as the Forward+ scene shader's fragment ray queries: ray-query
+			// devices, rt_shadows on at startup or REALISM_PARAMS scene_ray_query=1. Other devices never see RQ types.
+			const Realism *realism = Realism::get_singleton();
+			realism_fog_ray_query = RD::get_singleton()->has_feature(RD::SUPPORTS_RAY_QUERY) && realism != nullptr &&
+					(realism->is_feature_enabled(Realism::FEATURE_RT_SHADOWS) || realism->get_param("scene_ray_query", 0.0f) > 0.5f);
+			if (realism_fog_ray_query) {
+				defines += "\n#define REALISM_RAY_QUERY\n";
+			}
 		}
 		Vector<ShaderRD::VariantDefine> volumetric_fog_modes;
 		int shader_group = 0;
@@ -1166,6 +1180,17 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 	sky_transform = sky_transform.inverse() * p_cam_transform.basis;
 	RendererRD::MaterialStorage::store_transform_3x3(sky_transform, params.radiance_inverse_xform);
 
+	// Realism fork (rt_fog_shadows): camera position and the sun ray's parameters.
+	params.realism_cam_origin[0] = p_cam_transform.origin.x;
+	params.realism_cam_origin[1] = p_cam_transform.origin.y;
+	params.realism_cam_origin[2] = p_cam_transform.origin.z;
+	params.realism_cam_origin[3] = 0.0f;
+	const bool realism_trace_sun = realism_fog_ray_query && p_settings.realism_rt_sun && p_settings.realism_tlas.is_valid();
+	params.realism_sun[0] = realism_trace_sun ? 1.0f : 0.0f;
+	params.realism_sun[1] = 0.0f;
+	params.realism_sun[2] = p_settings.realism_max_distance;
+	params.realism_sun[3] = 0.0f;
+
 	RD::get_singleton()->draw_command_begin_label("Render Volumetric Fog");
 
 	RENDER_TIMESTAMP("Render Fog");
@@ -1179,6 +1204,12 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 
 	if (using_sdfgi) {
 		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, fog->sdfgi_uniform_set, 1);
+	}
+	if (realism_fog_ray_query) {
+		// Realism fork: set 2 = the scene TLAS (a dummy when there's none: the variant always declares it).
+		RD::Uniform u_tlas(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, p_settings.realism_tlas);
+		RID density_shader = volumetric_fog.process_shader.version_get_shader(volumetric_fog.process_shader_version, _get_fog_process_variant(using_sdfgi ? VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_SDFGI : VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY));
+		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, UniformSetCacheRD::get_singleton()->get_cache(density_shader, 2, u_tlas), 2);
 	}
 	RD::get_singleton()->compute_list_dispatch_threads(compute_list, fog->width, fog->height, fog->depth);
 	RD::get_singleton()->compute_list_add_barrier(compute_list);

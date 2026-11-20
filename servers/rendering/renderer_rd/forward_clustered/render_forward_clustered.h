@@ -837,6 +837,7 @@ protected:
 
 public:
 	virtual void realism_set_rt_instances(const LocalVector<RealismRTInstance> &p_instances) override;
+	virtual bool realism_traces_local_shadows(RID p_environment) override;
 	const RendererRD::RealismRT::Stats *realism_rt_get_stats() const { return realism_rt ? &realism_rt->get_stats() : nullptr; }
 	const RendererRD::RealismGI::Stats *realism_gi_get_stats() const { return realism_gi ? &realism_gi->get_stats() : nullptr; }
 

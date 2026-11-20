@@ -188,6 +188,9 @@ private:
 			float cam_rotation[12];
 			float to_prev_view[16];
 			float radiance_inverse_xform[12];
+
+			float realism_cam_origin[4]; // Realism fork: camera position (world).
+			float realism_sun[4]; // Realism fork (rt_fog_shadows): trace flag, unused, max distance, unused.
 		};
 
 		VolumetricFogProcessShaderRD process_shader;
@@ -344,6 +347,8 @@ public:
 	};
 
 	void init_fog_shader(uint32_t p_max_directional_lights, int p_roughness_layers, bool p_is_using_radiance_octmap_array);
+	// Realism fork: the fog's density pass was compiled with ray queries (REALISM_RAY_QUERY, rt_fog_shadows).
+	bool realism_fog_ray_query = false;
 	void free_fog_shader();
 
 	struct VolumetricFogSettings {
@@ -370,6 +375,12 @@ public:
 		Ref<GI::RenderBuffersGI> rbgi;
 		RID env;
 		SkyRD *sky;
+
+		// Realism fork (rt_fog_shadows, plan #19): the scene TLAS (or a valid dummy) when the fog shader has ray
+		// queries, and whether the first shadowed directional light's visibility is traced instead of its shadow map.
+		RID realism_tlas;
+		bool realism_rt_sun = false;
+		float realism_max_distance = 2000.0f;
 	};
 	void volumetric_fog_update(const VolumetricFogSettings &p_settings, const Projection &p_cam_projection, const Transform3D &p_cam_transform, const Transform3D &p_prev_cam_inv_transform, RID p_shadow_atlas, int p_directional_light_count, bool p_use_directional_shadows, int p_positional_light_count, int p_voxel_gi_count, const PagedArray<RID> &p_fog_volumes);
 };

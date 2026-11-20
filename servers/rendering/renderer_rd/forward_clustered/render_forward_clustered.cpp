@@ -1385,6 +1385,19 @@ void RenderForwardClustered::_update_volumetric_fog(Ref<RenderSceneBuffersRD> p_
 		settings.sky = &sky;
 		settings.gi = &gi;
 
+		// Realism fork (rt_fog_shadows, plan #19): with the sun's shadow map skipped, the fog traces its visibility
+		// (1, default); 2 traces it even when the map is rendered (A/B); 0 keeps the map for the fog (see the skip).
+		if (realism_scene_rq && RendererRD::Fog::get_singleton()->realism_fog_ray_query) {
+			Realism *rs = Realism::get_singleton();
+			const float fog_rt = rs ? rs->get_param("rt_fog_shadows", 1.0f) : 0.0f;
+			settings.realism_tlas = _realism_tlas_binding();
+			settings.realism_rt_sun = (realism_dir_shadow_skipped && fog_rt > 0.5f) || fog_rt > 1.5f;
+			settings.realism_max_distance = rs ? rs->get_param("rt_fog_max_distance", 2000.0f) : 2000.0f;
+			if (rs) {
+				rs->set_stat("rt_fog_shadows_traced", settings.realism_rt_sun ? 1.0 : 0.0);
+			}
+		}
+
 		RendererRD::Fog::get_singleton()->volumetric_fog_update(settings, p_cam_projection, p_cam_transform, p_prev_cam_inv_transform, p_shadow_atlas, p_directional_light_count, p_use_directional_shadows, p_positional_light_count, p_voxel_gi_count, p_fog_volumes);
 	}
 }
@@ -1737,6 +1750,20 @@ bool RenderForwardClustered::_realism_rt_shadows_active(bool p_is_reflection_pro
 	return realism_rt->is_supported();
 }
 
+bool RenderForwardClustered::realism_traces_local_shadows(RID p_environment) {
+	// rt_local_shadows replaces the positional lights' shadow maps in the opaque and transparent passes when the
+	// scene shader has ray queries and a TLAS exists; rt_local_shadow_maps=1 keeps drawing the maps (A/B), and
+	// volumetric fog keeps them (the fog samples positional shadows from the atlas).
+	const Realism *rs = Realism::get_singleton();
+	if (!realism_scene_rq || rs == nullptr || realism_rt == nullptr || !realism_rt->get_tlas().is_valid()) {
+		return false;
+	}
+	if (rs->get_param("rt_local_shadows", 0.0f) < 0.5f || rs->get_param("rt_local_shadow_maps", 0.0f) > 0.5f) {
+		return false;
+	}
+	return !(p_environment.is_valid() && environment_get_volumetric_fog_enabled(p_environment));
+}
+
 RID RenderForwardClustered::_realism_tlas_binding() {
 	// The scene TLAS when RealismRT has one, else a one-triangle TLAS far away (the binding must be valid).
 	if (realism_rt != nullptr) {
@@ -1848,6 +1875,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	// Skip the RT sun's shadow map when its visibility is ray traced everywhere: the opaque pass has the
 	// RT mask, non-opaque passes a ray query (needs REALISM_RAY_QUERY); rt_shadow_map=1 keeps the map (A/B).
 	realism_skip_dir_shadow_map = realism_rt_shadows && realism_scene_rq && realism_rt->get_tlas().is_valid() && Realism::get_singleton()->get_param("rt_shadow_map", 0.0f) < 0.5f;
+	if (realism_skip_dir_shadow_map && p_render_data->environment.is_valid() && environment_get_volumetric_fog_enabled(p_render_data->environment) &&
+			!(Realism::get_singleton()->get_param("rt_fog_shadows", 1.0f) > 0.5f && RendererRD::Fog::get_singleton()->realism_fog_ray_query)) {
+		realism_skip_dir_shadow_map = false; // Volumetric fog without RT sun visibility (rt_fog_shadows 0) reads the map.
+	}
 	realism_gi_ready = realism_rt_gi && is_reflection_probe && realism_gi->is_ready(); // Probes sample, the main view updates.
 
 	static const int texture_multisamples[RSE::VIEWPORT_MSAA_MAX] = { 1, 2, 4, 8 };

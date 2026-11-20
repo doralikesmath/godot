@@ -192,8 +192,19 @@ layout(set = 0, binding = 15, std140) uniform Params {
 	mat4 to_prev_view;
 
 	mat3 radiance_inverse_xform;
+
+	vec4 realism_cam_origin; // Realism fork: xyz = camera position (world); w unused.
+	vec4 realism_sun; // Realism fork (rt_fog_shadows): x > 0.5 = trace the first shadowed directional light; z = max ray length; y, w unused.
 }
 params;
+
+#if defined(REALISM_RAY_QUERY) && defined(MODE_DENSITY)
+// Realism fork (rt_fog_shadows, plan #19): the sun's visibility per froxel by ray query, for when the directional
+// shadow map is skipped (rt_shadows). One ray per froxel and frame toward a point on the sun disc; the froxel position
+// and the disc point change every frame, and the fog's temporal reprojection averages them (soft shafts).
+#extension GL_EXT_ray_query : enable
+layout(set = 2, binding = 0) uniform accelerationStructureEXT realism_tlas;
+#endif
 #ifndef MODE_COPY
 layout(set = 0, binding = 16) uniform texture3D prev_density_texture;
 
@@ -234,6 +245,28 @@ vec3 hash3f(uvec3 x) {
 	x = (x >> 16) ^ x;
 	return vec3(x & 0xFFFFF) / vec3(float(0xFFFFF));
 }
+
+#if defined(REALISM_RAY_QUERY) && defined(MODE_DENSITY)
+float realism_fog_sun_visibility(vec3 p_view_pos, vec3 p_light_dir_view, float p_size, ivec3 p_cell) {
+	// The sun disc as in the scene shader's realism_rt_sun_visibility.
+	float tan_half = p_size > 0.0 ? tan(0.5 * acos(clamp(1.0 - p_size, -1.0, 1.0))) : 0.0052;
+	mat3 rot = mat3(params.cam_rotation);
+	vec3 wp = rot * p_view_pos + params.realism_cam_origin.xyz;
+	vec3 L = normalize(rot * p_light_dir_view);
+	vec3 t = normalize(abs(L.y) < 0.99 ? cross(L, vec3(0.0, 1.0, 0.0)) : cross(L, vec3(1.0, 0.0, 0.0)));
+	vec3 b = cross(L, t);
+	uint f = params.temporal_frame;
+	vec3 h = hash3f(uvec3(p_cell) * uvec3(3u, 5u, 7u) + uvec3(f * 1663u, f * 2939u, f * 4783u));
+	float r = sqrt(h.x) * tan_half;
+	float phi = 6.28318530718 * h.y;
+	vec3 dir = normalize(L + (t * cos(phi) + b * sin(phi)) * r);
+	rayQueryEXT rq;
+	rayQueryInitializeEXT(rq, realism_tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT | gl_RayFlagsOpaqueEXT, 0xFF, wp, 0.001, dir, params.realism_sun.z);
+	for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(rq); rq_guard++) {
+	}
+	return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
+}
+#endif
 
 float get_omni_attenuation(float dist, float inv_range, float decay) {
 	float nd = dist * inv_range;
@@ -396,11 +429,22 @@ void main() {
 	//compute directional lights
 
 	if (total_density > 0.00005) {
+#if defined(REALISM_RAY_QUERY) && defined(MODE_DENSITY)
+		bool realism_rt_sun = params.realism_sun.x > 0.5;
+#endif
 		for (uint i = 0; i < params.directional_light_count; i++) {
 			if (directional_lights.data[i].volumetric_fog_energy > 0.001) {
 				vec3 shadow_attenuation = vec3(1.0);
 
-				if (directional_lights.data[i].shadow_opacity > 0.001) {
+#if defined(REALISM_RAY_QUERY) && defined(MODE_DENSITY)
+				if (realism_rt_sun && directional_lights.data[i].shadow_opacity > 0.001) {
+					// The first shadowed directional light, as in the scene shader (its shadow map is skipped).
+					realism_rt_sun = false;
+					float vis = realism_fog_sun_visibility(view_pos, directional_lights.data[i].direction, directional_lights.data[i].size, pos);
+					shadow_attenuation = mix(vec3(1.0 - directional_lights.data[i].shadow_opacity), vec3(1.0), vis);
+				} else
+#endif
+						if (directional_lights.data[i].shadow_opacity > 0.001) {
 					float depth_z = -view_pos.z;
 
 					vec4 pssm_coord;

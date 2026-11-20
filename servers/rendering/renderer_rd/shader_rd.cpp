@@ -368,7 +368,13 @@ Vector<String> ShaderRD::_build_variant_stage_sources(uint32_t p_variant, Compil
 		// Compute stage.
 		StringBuilder builder;
 		_build_variant_code(builder, p_variant, p_data.version, stage_templates[STAGE_TYPE_COMPUTE]);
-		stage_sources.write[RD::SHADER_STAGE_COMPUTE] = builder.as_string();
+		String compute = builder.as_string();
+		// Realism fork: compute shaders compiled with the REALISM_RAY_QUERY general define (the volumetric fog's
+		// RT sun visibility, rt_fog_shadows) need GLSL 4.60 for GL_EXT_ray_query, as the scene shader's fragment stage.
+		if (_realism_is_ray_query_shader(general_defines)) {
+			compute = compute.replace_first("#version 450", "#version 460");
+		}
+		stage_sources.write[RD::SHADER_STAGE_COMPUTE] = compute;
 	} else if (pipeline_type == RD::PIPELINE_TYPE_RAYTRACING) {
 		{
 			// Raygen stage.
@@ -438,6 +444,17 @@ Vector<String> ShaderRD::_build_variant_stage_sources(uint32_t p_variant, Compil
 				Ref<FileAccess> f = FileAccess::open(path, FileAccess::WRITE);
 				if (f.is_valid()) {
 					f->store_string(frag);
+					dumped++;
+				}
+			}
+		}
+		const String &comp = stage_sources[RD::SHADER_STAGE_COMPUTE];
+		if (dumped < 400 && !comp.is_empty()) {
+			const String path = _realism_dump_dir().path_join(vformat("%s_v%d_%s_compute.glsl", String(name).validate_filename(), p_variant, comp.md5_text().substr(0, 10)));
+			if (!FileAccess::exists(path)) {
+				Ref<FileAccess> f = FileAccess::open(path, FileAccess::WRITE);
+				if (f.is_valid()) {
+					f->store_string(comp);
 					dumped++;
 				}
 			}

@@ -3473,6 +3473,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 	//render shadows
 
 	max_shadows_used = 0;
+	int realism_local_skipped = 0; // Realism fork: positional shadow maps not redrawn (rt_local_shadows).
 
 	if (p_using_shadows) { //setup shadow maps
 
@@ -3494,6 +3495,8 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 		}
 
 		// Positional Shadows
+		// Realism fork (rt_local_shadows): when the renderer ray traces positional shadows, their maps aren't redrawn.
+		const bool realism_skip_local = p_reflection_probe.is_null() && scene_render->realism_traces_local_shadows(p_environment);
 		for (uint32_t i = 0; i < (uint32_t)scene_cull_result.lights.size(); i++) {
 			Instance *ins = scene_cull_result.lights[i];
 
@@ -3605,6 +3608,16 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 			// so that we can turn off tighter caster culling.
 			light->detect_light_intersects_multiple_cameras(Engine::get_singleton()->get_frames_drawn());
 
+			if (realism_skip_local) {
+				// Keep the atlas slot (the light's shadow data, and so its RT shadow, needs one) without drawing. A dirty
+				// light stays dirty and a reallocated slot is marked dirty, so the map is drawn when tracing stops.
+				if (RSG::light_storage->shadow_atlas_update_light(p_shadow_atlas, light->instance, coverage, light->last_version)) {
+					light->make_shadow_dirty();
+				}
+				realism_local_skipped++;
+				continue;
+			}
+
 			if (light->is_shadow_dirty()) {
 				// Dirty shadows have no need to be drawn if
 				// the light volume doesn't intersect the camera frustum.
@@ -3643,6 +3656,10 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 				}
 			}
 		}
+	}
+
+	if (p_reflection_probe.is_null() && Realism::get_singleton()) {
+		Realism::get_singleton()->set_stat("rt_local_shadow_maps_skipped", double(realism_local_skipped));
 	}
 
 	//render SDFGI
