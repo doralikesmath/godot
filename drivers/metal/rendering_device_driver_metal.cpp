@@ -1399,11 +1399,12 @@ RDD::UniformSetID RenderingDeviceDriverMetal::uniform_set_create(VectorView<Boun
 					const AccelerationStructureInfo *accel = (const AccelerationStructureInfo *)uniform.ids[0].id;
 					*(MTL::ResourceID *)(ptr + idx.buffer) = accel->as->gpuResourceID();
 					ADD_USAGE(accel->as.get(), ui.active_stages, MTL::ResourceUsageRead);
-					// The BLASes it references are resident through accel_residency_set; also declare them
-					// for hazard tracking (indirect instance references are invisible to Metal).
-					for (MTL::AccelerationStructure *blas : live_blas) {
-						ADD_USAGE(blas, ui.active_stages, MTL::ResourceUsageRead);
-					}
+					// The BLASes it references are resident through accel_residency_set, and ordered after their
+					// builds through the TLAS: each TLAS build/refit declares the live BLASes (useResources, read),
+					// and this set declares the TLAS. The BLASes must not be listed here: a uniform set outlives
+					// BLASes (it depends only on the TLAS RID) and keeps raw MTL::Resource pointers, so a BLAS freed
+					// later (mesh freed, cache eviction) left a dangling pointer that every bind passed to
+					// useResources (use after free; suspected cause of the RT boot hangs).
 				} break;
 				default: {
 					DEV_ASSERT(false);
