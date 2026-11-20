@@ -78,6 +78,7 @@ public:
 	DebugView get_debug_view() const { return DebugView(debug_view.load(std::memory_order_relaxed)); }
 
 	void set_param(const StringName &p_name, float p_value);
+	void clear_param(const StringName &p_name); // Back to the default (tools that undo a set_param).
 	float get_param(const StringName &p_name, float p_default = 0.0f) const;
 
 	String get_status() const; // One line, for logs.

@@ -65,7 +65,11 @@ static const RealismPreset _presets[] = {
 			// GI 96 rays, half the probes per frame + the ones within 4 m of the camera, 1 m spacing: ~2 ms at 1080p on
 			// the M5 (stage 2 matrix) with FLIP vs Cycles S2 0.445 / S4 0.527 (vs 0.472 / 0.538 at 128 rays, all probes, 0.75 m).
 			"ddgi_rays=96,ddgi_fixed_rays=32,ddgi_update_div=2,ddgi_spacing=1.0,ddgi_near_radius=4,ddgi_relocate_every=4,"
-			"rt_release_blas_scratch=1,rt_tlas_refit=1,rt_denoise_skip=1,rt_blas_lod=1" },
+			"rt_release_blas_scratch=1,rt_tlas_refit=1,rt_denoise_skip=1,rt_blas_lod=1,"
+			// ddgi_specular (q3-engine3/4): the sky's specular is occluded by the GI volume indoors. Interleaved FLIP vs
+			// Cycles: test room 0.537 -> 0.349, S2 0.4153 -> 0.4118, architect 0.3497 -> 0.3505 (neutral); cost within
+			// noise at 1080p (architect 22.15 / 23.62 -> 21.6-21.8 / 23.3-23.5 ms); 20-launch gate clean (gate_spec).
+			"ddgi_specular=1" },
 	// (engine_fixes, the clearcoat reflection-vector fix, is not in a preset: interleaved A/B on the architect, b28,
 	// ext_front 0.213 -> 0.220, bed02 / kitchen / living within 0.001.)
 };
@@ -199,6 +203,11 @@ void Realism::set_param(const StringName &p_name, float p_value) {
 	params[p_name] = p_value;
 }
 
+void Realism::clear_param(const StringName &p_name) {
+	MutexLock lock(params_mutex);
+	params.erase(p_name);
+}
+
 float Realism::get_param(const StringName &p_name, float p_default) const {
 	MutexLock lock(params_mutex);
 	const float *v = params.getptr(p_name);
@@ -261,6 +270,7 @@ void Realism::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_debug_view"), &Realism::get_debug_view);
 	ClassDB::bind_method(D_METHOD("set_param", "name", "value"), &Realism::set_param);
 	ClassDB::bind_method(D_METHOD("get_param", "name", "default"), &Realism::get_param, DEFVAL(0.0f));
+	ClassDB::bind_method(D_METHOD("clear_param", "name"), &Realism::clear_param);
 	ClassDB::bind_method(D_METHOD("get_status"), &Realism::get_status);
 	ClassDB::bind_method(D_METHOD("get_stats"), &Realism::get_stats);
 	ClassDB::bind_method(D_METHOD("set_frame_profiling", "enable"), &Realism::set_frame_profiling);
