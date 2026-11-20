@@ -438,6 +438,7 @@ void RealismRT::_update_scene() {
 	tlas_sources_storage.clear();
 
 	uint64_t h = 14695981039346656037ull;
+	uint64_t topology = 14695981039346656037ull; // Same, without the transforms (Q3 #15 refit).
 	for (uint32_t k = 0; k < instances.size(); k++) {
 		const RendererSceneRender::RealismRTInstance &ri = instances[k];
 		int sc = ms->mesh_get_surface_count(ri.mesh);
@@ -529,25 +530,43 @@ void RealismRT::_update_scene() {
 			h = _fnv64(h, &blas, sizeof(RID));
 			h = _fnv64(h, &id, sizeof(uint32_t));
 			h = _fnv64(h, &ai.transform, sizeof(Transform3D));
+			topology = _fnv64(topology, &blas, sizeof(RID));
+			topology = _fnv64(topology, &id, sizeof(uint32_t));
 		}
 	}
 	stats.tlas_instances = tlas_instances.size();
 
 	RD *rd = RD::get_singleton();
+	stats.tlas_refit = false;
 	if (h != tlas_hash || !tlas_valid) {
-		if (tlas.is_null() || !rd->acceleration_structure_is_valid(tlas) || tlas_instances.size() > tlas_capacity) {
+		const Realism *rs = Realism::get_singleton();
+		const bool want_refit = rs && rs->get_param("rt_tlas_refit", 0.0f) > 0.5f;
+		if (tlas.is_null() || !rd->acceleration_structure_is_valid(tlas) || tlas_instances.size() > tlas_capacity || want_refit != tlas_allow_update) {
 			if (tlas.is_valid() && rd->acceleration_structure_is_valid(tlas)) {
 				rd->free_rid(tlas);
 			}
 			tlas_capacity = MAX(Math::next_power_of_2(uint32_t(tlas_instances.size())), 64u);
-			tlas = rd->tlas_create(tlas_capacity, RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT);
+			BitField<RD::AccelerationStructureFlagBits> flags = RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT;
+			if (want_refit) {
+				flags.set_flag(RD::ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT);
+			}
+			tlas = rd->tlas_create(tlas_capacity, flags);
+			tlas_allow_update = want_refit;
+			tlas_valid = false;
 		}
+		// Refit when only transforms changed since a valid build (same BLASes, ids and count); RD falls back to a full
+		// build when it can't refit (e.g. a BLAS was rebuilt).
+		const uint32_t refit_max = uint32_t(MAX(rs ? rs->get_param("rt_tlas_refit_max", 120.0f) : 120.0f, 0.0f));
+		const bool refit = want_refit && tlas_valid && topology == tlas_topology_hash && tlas_refit_streak < refit_max;
 		tlas_valid = false;
 		if (tlas.is_valid() && tlas_instances.size() > 0) {
-			tlas_valid = rd->tlas_build(tlas, Span<RD::AccelerationStructureInstance>(tlas_instances.ptr(), tlas_instances.size())) == OK;
+			tlas_valid = rd->tlas_build(tlas, Span<RD::AccelerationStructureInstance>(tlas_instances.ptr(), tlas_instances.size()), refit) == OK;
 		}
+		tlas_refit_streak = refit ? tlas_refit_streak + 1 : 0;
+		tlas_topology_hash = topology;
 		tlas_hash = h;
-		stats.tlas_rebuilt = true;
+		stats.tlas_rebuilt = !refit;
+		stats.tlas_refit = refit;
 	}
 
 	// Drop BLASes of meshes that disappeared (not used for ~10 s at 60 fps).
@@ -583,6 +602,7 @@ void RealismRT::_update_scene() {
 		realism->set_stat("rt_masked_triangles", stats.masked_triangles);
 		realism->set_stat("rt_masked_textures", masked_textures.size());
 		realism->set_stat("rt_tlas_rebuilt", stats.tlas_rebuilt ? 1.0 : 0.0);
+		realism->set_stat("rt_tlas_refit", stats.tlas_refit ? 1.0 : 0.0);
 		realism->set_stat("rt_scene_update_cpu_ms", stats.scene_update_usec / 1000.0);
 		realism->set_stat("rt_frames", double(stats.frames));
 	}

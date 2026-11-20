@@ -32,6 +32,7 @@ public:
 		uint32_t masked_unknown = 0; // Discard surfaces with no recognised alpha program (traced opaque).
 		uint32_t masked_triangles = 0; // Triangles in the masked UV/index buffers.
 		bool tlas_rebuilt = false;
+		bool tlas_refit = false; // Q3 #15: this frame's TLAS update was an in-place refit (rt_tlas_refit).
 		uint64_t scene_update_usec = 0; // CPU time of the scene update (BLAS + TLAS recording).
 		uint64_t frames = 0;
 	};
@@ -124,6 +125,11 @@ private:
 	uint32_t tlas_capacity = 0;
 	uint64_t tlas_hash = 0;
 	bool tlas_valid = false;
+	// Q3 #15, rt_tlas_refit: refit in place while only transforms change (same BLASes and ids), with a full rebuild at
+	// least every rt_tlas_refit_max refits (BVH quality degrades as things move).
+	uint64_t tlas_topology_hash = 0;
+	uint32_t tlas_refit_streak = 0;
+	bool tlas_allow_update = false;
 	LocalVector<RD::AccelerationStructureInstance> tlas_instances;
 	RID probe_buffer; // Debug blocker probe (rt_probe_x / rt_probe_y).
 

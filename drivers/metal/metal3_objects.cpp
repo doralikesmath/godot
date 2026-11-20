@@ -123,6 +123,17 @@ void MDCommandBuffer::encode_acceleration_structure_build(MTL::AccelerationStruc
 	enc->endEncoding();
 }
 
+void MDCommandBuffer::encode_acceleration_structure_refit(MTL::AccelerationStructure *p_as, MTL::AccelerationStructureDescriptor *p_desc, MTL::Buffer *p_scratch, Span<MTL::Resource *const> p_read_resources) {
+	// Realism fork (Q3 #15): in-place refit (destination nil = the source), in its own encoder like the builds.
+	end();
+	MTL::AccelerationStructureCommandEncoder *enc = command_buffer()->accelerationStructureCommandEncoder();
+	if (p_read_resources.size() > 0) {
+		enc->useResources((const MTL::Resource *const *)p_read_resources.ptr(), p_read_resources.size(), MTL::ResourceUsageRead);
+	}
+	enc->refitAccelerationStructure(p_as, p_desc, nullptr, p_scratch, 0);
+	enc->endEncoding();
+}
+
 void MDCommandBuffer::encode_timestamp(MTL::CounterSampleBuffer *p_buffer, uint32_t p_index, MTL::Buffer *p_scratch, MTL::Event *p_event, uint64_t p_event_value) {
 	// Realism fork: Apple GPUs sample counters only at encoder (stage) boundaries. A timestamp is a
 	// 4-byte fill in its own blit encoder, sampled at the end of that encoder. Encoders that share no

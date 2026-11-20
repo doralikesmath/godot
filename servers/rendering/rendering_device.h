@@ -1339,6 +1339,8 @@ private:
 
 		// --- Top Level ---
 		uint32_t max_instance_count = 0;
+		bool allow_update = false; // Realism fork (Q3 #15): created with ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT.
+		uint32_t built_instance_count = UINT32_MAX; // Instances of the last full build (refit needs the same count).
 
 		struct InstanceBuffer {
 			RDD::BufferID driver_id;
@@ -1388,7 +1390,9 @@ public:
 	// Realism fork (Q3 #15): frees the scratch buffer an acceleration structure keeps for rebuilds, after this frame's
 	// GPU work (the next blas_build/tlas_build allocates one again). Returns the bytes released (0 if none).
 	uint64_t acceleration_structure_release_scratch(RID p_acceleration_structure);
-	Error tlas_build(RID p_tlas, Span<AccelerationStructureInstance> p_instances);
+	// Realism fork (Q3 #15): p_update refits the TLAS in place (it must allow updates and get the same instance count and
+	// BLASes as its last full build; otherwise this falls back to a full build). Returns OK either way.
+	Error tlas_build(RID p_tlas, Span<AccelerationStructureInstance> p_instances, bool p_update = false);
 
 private:
 	/**********************************/

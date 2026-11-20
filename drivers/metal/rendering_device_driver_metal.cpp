@@ -2368,7 +2368,8 @@ RDD::AccelerationStructureID RenderingDeviceDriverMetal::_accel_create(MTL::Acce
 	AccelerationStructureInfo *info = memnew(AccelerationStructureInfo);
 	info->as = NS::TransferPtr(as);
 	info->desc = NS::RetainPtr(p_desc);
-	info->scratch_size = MAX(sizes.buildScratchBufferSize, (NS::UInteger)16);
+	// Realism fork (Q3 #15): refits (MTLAccelerationStructureUsageRefit) reuse the same scratch buffer.
+	info->scratch_size = MAX(MAX(sizes.buildScratchBufferSize, sizes.refitScratchBufferSize), (NS::UInteger)16);
 	info->is_tlas = p_tlas;
 	if (!p_tlas) {
 		live_blas.push_back(as);
@@ -2513,6 +2514,28 @@ void RenderingDeviceDriverMetal::command_build_tlas(CommandBufferID p_cmd_buffer
 	// Instances reference BLASes only through the descriptor buffer, which Metal can't track:
 	// declare them so the build waits for any pending BLAS builds.
 	cb->encode_acceleration_structure_build(info->as.get(), desc, scratch->metal_buffer.get(),
+			Span<MTL::Resource *const>((MTL::Resource *const *)live_blas.ptr(), live_blas.size()));
+}
+
+void RenderingDeviceDriverMetal::command_update_tlas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer, BufferID p_instance_buffer, uint32_t p_instance_offset, uint32_t p_instance_count) {
+	// Realism fork (Q3 #15): in-place refit of a TLAS built with MTLAccelerationStructureUsageRefit (ALLOW_UPDATE), same
+	// instance count as its last build (RenderingDevice::tlas_build checks); the new transforms come from the buffer.
+	const AccelerationStructureInfo *info = (const AccelerationStructureInfo *)p_acceleration_structure.id;
+	ERR_FAIL_NULL(info);
+	ERR_FAIL_COND(!info->is_tlas);
+	MTL::InstanceAccelerationStructureDescriptor *desc = (MTL::InstanceAccelerationStructureDescriptor *)info->desc.get();
+	if (!(desc->usage() & MTL::AccelerationStructureUsageRefit)) {
+		command_build_tlas(p_cmd_buffer, p_acceleration_structure, p_scratch_buffer, p_instance_buffer, p_instance_offset, p_instance_count);
+		return;
+	}
+	const BufferInfo *scratch = (const BufferInfo *)p_scratch_buffer.id;
+	const BufferInfo *instances = (const BufferInfo *)p_instance_buffer.id;
+	desc->setInstanceDescriptorBuffer(instances->metal_buffer.get());
+	desc->setInstanceDescriptorBufferOffset(p_instance_offset);
+	desc->setInstanceCount(p_instance_count);
+	_accel_residency_commit();
+	MDCommandBufferBase *cb = (MDCommandBufferBase *)(p_cmd_buffer.id);
+	cb->encode_acceleration_structure_refit(info->as.get(), desc, scratch->metal_buffer.get(),
 			Span<MTL::Resource *const>((MTL::Resource *const *)live_blas.ptr(), live_blas.size()));
 }
 
