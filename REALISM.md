@@ -175,8 +175,18 @@ The stock editor and the installed export templates are never replaced.
 - The distance blend skips rays below cos 0.6.
 - The GI section is split into `Realism RT GI Trace/Blend/Relocate` markers.
 
+**Short-range RT AO** (`rt_ao`, feature 4, plan #10):
+- **Trace.** `RealismGI::render_ao` (`effects/realism_rt_ao.glsl`) casts cosine rays of `rt_ao_radius` (0.6 m) from the depth and normal buffers. Traversal is opaque, and occlusion falls off as (1 − (t/r)²).
+- **Filtering.** Temporal reprojection with a 3×3 clamp, then 2 edge-aware à-trous steps.
+- **Composite.** It is min()'d into the scene shader's `ao` after SSAO (set 1 binding 44, scene flag bit 12). That also darkens lightmapped ambient, which is the hybrid mode's moving-object occlusion hook. The capture token `rt_ao` turns SSAO off.
+- **Params:** `rt_ao_radius`, `rt_ao_spp` (1), `rt_ao_temporal_alpha` (0.1), `rt_ao_normal_bias`, `rt_ao_power`.
+
 **Presets:**
-- `realtime_high`: `rt_shadows`, `rt_gi`, `rt_trace_scale=0.5`, `metalfx_scale=0.67` (applied to the viewport by the app's `scripts/realism_gi.gd`), GI with 96 rays and half the probes per frame.
+- `realtime_high`:
+  - `rt_shadows`, `rt_gi`, `rt_trace_scale=0.5`;
+  - **upscaler:** `upscaler=2` (FSR2) at `upscale_scale=0.67`, applied to the viewport by the app's `scripts/realism_gi.gd` (1 = MetalFX temporal, 3 = MetalFX spatial). MetalFX temporal is opt-in only: on the M5 it runs a Neural Engine model whose inference intermittently fails ("ANE inference operation failed"), leaving the GPU waiting forever (fence timeouts, an abort after ~14 min; ~1 in 60 launches, stage 2's crash report);
+  - **GI:** 96 rays, update_div 2 with near radius 4 m, 1.0 m spacing. That's ~2 ms at 1080p; FLIP is S2 0.445, S4 0.527;
+  - BLAS scratch release.
 - The `rendering/realism/preset` project setting selects a preset. REALISM_PRESET or `--realism-preset` replace it, and explicit features or params override it.
 
 **Writing a ray-query shader:** GLSL with `#extension GL_EXT_ray_query : require`, `uniform accelerationStructureEXT tlas` bound as `RenderingDevice.UNIFORM_TYPE_ACCELERATION_STRUCTURE`, and opaque geometry (`ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT`). Leave instance `hit_sbt_range` empty. `rayQueryGetIntersectionInstanceCustomIndexEXT` returns the instance `id`.
