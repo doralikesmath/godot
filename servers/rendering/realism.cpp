@@ -65,7 +65,7 @@ static const RealismPreset _presets[] = {
 			// GI 96 rays, half the probes per frame + the ones within 4 m of the camera, 1 m spacing: ~2 ms at 1080p on
 			// the M5 (stage 2 matrix) with FLIP vs Cycles S2 0.445 / S4 0.527 (vs 0.472 / 0.538 at 128 rays, all probes, 0.75 m).
 			"ddgi_rays=96,ddgi_fixed_rays=32,ddgi_update_div=2,ddgi_spacing=1.0,ddgi_near_radius=4,ddgi_relocate_every=4,"
-			"rt_release_blas_scratch=1,rt_tlas_refit=1,rt_denoise_skip=1" },
+			"rt_release_blas_scratch=1,rt_tlas_refit=1,rt_denoise_skip=1,rt_blas_lod=1" },
 };
 
 static void _apply_params(Realism *p_realism, const String &p_list) {
