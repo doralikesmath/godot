@@ -455,9 +455,13 @@ void main() {
 	int farthest_front = -1;
 	float farthest_front_d = 0.0;
 	uint backfaces = 0u;
+	uint escapes = 0u; // Rays that reach the sky (misses store 1e4).
 	bool near_geometry = false;
 	for (uint r = 0u; r < fixed_rays; r++) {
 		float d = imageLoad(ddgi_ray_image, ivec2(r, slot)).w;
+		if (d > 5e3) {
+			escapes++;
+		}
 		if (d < 0.0) {
 			backfaces++;
 			d *= -5.0;
@@ -510,6 +514,12 @@ void main() {
 		if (back_frac > ddgi.relocate.y || !near_geometry) {
 			state = 0.0;
 		}
+	}
+	// ddgi_behind_outdoor: active probes that see the sky through more than that fraction of their fixed rays are
+	// "outdoor" (state 2); the behind-plane fade then applies to them only.
+	float outdoor_frac = float((ddgi.misc.w >> 8u) & 0xFFu) / 255.0;
+	if (state > 0.5 && outdoor_frac > 0.0 && float(escapes) > outdoor_frac * float(fixed_rays)) {
+		state = 2.0;
 	}
 	imageStore(probe_data, ptexel, vec4(offset, state));
 #endif // MODE_RELOCATE

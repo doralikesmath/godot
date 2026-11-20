@@ -677,6 +677,9 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 	// ddgi_specular: the scene shader occludes the sky's specular by the volume (see scene_forward_clustered.glsl).
 	u.ambient[3] = CLAMP(_p("ddgi_specular", 0.0f), 0.0f, 1.0f);
 	u.misc[3] = (_p("ddgi_relocate", 1.0f) > 0.5f ? 1u : 0u) | (_p("ddgi_classify", 1.0f) > 0.5f ? 2u : 0u) | (_p("ddgi_shadows", 1.0f) > 0.5f ? 4u : 0u);
+	// ddgi_behind_outdoor = f > 0: the behind-plane fade (ddgi_behind_weight) only applies to "outdoor" probes, whose
+	// fixed rays escape to the sky more than fraction f (above a roof slab, outside a wall); bits 8-15 of misc.w.
+	u.misc[3] |= uint32_t(CLAMP(_p("ddgi_behind_outdoor", 0.0f), 0.0f, 1.0f) * 255.0f + 0.5f) << 8;
 	rd->buffer_update(params_ubo, 0, sizeof(ParamsUBO), &u);
 
 	PushConstant pc = {};

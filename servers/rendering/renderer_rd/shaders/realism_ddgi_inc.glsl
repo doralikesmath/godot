@@ -73,8 +73,11 @@ vec4 ddgi_sample_irradiance(vec3 p_world_pos, vec3 p_normal, vec3 p_to_viewer) {
 		// gives them 20 % weight, and at a wall-ceiling corner that is a probe on the far side of the slab, lit by
 		// the sun on the roof or outside wall: the light leak. Fade them to the factor over a quarter cell behind the
 		// plane. The weights are renormalised, so a point whose probes are all behind keeps their mean.
+		// With ddgi_behind_outdoor (bits 8-15 of misc.w), only outdoor probes (state 2: they see the sky) are faded.
 		float plane_d = dot(probe_pos - p_world_pos, p_normal);
-		w *= mix(1.0, ddgi.grid_origin.w, clamp(-plane_d / (0.25 * ddgi.grid_spacing.w), 0.0, 1.0));
+		if (((ddgi.misc.w >> 8u) & 0xFFu) == 0u || pdata.w > 1.5) {
+			w *= mix(1.0, ddgi.grid_origin.w, clamp(-plane_d / (0.25 * ddgi.grid_spacing.w), 0.0, 1.0));
+		}
 
 		// Chebyshev visibility from the probe's mean / mean^2 depth toward the biased point.
 		vec3 probe_to_point = biased - probe_pos;
