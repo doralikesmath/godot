@@ -1114,7 +1114,7 @@ layout(location = 2) out vec2 motion_vector;
 // spanned by p_axis_a / p_axis_b (area lights; p_radius < 0). Opaque traversal; geometry that shouldn't block its
 // own lamp (bulbs, shades) uses cast_shadow off, as for shadow maps.
 float realism_rt_local_visibility(vec3 p_vertex, vec3 p_normal, vec3 p_light_point, float p_radius, vec3 p_axis_a, vec3 p_axis_b) {
-	mat4 iv = scene_data_block.data.inv_view_matrix;
+	mat4 iv = transpose(mat4(scene_data_block.data.inv_view_matrix[0], scene_data_block.data.inv_view_matrix[1], scene_data_block.data.inv_view_matrix[2], vec4(0.0, 0.0, 0.0, 1.0)));
 	float g = scene_data_block.data.taa_frame_count;
 	float u1 = fract(52.9829189 * fract(dot(gl_FragCoord.xy + 7.13 * g, vec2(0.06711056, 0.00583715))));
 	float u2 = fract(52.9829189 * fract(dot(gl_FragCoord.yx + 2.71 * g, vec2(0.06711056, 0.00583715))) + 0.61803398875 * g);
