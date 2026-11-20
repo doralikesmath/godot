@@ -53,7 +53,7 @@ static const RealismPreset _presets[] = {
 			"rt_trace_scale=0.5,rt_spp=1,rt_temporal_alpha=0.1,rt_denoise_scale=1,"
 			"ddgi_spacing=1.0,ddgi_rays=64,ddgi_fixed_rays=16,ddgi_update_div=4,ddgi_hysteresis=0.98,ddgi_shadows=1,"
 			"ddgi_readbacks_per_frame=64,ddgi_max_probes=4096,rt_release_blas_scratch=1,rt_tlas_refit=1,"
-			"rt_denoise_skip=1,rt_denoise_taps=9,rt_denoise_passes=2" },
+			"rt_denoise_skip=1,rt_denoise_taps=9,rt_denoise_passes=2,rt_blas_lod=1" },
 	{ "mobile_off", "", "" },
 	// Desktop real time (Q3 stage 1, plan #2): RT sun shadows traced at half resolution, RT GI on a real-time
 	// budget, temporal upscaling at 0.67 render scale (upscaler / upscale_scale: applied by the app's
