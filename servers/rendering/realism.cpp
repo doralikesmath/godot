@@ -61,14 +61,25 @@ static const RealismPreset _presets[] = {
 	// (stage 0: 2F hall slats worst step 0.087 vs TAA 0.14-0.16) and the cheapest, Godot's own GPU code. Not
 	// FSR2 (2.5x TAA's slat shimmer), not MetalFX temporal (an intermittent GPU hang on the M5; stage 2).
 	{ "realtime_high", "rt_shadows,rt_gi",
-			"rt_trace_scale=0.5,upscaler=4,upscale_scale=0.67,"
+			"rt_trace_scale=0.5,upscaler=4,upscale_scale=0.6,"
 			// GI 96 rays, half the probes per frame + the ones within 4 m of the camera, 1 m spacing: ~2 ms at 1080p on
 			// the M5 (stage 2 matrix) with FLIP vs Cycles S2 0.445 / S4 0.527 (vs 0.472 / 0.538 at 128 rays, all probes, 0.75 m).
-			"ddgi_rays=96,ddgi_fixed_rays=32,ddgi_update_div=2,ddgi_spacing=1.0,ddgi_near_radius=4,ddgi_relocate_every=4,"
+			"ddgi_rays=96,ddgi_fixed_rays=32,ddgi_update_div=3,ddgi_spacing=1.0,ddgi_near_radius=4,ddgi_relocate_every=4,"
 			"rt_release_blas_scratch=1,rt_tlas_refit=1,rt_denoise_skip=1,rt_blas_lod=1,"
+			// q3-engine4, the 16.7 ms budget at 1080p (architect views, frame_budget sweeps on c4ef076): a third of the far
+			// probes per frame (ddgi_update_div 2 -> 3 above, the ones within 4 m still every frame), two shadow-denoise
+			// passes instead of three and FSR1 at 0.6 instead of 0.67 (upscale_scale above): living_sun 18.1 -> 14.3 ms,
+			// bed02_window 19.8 -> 15.8 ms; interleaved FLIP vs Cycles test room 0.362 -> 0.352, S2 0.4142 -> 0.4130,
+			// architect 0.3529 -> 0.3480.
+			"rt_denoise_passes=2,"
+			// Local lights light the GI volume with one RT shadow ray per probe-ray hit: night FLIP test room 0.436 -> 0.140,
+			// house 0.362 -> 0.323 (luminance 0.35 / 0.66 -> 0.92 / 0.96 x Cycles); by day +0.1-0.4 ms.
+			"ddgi_local_lights=2,"
 			// ddgi_specular (q3-engine3/4): the sky's specular is occluded by the GI volume indoors. Interleaved FLIP vs
 			// Cycles: test room 0.537 -> 0.349, S2 0.4153 -> 0.4118, architect 0.3497 -> 0.3505 (neutral); cost within
 			// noise at 1080p (architect 22.15 / 23.62 -> 21.6-21.8 / 23.3-23.5 ms); 20-launch gate clean (gate_spec).
+			// Re-measured with params reset per capture config (q3-engine4): test room 0.552 -> 0.340, S2 0.4177 -> 0.4144,
+			// architect 0.3500 -> 0.3508.
 			"ddgi_specular=1" },
 	// (engine_fixes, the clearcoat reflection-vector fix, is not in a preset: interleaved A/B on the architect, b28,
 	// ext_front 0.213 -> 0.220, bed02 / kitchen / living within 0.001.)

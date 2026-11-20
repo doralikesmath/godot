@@ -267,9 +267,9 @@ float sun_visibility(vec3 p_origin, vec3 p_dir) {
 }
 
 // Lambert irradiance factor of local light p_i at p_pos / p_n, unshadowed (the clustered renderer's falloffs: omni
-// window x distance^-attenuation, spot cone rim; omni / spot lights as spheres of radius light_size (the distance
-// kept above it); area lights as a point at their centre with the emitter's cosine, the distance kept above half
-// the rectangle's size).
+// window x distance^-attenuation, spot cone rim; area lights as a point at their centre with the emitter's cosine,
+// the distance kept above half the rectangle's size). (Clamping omni / spot distances to light_size, a sphere light,
+// cost the test room night 0.140 -> 0.166 and left the house unchanged: not done.)
 vec3 local_light_unshadowed(uint p_i, vec3 p_pos, vec3 p_n) {
 	GILocalLight l = local_lights.data[p_i];
 	vec3 rel = l.position - p_pos;
@@ -284,7 +284,7 @@ vec3 local_light_unshadowed(uint p_i, vec3 p_pos, vec3 p_n) {
 	}
 	uint type = l.flags & 3u;
 	float emit = 1.0;
-	float dd = max(d, l.size); // A sphere light: no 1/d^2 blow-up inside its radius (probe rays hitting its own shade).
+	float dd = d;
 	if (type == 2u) {
 		emit = dot(-L, l.direction);
 		if (emit <= 0.0) {
