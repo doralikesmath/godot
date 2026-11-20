@@ -130,7 +130,13 @@ void Realism::load_settings() {
 		if (_cmdline_value(os, "realism-preset", v)) {
 			preset = v;
 		}
-		if (!preset.is_empty()) {
+		if (preset.strip_edges() == "none") {
+			// Opt out of the project's preset (e.g. rendering/realism/preset.macos): no features, and none of its params
+			// (its upscaler too), so a run is the plain fork = stock behaviour unless switches follow.
+			mask = 0;
+			MutexLock lock(params_mutex);
+			params.clear();
+		} else if (!preset.is_empty()) {
 			bool known = false;
 			for (const RealismPreset &p : _presets) {
 				if (preset.strip_edges() == p.name) {
@@ -140,7 +146,7 @@ void Realism::load_settings() {
 				}
 			}
 			if (!known) {
-				WARN_PRINT("Realism: unknown preset \"" + preset + "\" (realtime_high, mobile_ultra, mobile_off).");
+				WARN_PRINT("Realism: unknown preset \"" + preset + "\" (realtime_high, mobile_ultra, mobile_off, none).");
 			}
 		}
 		if (os->has_environment("REALISM_FEATURES")) {
