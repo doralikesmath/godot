@@ -69,7 +69,7 @@ private:
 
 		int32_t trace_size[2]; // ceil(size / trace_div)
 		int32_t trace_div; // 1 = full-resolution trace, 2 = one traced pixel per 2x2 block (rt_trace_scale)
-		int32_t denoise_radius; // 2 = 5x5 a-trous kernel (default), 1 = 3x3 (rt_denoise_taps 9)
+		int32_t denoise_radius; // bits 0-7: 2 = 5x5 a-trous kernel (default), 1 = 3x3 (rt_denoise_taps 9); bit 8: rt_denoise_skip
 	};
 
 	struct FrameUBO {

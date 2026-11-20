@@ -95,7 +95,9 @@ layout(push_constant, std430) uniform Params {
 
 	ivec2 trace_size; // trace resolution: ceil(size / trace_div)
 	int trace_div; // 1 = full-resolution trace; 2 = one traced pixel per 2x2 block (rt_trace_scale <= 0.75)
-	int denoise_radius; // a-trous kernel radius: 2 = 5x5 B3 spline (default), 1 = 3x3 (rt_denoise_taps 9)
+	int denoise_radius; // bits 0-7: a-trous kernel radius, 2 = 5x5 B3 spline (default), 1 = 3x3 (rt_denoise_taps 9);
+	// bit 8: skip uniform pixels (rt_denoise_skip): converged, fully lit or fully shadowed with the 4 cross
+	// neighbours at this step the same, so the weighted mean would be (almost) the centre value.
 }
 params;
 
@@ -379,7 +381,20 @@ void main() {
 #ifdef MODE_DENOISE
 	vec4 c = texelFetch(denoise_in, p, 0);
 	float out_v = c.r;
-	if (!sky) {
+	bool uniform_skip = false;
+	if (!sky && (params.denoise_radius & 0x100) != 0 && c.a >= 4.0 && (c.r >= 0.999 || c.r <= 0.001)) {
+		// Most of the frame is fully lit or in umbra: 4 fetches decide it instead of 25 (+25 normal fetches).
+		uniform_skip = true;
+		const ivec2 o[4] = ivec2[](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
+		for (int i = 0; i < 4; i++) {
+			vec4 s = texelFetch(denoise_in, clamp(p + o[i] * params.step_size, ivec2(0), params.size - 1), 0);
+			if (s.g > 0.0 && abs(s.r - c.r) > 0.001) {
+				uniform_skip = false;
+				break;
+			}
+		}
+	}
+	if (!sky && !uniform_skip) {
 		vec3 n0 = decode_normal_view(p);
 		// Young history (disocclusion) has 1-spp noise everywhere: allow a wider footprint until it settles.
 		float sigma_min = c.a < 4.0 ? 3.0 / c.a : 0.5;
@@ -387,7 +402,7 @@ void main() {
 		float vsum = 0.0;
 		const float k5[3] = float[](0.375, 0.25, 0.0625); // B3 spline (5x5)
 		const float k3[2] = float[](0.5, 0.25); // linear B-spline (3x3), for the mobile budget
-		int r = params.denoise_radius <= 1 ? 1 : 2;
+		int r = (params.denoise_radius & 0xFF) <= 1 ? 1 : 2;
 		for (int y = -r; y <= r; y++) {
 			for (int x = -r; x <= r; x++) {
 				ivec2 q = clamp(p + ivec2(x, y) * params.step_size, ivec2(0), params.size - 1);
