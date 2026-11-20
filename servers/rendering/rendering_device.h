@@ -1386,6 +1386,11 @@ public:
 	};
 
 	bool acceleration_structure_is_valid(RID p_acceleration_structure) const { return acceleration_structure_owner.owns(p_acceleration_structure); } // Realism fork
+	// Realism fork: a TLAS is invalidated when a BLAS it references is rebuilt or freed; it must be rebuilt before use.
+	bool acceleration_structure_is_invalidated(RID p_acceleration_structure) {
+		const AccelerationStructure *as = acceleration_structure_owner.get_or_null(p_acceleration_structure);
+		return as == nullptr || as->invalidated;
+	}
 	Error blas_build(RID p_blas);
 	// Realism fork (Q3 #15): frees the scratch buffer an acceleration structure keeps for rebuilds, after this frame's
 	// GPU work (the next blas_build/tlas_build allocates one again). Returns the bytes released (0 if none).

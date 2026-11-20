@@ -33,6 +33,8 @@ public:
 		uint32_t masked_triangles = 0; // Triangles in the masked UV/index buffers.
 		bool tlas_rebuilt = false;
 		bool tlas_refit = false; // Q3 #15: this frame's TLAS update was an in-place refit (rt_tlas_refit).
+		uint32_t lod_instances = 0; // Q3 #15: TLAS instances using a LOD BLAS this frame (rt_blas_lod).
+		uint64_t blas_triangles = 0; // Triangles over all cached BLASes.
 		uint64_t scene_update_usec = 0; // CPU time of the scene update (BLAS + TLAS recording).
 		uint64_t frames = 0;
 	};
@@ -44,6 +46,7 @@ public:
 		uint64_t geometry_key = 0; // Vertex/index buffer hash (shared by the opaque and masked BLAS).
 		RID material; // Resolved: override > per-instance surface material > mesh surface material.
 		void *surface_ptr = nullptr;
+		uint32_t lod = 0; // Q3 #15: 0 = full detail; k = the BLAS uses Godot LOD k's index buffer (rt_blas_lod).
 	};
 
 private:
@@ -110,6 +113,8 @@ private:
 		RID blas;
 		RID float_vertices; // Decoded float3 positions when the device can't build from the compressed format.
 		bool decoded = false; // Built from float_vertices: positions are already in mesh space.
+		uint32_t lod = 0; // Q3 #15: Godot LOD whose index buffer the BLAS was built from (0 = full detail).
+		uint32_t triangles = 0;
 		uint64_t last_used_frame = 0;
 	};
 
@@ -152,7 +157,8 @@ private:
 	Stats stats;
 
 	SurfaceClass _classify_material(RID p_material, MaskedRecord &r_record, RID &r_texture) const;
-	RID _get_surface_blas(void *p_surface, uint64_t p_format, bool p_opaque, Transform3D &r_decode_xform, uint64_t &r_key);
+	RID _get_surface_blas(void *p_surface, uint64_t p_format, bool p_opaque, Transform3D &r_decode_xform, uint64_t &r_key, uint32_t &r_lod);
+	bool blas_cache_changed = false; // A BLAS was created, dropped or found freed this frame: rebuild the TLAS (hang guard).
 	bool _get_masked_geometry(uint64_t p_key, RID p_mesh, int p_surface, MaskedGeometry &r_geometry);
 	void _upload_masked();
 	void _update_scene();
@@ -177,7 +183,8 @@ public:
 	static constexpr uint32_t get_max_mask_textures() { return MAX_MASK_TEXTURES; }
 
 	// One-time CPU read-back of a surface's positions (decoded to mesh space) and triangle indices.
-	static bool read_surface_geometry(void *p_surface, LocalVector<Vector3> &r_positions, LocalVector<uint32_t> &r_indices);
+	// p_lod: read the indices of Godot LOD p_lod (TLASSource::lod), so primitive IDs of a LOD BLAS match (0 = full detail).
+	static bool read_surface_geometry(void *p_surface, LocalVector<Vector3> &r_positions, LocalVector<uint32_t> &r_indices, uint32_t p_lod = 0);
 
 	// Traces, accumulates and denoises the sun visibility for this frame; returns the R16G16 mask
 	// (r = visibility) at internal resolution, or RID() when unavailable.

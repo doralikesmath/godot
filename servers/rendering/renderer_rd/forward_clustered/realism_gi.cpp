@@ -407,7 +407,7 @@ bool RealismGI::_build_normals(const RealismRT::TLASSource &p_src, const Rendere
 	LocalVector<Vector3> pos;
 	LocalVector<uint32_t> idx;
 	r_geometry = GeometryNormals();
-	if (!RealismRT::read_surface_geometry(p_src.surface_ptr, pos, idx)) {
+	if (!RealismRT::read_surface_geometry(p_src.surface_ptr, pos, idx, p_src.lod)) { // Same index buffer as the BLAS (Q3 #15 LOD).
 		return false;
 	}
 	const uint32_t tris = idx.size() / 3;

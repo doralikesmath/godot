@@ -236,7 +236,8 @@ void RealismRT::_upload_masked() {
 	masked_dirty = false;
 }
 
-RID RealismRT::_get_surface_blas(void *p_surface, uint64_t p_format, bool p_opaque, Transform3D &r_decode_xform, uint64_t &r_key) {
+RID RealismRT::_get_surface_blas(void *p_surface, uint64_t p_format, bool p_opaque, Transform3D &r_decode_xform, uint64_t &r_key, uint32_t &r_lod) {
+	r_lod = 0;
 	MeshStorage *ms = MeshStorage::get_singleton();
 	if (ms->mesh_surface_get_primitive(p_surface) != RSE::PRIMITIVE_TRIANGLES || (p_format & RSE::ARRAY_FLAG_USE_2D_VERTICES)) {
 		return RID();
@@ -246,6 +247,25 @@ RID RealismRT::_get_surface_blas(void *p_surface, uint64_t p_format, bool p_opaq
 	ms->mesh_surface_get_rt_geometry(p_surface, vb, vcount, ib, icount);
 	if (vb.is_null() || vcount < 3) {
 		return RID();
+	}
+	// Q3 #15, rt_blas_lod 1: opaque surfaces with at least rt_blas_lod_min_tris triangles use the first Godot LOD with at
+	// most rt_blas_lod_ratio of their triangles (fewer BLAS bytes and nodes). Masked surfaces keep full detail (their UV
+	// buffers are indexed by the full index buffer's primitive IDs).
+	if (p_opaque && ib.is_valid() && icount >= 3) {
+		const Realism *rs = Realism::get_singleton();
+		if (rs && rs->get_param("rt_blas_lod", 0.0f) > 0.5f && icount / 3 >= uint32_t(rs->get_param("rt_blas_lod_min_tris", 2000.0f))) {
+			const uint32_t target = uint32_t(float(icount) * CLAMP(rs->get_param("rt_blas_lod_ratio", 0.25f), 0.01f, 1.0f));
+			for (uint32_t k = 1; k <= ms->mesh_surface_get_rt_lod_count(p_surface); k++) {
+				RID lib;
+				uint32_t lcount = 0;
+				if (ms->mesh_surface_get_rt_lod(p_surface, k, lib, lcount) && lcount <= target) {
+					ib = lib;
+					icount = lcount;
+					r_lod = k;
+					break;
+				}
+			}
+		}
 	}
 	const bool compressed = (p_format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES);
 	if (compressed) {
@@ -279,6 +299,7 @@ RID RealismRT::_get_surface_blas(void *p_surface, uint64_t p_format, bool p_opaq
 			RD::get_singleton()->free_rid(e->float_vertices);
 		}
 		blas_cache.erase(key); // Freed by RD together with its mesh buffers (RIDs can be reused): rebuild.
+		blas_cache_changed = true;
 	}
 
 	RD::AccelerationStructureGeometry g;
@@ -299,6 +320,9 @@ RID RealismRT::_get_surface_blas(void *p_surface, uint64_t p_format, bool p_opaq
 	RD *rd = RD::get_singleton();
 	BLASEntry ne;
 	ne.last_used_frame = frame_counter;
+	ne.lod = r_lod;
+	ne.triangles = (ib.is_valid() && icount >= 3) ? icount / 3 : vcount / 3;
+	blas_cache_changed = true;
 	RID blas = rd->blas_create(Span<RD::AccelerationStructureGeometry>(&g, 1), RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT);
 	if (blas.is_null() && compressed) {
 		// The device can't build from unorm16 positions (an optional AS vertex format on Vulkan):
@@ -347,12 +371,21 @@ RID RealismRT::_get_surface_blas(void *p_surface, uint64_t p_format, bool p_opaq
 	return blas;
 }
 
-bool RealismRT::read_surface_geometry(void *p_surface, LocalVector<Vector3> &r_positions, LocalVector<uint32_t> &r_indices) {
+bool RealismRT::read_surface_geometry(void *p_surface, LocalVector<Vector3> &r_positions, LocalVector<uint32_t> &r_indices, uint32_t p_lod) {
 	MeshStorage *ms = MeshStorage::get_singleton();
 	const uint64_t format = ms->mesh_surface_get_format(p_surface);
 	RID vb, ib;
 	uint32_t vcount = 0, icount = 0;
 	ms->mesh_surface_get_rt_geometry(p_surface, vb, vcount, ib, icount);
+	if (p_lod > 0) {
+		RID lib;
+		uint32_t lcount = 0;
+		if (!ms->mesh_surface_get_rt_lod(p_surface, p_lod, lib, lcount)) {
+			return false;
+		}
+		ib = lib;
+		icount = lcount;
+	}
 	if (vb.is_null() || vcount < 3) {
 		return false;
 	}
@@ -433,6 +466,7 @@ void RealismRT::_update_scene() {
 	stats.masked_surfaces = 0;
 	stats.masked_unknown = 0;
 	stats.tlas_rebuilt = false;
+	stats.lod_instances = 0;
 	stats.blas_decoded = 0;
 	tlas_instances.clear();
 	tlas_sources_storage.clear();
@@ -464,9 +498,10 @@ void RealismRT::_update_scene() {
 			uint32_t id = OPAQUE_INSTANCE_ID;
 			Transform3D decode;
 			uint64_t gkey = 0;
+			uint32_t lod = 0;
 			RID blas;
 			if (cls == SURFACE_MASKED) {
-				blas = _get_surface_blas(surface, ms->mesh_surface_get_format(surface), false, decode, gkey);
+				blas = _get_surface_blas(surface, ms->mesh_surface_get_format(surface), false, decode, gkey, lod);
 				MaskedGeometry mg;
 				if (blas.is_valid() && _get_masked_geometry(gkey, ri.mesh, s, mg)) {
 					uint64_t rkey = _fnv64(gkey, &mat, sizeof(RID));
@@ -508,7 +543,7 @@ void RealismRT::_update_scene() {
 			}
 			if (blas.is_null()) {
 				id = OPAQUE_INSTANCE_ID;
-				blas = _get_surface_blas(surface, ms->mesh_surface_get_format(surface), true, decode, gkey);
+				blas = _get_surface_blas(surface, ms->mesh_surface_get_format(surface), true, decode, gkey, lod);
 			}
 			if (blas.is_null()) {
 				stats.skipped_surfaces++;
@@ -526,7 +561,11 @@ void RealismRT::_update_scene() {
 			src.geometry_key = gkey;
 			src.material = mat;
 			src.surface_ptr = surface;
+			src.lod = lod;
 			tlas_sources_storage.push_back(src);
+			if (lod > 0) {
+				stats.lod_instances++;
+			}
 			h = _fnv64(h, &blas, sizeof(RID));
 			h = _fnv64(h, &id, sizeof(uint32_t));
 			h = _fnv64(h, &ai.transform, sizeof(Transform3D));
@@ -538,7 +577,11 @@ void RealismRT::_update_scene() {
 
 	RD *rd = RD::get_singleton();
 	stats.tlas_refit = false;
-	if (h != tlas_hash || !tlas_valid) {
+	// Hang guard: never reuse a TLAS after RD invalidated it (a BLAS it references was rebuilt or freed), nor on a frame
+	// where the BLAS cache changed; a stale TLAS would point the GPU at freed acceleration structures.
+	const bool force_rebuild = blas_cache_changed || (tlas.is_valid() && rd->acceleration_structure_is_valid(tlas) && rd->acceleration_structure_is_invalidated(tlas));
+	blas_cache_changed = false;
+	if (h != tlas_hash || !tlas_valid || force_rebuild) {
 		const Realism *rs = Realism::get_singleton();
 		const bool want_refit = rs && rs->get_param("rt_tlas_refit", 0.0f) > 0.5f;
 		if (tlas.is_null() || !rd->acceleration_structure_is_valid(tlas) || tlas_instances.size() > tlas_capacity || want_refit != tlas_allow_update) {
@@ -557,7 +600,7 @@ void RealismRT::_update_scene() {
 		// Refit when only transforms changed since a valid build (same BLASes, ids and count); RD falls back to a full
 		// build when it can't refit (e.g. a BLAS was rebuilt).
 		const uint32_t refit_max = uint32_t(MAX(rs ? rs->get_param("rt_tlas_refit_max", 120.0f) : 120.0f, 0.0f));
-		const bool refit = want_refit && tlas_valid && topology == tlas_topology_hash && tlas_refit_streak < refit_max;
+		const bool refit = want_refit && tlas_valid && !force_rebuild && topology == tlas_topology_hash && tlas_refit_streak < refit_max;
 		tlas_valid = false;
 		if (tlas.is_valid() && tlas_instances.size() > 0) {
 			tlas_valid = rd->tlas_build(tlas, Span<RD::AccelerationStructureInstance>(tlas_instances.ptr(), tlas_instances.size()), refit) == OK;
@@ -585,9 +628,14 @@ void RealismRT::_update_scene() {
 				rd->free_rid(blas_cache[key].float_vertices);
 			}
 			blas_cache.erase(key);
+			blas_cache_changed = true;
 		}
 	}
 	stats.blas_count = blas_cache.size();
+	stats.blas_triangles = 0;
+	for (const KeyValue<uint64_t, BLASEntry> &E : blas_cache) {
+		stats.blas_triangles += E.value.blas.is_valid() ? E.value.triangles : 0;
+	}
 	stats.scene_update_usec = OS::get_singleton()->get_ticks_usec() - t0;
 	if (Realism *realism = Realism::get_singleton()) {
 		realism->set_stat("rt_instances", stats.instances);
@@ -595,6 +643,8 @@ void RealismRT::_update_scene() {
 		realism->set_stat("rt_blas_count", stats.blas_count);
 		realism->set_stat("rt_blas_built", stats.blas_built);
 		realism->set_stat("rt_blas_decoded", stats.blas_decoded);
+		realism->set_stat("rt_blas_triangles", double(stats.blas_triangles));
+		realism->set_stat("rt_lod_instances", stats.lod_instances);
 		realism->set_stat("rt_scratch_released_mb", double(stats.scratch_released_bytes) / 1048576.0);
 		realism->set_stat("rt_skipped_surfaces", stats.skipped_surfaces);
 		realism->set_stat("rt_masked_surfaces", stats.masked_surfaces);

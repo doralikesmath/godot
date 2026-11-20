@@ -481,6 +481,21 @@ public:
 		r_index_count = s->index_count;
 	}
 
+	// Realism fork (Q3 #15): Godot's LOD k (1..lod_count; lods[k - 1], coarser as k grows) index buffer of a surface,
+	// for building ray-tracing BLASes from fewer triangles. False when the surface has no such LOD.
+	_FORCE_INLINE_ uint32_t mesh_surface_get_rt_lod_count(void *p_surface) const {
+		return reinterpret_cast<Mesh::Surface *>(p_surface)->lod_count;
+	}
+	_FORCE_INLINE_ bool mesh_surface_get_rt_lod(void *p_surface, uint32_t p_lod, RID &r_index_buffer, uint32_t &r_index_count) const {
+		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
+		if (p_lod == 0 || p_lod > s->lod_count || s->lods == nullptr) {
+			return false;
+		}
+		r_index_buffer = s->lods[p_lod - 1].index_buffer;
+		r_index_count = s->lods[p_lod - 1].index_count;
+		return r_index_buffer.is_valid() && r_index_count >= 3;
+	}
+
 	_FORCE_INLINE_ Vector4 mesh_surface_get_uv_scale(void *p_surface) {
 		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
 		return s->uv_scale;
