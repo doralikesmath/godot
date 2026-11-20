@@ -206,6 +206,7 @@ private:
 	GODOT_CLANG_WARNING_POP
 	bool accel_residency_dirty = false;
 	LocalVector<MTL::AccelerationStructure *> live_blas; // Hazard tracking for TLAS builds.
+	ResourceUsageMap realism_blas_usage; // Scratch for realism_live_blas_usage().
 
 	AccelerationStructureID _accel_create(MTL::AccelerationStructureDescriptor *p_desc, bool p_tlas);
 	void _accel_residency(MTL::Allocation *p_alloc, bool p_add);
@@ -228,6 +229,10 @@ private:
 #pragma mark - Buffers
 
 public:
+	// Realism fork: bind-time BLAS declarations (GODOT_MTL_DECLARE_BLAS=1).
+	bool realism_declare_blas() const;
+	const ResourceUsageMap &realism_live_blas_usage(StageResourceUsage p_usage);
+
 	struct BufferInfo {
 		NS::SharedPtr<MTL::Buffer> metal_buffer;
 

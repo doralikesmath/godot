@@ -1415,6 +1415,15 @@ RDD::UniformSetID RenderingDeviceDriverMetal::uniform_set_create(VectorView<Boun
 #undef ADD_USAGE
 
 		if (!use_barriers) {
+			for (uint32_t ui_index = 0; ui_index < p_uniforms.size(); ui_index++) { // Realism fork: the TLAS binding's usage, for bind-time BLAS declarations.
+				const BoundUniform &uniform = p_uniforms[ui_index];
+				if (uniform.type == UNIFORM_TYPE_ACCELERATION_STRUCTURE) {
+					const AccelerationStructureInfo *accel = (const AccelerationStructureInfo *)uniform.ids[0].id;
+					if (const StageResourceUsage *u = bound_resources.getptr(accel->as.get())) {
+						set->realism_accel_usage = *u;
+					}
+				}
+			}
 			for (KeyValue<MTL::Resource *, StageResourceUsage> const &keyval : bound_resources) {
 				ResourceVector *resources = set->usage_to_resources.getptr(keyval.value);
 				if (resources == nullptr) {
@@ -3225,4 +3234,23 @@ Error RenderingDeviceDriverMetal::_initialize(uint32_t p_device_index, uint32_t 
 
 const RenderingShaderContainerFormat &RenderingDeviceDriverMetal::get_shader_container_format() const {
 	return *shader_container_format;
+}
+
+// Realism fork: the live BLASes as a sorted resource list under one usage key, merged into an encoder's resource tracker
+// when a uniform set with a TLAS binding is bound (fresh at bind time, so never a freed BLAS). Off unless
+// GODOT_MTL_DECLARE_BLAS=1 (experiment: BLASes are otherwise resident through accel_residency_set only).
+bool RenderingDeviceDriverMetal::realism_declare_blas() const {
+	static const bool on = OS::get_singleton()->get_environment("GODOT_MTL_DECLARE_BLAS") == "1";
+	return on;
+}
+
+const ResourceUsageMap &RenderingDeviceDriverMetal::realism_live_blas_usage(StageResourceUsage p_usage) {
+	realism_blas_usage.clear();
+	ResourceVector &v = realism_blas_usage.insert(p_usage, ResourceVector())->value;
+	v.reserve(live_blas.size());
+	for (MTL::AccelerationStructure *b : live_blas) {
+		v.push_back(b);
+	}
+	v.sort();
+	return realism_blas_usage;
 }

@@ -985,6 +985,7 @@ public:
 	Vector<uint8_t> arg_buffer_data; // Stored for dynamic uniform sets.
 	ResourceUsageMap usage_to_resources; // Used by Metal 3 for resource tracking.
 	Vector<RDD::BoundUniform> uniforms;
+	StageResourceUsage realism_accel_usage = ResourceUnused; // Realism fork: usage of its TLAS binding (if any).
 };
 
 #pragma mark - Pipeline Types

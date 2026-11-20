@@ -575,6 +575,10 @@ public:
 
 	void begin_label(const char *p_label_name, const Color &p_color) override;
 	void end_label() override;
+	// Realism fork: the open RenderingDevice labels (RD emits them with MTL_CAPTURE_ENABLED=1 or GODOT_MTL_CB_ERRORS=1);
+	// with GODOT_MTL_CB_ERRORS=1 each new encoder is labelled with them, so command-buffer error reports name the pass.
+	LocalVector<CharString> realism_labels;
+	void realism_label_encoder(MTL::CommandEncoder *p_encoder);
 
 	MDCommandBuffer(MTL::CommandQueue *p_queue, ::RenderingDeviceDriverMetal *p_device_driver);
 	MDCommandBuffer() = default;

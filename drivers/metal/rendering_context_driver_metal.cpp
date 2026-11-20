@@ -61,6 +61,10 @@ Error RenderingContextDriverMetal::initialize() {
 	if (OS::get_singleton()->get_environment("MTL_CAPTURE_ENABLED") == "1" || OS::get_singleton()->get_environment("MTLCAPTURE_DESTINATION_DEVELOPER_TOOLS_ENABLE") == "1") {
 		capture_available = true;
 	}
+	// Realism fork: GODOT_MTL_CB_ERRORS=1 also needs the RenderingDevice labels (they name the faulting pass).
+	if (OS::get_singleton()->get_environment("GODOT_MTL_CB_ERRORS") == "1") {
+		capture_available = true;
+	}
 
 	metal_device = MTL::CreateSystemDefaultDevice();
 #if TARGET_OS_OSX
