@@ -32,6 +32,9 @@
 
 #include "drivers/metal/rendering_device_driver_metal.h"
 
+#include "core/io/file_access.h"
+#include "core/os/os.h"
+
 #include <os/signpost.h>
 #include <simd/simd.h>
 
@@ -783,8 +786,15 @@ MDImmediateLibrary::MDImmediateLibrary(ShaderCacheEntry *p_entry,
 			"shader_name=%{public}s stage=%{public}s hash=%X",
 			p_entry->name.get_data(), SHADER_STAGE_NAMES[p_entry->stage], p_entry->key.short_sha());
 
+	// Realism fork: REALISM_DUMP_MSL_DIR=<dir> writes the MSL of every shader that fails to compile (debugging).
+	String dump_path;
+	if (OS::get_singleton()->has_environment("REALISM_DUMP_MSL_DIR")) {
+		dump_path = OS::get_singleton()->get_environment("REALISM_DUMP_MSL_DIR").path_join(vformat("%s_%s_%X.metal", String(p_entry->name.get_data()).replace(":", "_"), SHADER_STAGE_NAMES[p_entry->stage], p_entry->key.short_sha()));
+	}
+	String dump_source = dump_path.is_empty() ? String() : String::utf8(p_source->utf8String());
+
 	// Use Metal's async compilation API with std::function callback.
-	p_device->newLibrary(p_source, p_options, [this, compile_id, p_entry](MTL::Library *library, NS::Error *error) {
+	p_device->newLibrary(p_source, p_options, [this, compile_id, p_entry, dump_path, dump_source](MTL::Library *library, NS::Error *error) {
 		os_signpost_interval_end(LOG_INTERVALS, compile_id, "shader_compile");
 		if (library) {
 			_library = NS::RetainPtr(library);
@@ -792,6 +802,12 @@ MDImmediateLibrary::MDImmediateLibrary(ShaderCacheEntry *p_entry,
 		_error = error;
 		if (error) {
 			ERR_PRINT(vformat(U"Error compiling shader %s: %s", p_entry->name.get_data(), error->localizedDescription()->utf8String()));
+			if (!dump_path.is_empty()) {
+				Ref<FileAccess> f = FileAccess::open(dump_path, FileAccess::WRITE);
+				if (f.is_valid()) {
+					f->store_string(dump_source);
+				}
+			}
 		}
 
 		std::lock_guard<std::mutex> lock(_cv_mutex);

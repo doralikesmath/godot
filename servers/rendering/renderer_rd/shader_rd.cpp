@@ -396,7 +396,13 @@ Vector<String> ShaderRD::_build_variant_stage_sources(uint32_t p_variant, Compil
 			// Fragment stage.
 			StringBuilder builder;
 			_build_variant_code(builder, p_variant, p_data.version, stage_templates[STAGE_TYPE_FRAGMENT]);
-			stage_sources.write[RD::SHADER_STAGE_FRAGMENT] = builder.as_string();
+			String fragment = builder.as_string();
+			// Realism fork: GL_EXT_ray_query needs GLSL 4.60. Only shaders compiled with the REALISM_RAY_QUERY
+			// general define (Forward+ on ray-query devices, when asked for) are raised; everything else is as stock.
+			if (general_defines.length() && strstr(general_defines.get_data(), "REALISM_RAY_QUERY") != nullptr) {
+				fragment = fragment.replace_first("#version 450", "#version 460");
+			}
+			stage_sources.write[RD::SHADER_STAGE_FRAGMENT] = fragment;
 		}
 	}
 

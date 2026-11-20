@@ -19764,6 +19764,7 @@ void CompilerMSL::analyze_argument_buffers()
 					case SPIRType::Half:
 					case SPIRType::Float:
 					case SPIRType::Double:
+					case SPIRType::AccelerationStructure: // Godot realism fork: a TLAS slot unused by this stage pads like a buffer
 						add_argument_buffer_padding_buffer_type(buffer_type, member_index, next_arg_buff_index, rez_bind);
 						break;
 					case SPIRType::Image:
@@ -19969,7 +19970,9 @@ void CompilerMSL::add_argument_buffer_padding_buffer_type(SPIRType &struct_type,
 	{
 		uint32_t buff_type_id = ir.increase_bound_by(2);
 		auto &buff_type = set<SPIRType>(buff_type_id, OpNop);
-		buff_type.basetype = rez_bind.basetype;
+		// Godot realism fork: an unused TLAS slot is padded with a plain buffer pointer (a pointer to an
+		// acceleration structure is not a valid argument-buffer member).
+		buff_type.basetype = rez_bind.basetype == SPIRType::AccelerationStructure ? SPIRType::UInt : rez_bind.basetype;
 		buff_type.storage = StorageClassUniformConstant;
 
 		uint32_t ptr_type_id = buff_type_id + 1;
