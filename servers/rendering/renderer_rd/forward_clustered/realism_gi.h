@@ -40,7 +40,27 @@ public:
 		float relocate[4];
 		uint32_t misc[4];
 		float ambient[4];
+		float local[4];
 	};
+
+	// ddgi_local_lights: one omni / spot / area light for the probe-ray hit shading. std430, 96 bytes; mirrors
+	// GILocalLight in realism_gi.glsl. World space, the clustered renderer's energy units.
+	struct LocalLight {
+		float position[3];
+		float inv_range;
+		float color[3]; // linear colour x energy x indirect energy (area lights: x area unless normalised)
+		float attenuation;
+		float direction[3]; // emission axis (-Z)
+		float cos_spot; // spot cone cosine; -2 for omni / area
+		float area_a[3]; // area: the width vector (m)
+		float spot_exp; // 1 / spot attenuation
+		float area_b[3]; // area: the height vector (m)
+		uint32_t flags; // bits 0-1: type (0 omni, 1 spot, 2 area); bit 2: casts shadows
+		float size; // omni / spot: light_size (radius of the shadow-ray target)
+		float shadow_opacity;
+		float pad[2];
+	};
+	static_assert(sizeof(LocalLight) == 96);
 
 	struct FrameInputs {
 		RID radiance_texture; // Sky radiance octmap (2D, or 2D array with texture-array reflections).
@@ -51,6 +71,8 @@ public:
 		uint32_t directional_light_count = 0;
 		Transform3D cam_transform; // The directional light buffer is in this camera's view space.
 		Color ambient_color; // Linear ambient colour x energy: the miss radiance when there is no sky.
+		const LocalLight *local_lights = nullptr; // ddgi_local_lights: every local light of the scenario
+		uint32_t local_light_count = 0;
 	};
 
 	struct Stats {
@@ -85,8 +107,11 @@ private:
 		uint32_t probe_slots;
 		uint32_t frame;
 		uint32_t ray_offset;
-		uint32_t pad[3];
+		uint32_t local_count; // ddgi_local_lights: lights in the local light buffer (0 = off)
+		uint32_t local_mode; // bits 0-3: 1 unshadowed, 2 shadow rays (light picked by its unshadowed contribution); bits 4-7: rays per hit
+		uint32_t pad;
 	};
+
 
 	struct GIRecord { // std430, 64 bytes; mirrors realism_gi.glsl.
 		float albedo[3] = { 0.5f, 0.5f, 0.5f };
@@ -131,6 +156,8 @@ private:
 	RID probe_data;
 	RID ray_data;
 	RID probe_list_buffer; // uint per updated probe (capacity: total probes)
+	RID local_lights_buffer; // LocalLight per scenario light (ddgi_local_lights)
+	uint32_t local_lights_capacity = 0;
 	LocalVector<uint32_t> probe_list;
 
 	// Grid.

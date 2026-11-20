@@ -2367,6 +2367,65 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		}
 	}
 	if (realism_rt_gi && !is_reflection_probe && rb_data.is_valid()) {
+		// Realism fork (ddgi_local_lights): every local light of the scenario in the GI pass's layout, with the
+		// clustered renderer's energy conversion (_update_light_buffers) times the light's indirect energy. Lights
+		// with bake mode "disabled" stay out of GI, as with SDFGI / VoxelGI / lightmaps.
+		realism_gi_local.clear();
+		if (Realism::get_singleton()->get_param("ddgi_local_lights", 0.0f) > 0.5f) {
+			RendererRD::LightStorage *ls = RendererRD::LightStorage::get_singleton();
+			const bool physical = is_using_physical_light_units();
+			const float exposure = p_render_data->camera_attributes.is_valid() ? RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes) : 1.0f;
+			for (const RealismGILight &gl : realism_gi_lights) {
+				if (!ls->owns_light(gl.light) || ls->light_get_bake_mode(gl.light) == RSE::LIGHT_BAKE_DISABLED) {
+					continue;
+				}
+				const RSE::LightType type = ls->light_get_type(gl.light);
+				float energy = (ls->light_is_negative(gl.light) ? -1.0f : 1.0f) * ls->light_get_param(gl.light, RSE::LIGHT_PARAM_ENERGY) * ls->light_get_param(gl.light, RSE::LIGHT_PARAM_INDIRECT_ENERGY) * exposure;
+				if (physical) {
+					energy *= ls->light_get_param(gl.light, RSE::LIGHT_PARAM_INTENSITY) / (type == RSE::LIGHT_OMNI ? Math::PI * 4.0f : (type == RSE::LIGHT_AREA ? Math::PI * 2.0f : Math::PI));
+				} else {
+					energy *= Math::PI;
+				}
+				RendererRD::RealismGI::LocalLight l = {};
+				Vector2 area_size = type == RSE::LIGHT_AREA ? ls->light_area_get_size(gl.light) : Vector2();
+				if (type == RSE::LIGHT_AREA) {
+					const float area = area_size.x * area_size.y;
+					if (area <= 0.0f) {
+						continue;
+					}
+					if (!ls->light_area_get_normalize_energy(gl.light)) {
+						energy *= area; // The point-light form of the rectangle's form factor (see realism_gi.glsl).
+					}
+				}
+				if (energy == 0.0f) {
+					continue;
+				}
+				const Color c = ls->light_get_color(gl.light).srgb_to_linear();
+				const Vector3 pos = gl.transform.origin;
+				const Vector3 dir = gl.transform.basis.xform(Vector3(0, 0, -1)).normalized();
+				const Vector3 aa = gl.transform.basis.xform(Vector3(1, 0, 0)).normalized() * area_size.x;
+				const Vector3 ab = gl.transform.basis.xform(Vector3(0, 1, 0)).normalized() * area_size.y;
+				for (int k = 0; k < 3; k++) {
+					l.position[k] = pos[k];
+					l.direction[k] = dir[k];
+					l.area_a[k] = aa[k];
+					l.area_b[k] = ab[k];
+				}
+				l.color[0] = c.r * energy;
+				l.color[1] = c.g * energy;
+				l.color[2] = c.b * energy;
+				l.inv_range = 1.0f / MAX(0.001f, ls->light_get_param(gl.light, RSE::LIGHT_PARAM_RANGE));
+				l.attenuation = ls->light_get_param(gl.light, RSE::LIGHT_PARAM_ATTENUATION);
+				l.cos_spot = type == RSE::LIGHT_SPOT ? Math::cos(Math::deg_to_rad(ls->light_get_param(gl.light, RSE::LIGHT_PARAM_SPOT_ANGLE))) : -2.0f;
+				l.spot_exp = 1.0f / MAX(0.0001f, ls->light_get_param(gl.light, RSE::LIGHT_PARAM_SPOT_ATTENUATION));
+				l.flags = (type == RSE::LIGHT_SPOT ? 1u : (type == RSE::LIGHT_AREA ? 2u : 0u)) | (ls->light_has_shadow(gl.light) ? 4u : 0u);
+				l.size = ls->light_get_param(gl.light, RSE::LIGHT_PARAM_SIZE);
+				l.shadow_opacity = ls->light_get_param(gl.light, RSE::LIGHT_PARAM_SHADOW_OPACITY);
+				realism_gi_local.push_back(l);
+			}
+		}
+		gi_in.local_lights = realism_gi_local.ptr();
+		gi_in.local_light_count = realism_gi_local.size();
 		// Realism fork: DDGI probe volume (trace + blend + relocate), world space, once per frame.
 		RENDER_TIMESTAMP("Realism RT GI");
 		RD::get_singleton()->draw_command_begin_label("Realism RT GI");

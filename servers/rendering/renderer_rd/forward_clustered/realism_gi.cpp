@@ -92,7 +92,7 @@ bool RealismGI::is_supported() {
 RealismGI::~RealismGI() {
 	RD *rd = RD::get_singleton();
 	_free_volume();
-	for (RID b : { params_ubo, records_buffer, normals_buffer }) {
+	for (RID b : { params_ubo, records_buffer, normals_buffer, local_lights_buffer }) {
 		if (b.is_valid()) {
 			rd->free_rid(b);
 		}
@@ -676,13 +676,37 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 	u.ambient[2] = p_in.ambient_color.b;
 	// ddgi_specular: the scene shader occludes the sky's specular by the volume (see scene_forward_clustered.glsl).
 	u.ambient[3] = CLAMP(_p("ddgi_specular", 0.0f), 0.0f, 1.0f);
+	// Local-light shadow rays (the volume's ddgi_local_lights = 2 and the scene shader's rt_local_shadows): rt_local_near
+	// stops them that far short of the light (a shadow map's near plane: the lamp's own bulb / socket), rt_local_cull = 1
+	// ignores surfaces facing the receiver, i.e. what a shadow map drawn from the light back-face culls (the inside of
+	// a shade or a recessed can, seen from its own lamp). Two-sided materials always block.
+	u.local[0] = MAX(_p("rt_local_near", 0.0f), 0.0f);
+	u.local[1] = _p("rt_local_cull", 0.0f) > 0.5f ? 1.0f : 0.0f;
 	u.misc[3] = (_p("ddgi_relocate", 1.0f) > 0.5f ? 1u : 0u) | (_p("ddgi_classify", 1.0f) > 0.5f ? 2u : 0u) | (_p("ddgi_shadows", 1.0f) > 0.5f ? 4u : 0u);
 	// ddgi_behind_outdoor = f > 0: the behind-plane fade (ddgi_behind_weight) only applies to "outdoor" probes, whose
 	// fixed rays escape to the sky more than fraction f (above a roof slab, outside a wall); bits 8-15 of misc.w.
 	u.misc[3] |= uint32_t(CLAMP(_p("ddgi_behind_outdoor", 0.0f), 0.0f, 1.0f) * 255.0f + 0.5f) << 8;
 	rd->buffer_update(params_ubo, 0, sizeof(ParamsUBO), &u);
 
+	// ddgi_local_lights (plan: local lights in the GI volume): 1 = every local light unshadowed (range falloff only),
+	// 2 = shadow rays: per hit, ddgi_local_rays lights picked in proportion to their unshadowed contribution get one
+	// RT shadow ray each (an unbiased estimate of the shadowed sum). Lights without shadows are always unshadowed.
+	const int local_mode = int(_p("ddgi_local_lights", 0.0f));
+	const uint32_t local_count = local_mode > 0 ? p_in.local_light_count : 0u;
+	if (local_lights_buffer.is_null() || local_count > local_lights_capacity) {
+		if (local_lights_buffer.is_valid()) {
+			rd->free_rid(local_lights_buffer);
+		}
+		local_lights_capacity = MAX(Math::next_power_of_2(local_count), 16u);
+		local_lights_buffer = rd->storage_buffer_create(local_lights_capacity * sizeof(LocalLight));
+	}
+	if (local_count > 0) {
+		rd->buffer_update(local_lights_buffer, 0, local_count * sizeof(LocalLight), p_in.local_lights);
+	}
+
 	PushConstant pc = {};
+	pc.local_count = local_count;
+	pc.local_mode = uint32_t(CLAMP(local_mode, 0, 2)) | (uint32_t(CLAMP(int(_p("ddgi_local_rays", 1.0f)), 1, 8)) << 4);
 	pc.probe_phase = phase;
 	pc.probe_div = div;
 	pc.probe_slots = slots;
@@ -728,9 +752,10 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 			RD::Uniform u_lin(RD::UNIFORM_TYPE_SAMPLER, 10, linear_mip);
 			RD::Uniform u_rad(RD::UNIFORM_TYPE_TEXTURE, 11, radiance);
 			RD::Uniform u_lights(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 12, LightStorage::get_singleton()->get_directional_light_buffer());
+			RD::Uniform u_local(RD::UNIFORM_TYPE_STORAGE_BUFFER, 13, local_lights_buffer);
 			rd->compute_list_bind_compute_pipeline(cl, pipelines[MODE_TRACE]);
 			rd->compute_list_bind_uniform_set(cl, set0(MODE_TRACE), 0);
-			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_lin, u_rad, u_lights), 1);
+			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_lin, u_rad, u_lights, u_local), 1);
 			rd->compute_list_set_push_constant(cl, &pc, sizeof(PushConstant));
 			rd->compute_list_dispatch_threads(cl, traced_rays, slots, 1);
 		}

@@ -333,6 +333,13 @@ public:
 		RID instance;
 	};
 	virtual void realism_set_rt_instances(const LocalVector<RealismRTInstance> &p_instances) {}
+	// Realism fork (ddgi_local_lights): every visible omni / spot / area light of the scenario (on- and off-screen),
+	// for the world-space GI volume. The default renderer ignores it.
+	struct RealismGILight {
+		RID light; // The Light base (parameters).
+		Transform3D transform;
+	};
+	virtual void realism_set_gi_lights(const LocalVector<RealismGILight> &p_lights) {}
 	// Realism fork (rt_local_shadows): true when the renderer traces positional lights' shadows in every pass this
 	// frame, so the scene cull keeps their atlas slots but skips redrawing their shadow maps.
 	virtual bool realism_traces_local_shadows(RID p_environment) { return false; }

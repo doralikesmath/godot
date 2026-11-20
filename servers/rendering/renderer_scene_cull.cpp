@@ -3738,6 +3738,22 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 			rt_instances.push_back(ri);
 		}
 		scene_render->realism_set_rt_instances(rt_instances);
+		// Local lights for the GI volume's hit shading (ddgi_local_lights > 0): all of them, not only the visible ones.
+		thread_local LocalVector<RendererSceneRender::RealismGILight> gi_lights;
+		gi_lights.clear();
+		if (Realism::get_singleton()->get_param("ddgi_local_lights", 0.0f) > 0.5f) {
+			for (SelfList<Instance> *E = scenario->instances.first(); E; E = E->next()) {
+				Instance *ins = E->self();
+				if (ins->base_type != RSE::INSTANCE_LIGHT || !ins->visible || RSG::light_storage->light_get_type(ins->base) == RSE::LIGHT_DIRECTIONAL) {
+					continue;
+				}
+				RendererSceneRender::RealismGILight gl;
+				gl.light = ins->base;
+				gl.transform = ins->transform;
+				gi_lights.push_back(gl);
+			}
+		}
+		scene_render->realism_set_gi_lights(gi_lights);
 	}
 
 	RENDER_TIMESTAMP("Render 3D Scene");

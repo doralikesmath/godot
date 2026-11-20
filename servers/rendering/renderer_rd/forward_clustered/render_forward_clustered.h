@@ -806,6 +806,8 @@ protected:
 	// Realism fork: ray-traced shadows (rt_shadows). Created on first use; never touched otherwise.
 	RendererRD::RealismRT *realism_rt = nullptr;
 	LocalVector<RealismRTInstance> realism_rt_pending;
+	LocalVector<RealismGILight> realism_gi_lights; // ddgi_local_lights: the scenario's local lights (scene cull)
+	LocalVector<RendererRD::RealismGI::LocalLight> realism_gi_local; // ... in the GI pass's layout, this frame
 	RID realism_rt_mask; // Valid only between the RT pass and the end of this frame's opaque pass.
 	bool _realism_rt_shadows_active(bool p_is_reflection_probe, const Ref<RenderSceneBuffersRD> &p_rb);
 	// Realism fork: ray-traced dynamic diffuse GI (rt_gi), a DDGI probe volume on the same TLAS.
@@ -837,6 +839,7 @@ protected:
 
 public:
 	virtual void realism_set_rt_instances(const LocalVector<RealismRTInstance> &p_instances) override;
+	virtual void realism_set_gi_lights(const LocalVector<RealismGILight> &p_lights) override { realism_gi_lights = p_lights; }
 	virtual bool realism_traces_local_shadows(RID p_environment) override;
 	const RendererRD::RealismRT::Stats *realism_rt_get_stats() const { return realism_rt ? &realism_rt->get_stats() : nullptr; }
 	const RendererRD::RealismGI::Stats *realism_gi_get_stats() const { return realism_gi ? &realism_gi->get_stats() : nullptr; }

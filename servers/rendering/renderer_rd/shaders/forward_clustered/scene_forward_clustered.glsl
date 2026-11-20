@@ -1112,7 +1112,9 @@ layout(location = 2) out vec2 motion_vector;
 // pixel (TAA resolves the noise). p_vertex / p_normal / p_light_point / p_axis_* are in view space; the light's
 // point is jittered over a disc of radius p_radius around p_light_point (omni / spot), or over the rectangle
 // spanned by p_axis_a / p_axis_b (area lights; p_radius < 0). Opaque traversal; geometry that shouldn't block its
-// own lamp (bulbs, shades) uses cast_shadow off, as for shadow maps.
+// own lamp (bulbs, shades) uses cast_shadow off, as for shadow maps, or (with rt_gi running, whose parameter block
+// carries them) rt_local_near stops the ray short of the light and rt_local_cull = 1 skips the triangles a shadow map
+// drawn from the light would back-face cull (Godot winding from the GI records' normals; two-sided ones block).
 float realism_rt_local_visibility(vec3 p_vertex, vec3 p_normal, vec3 p_light_point, float p_radius, vec3 p_axis_a, vec3 p_axis_b) {
 	mat4 iv = transpose(mat4(scene_data_block.data.inv_view_matrix[0], scene_data_block.data.inv_view_matrix[1], scene_data_block.data.inv_view_matrix[2], vec4(0.0, 0.0, 0.0, 1.0)));
 	float g = scene_data_block.data.taa_frame_count;
@@ -1138,9 +1140,25 @@ float realism_rt_local_visibility(vec3 p_vertex, vec3 p_normal, vec3 p_light_poi
 	if (len < 0.02) {
 		return 1.0;
 	}
+	float tmax = len - max(realism_ddgi_block.data.local.x, 0.01);
+	if (tmax <= 0.001) {
+		return 1.0;
+	}
+	bool cull = realism_ddgi_block.data.local.y > 0.5;
 	rayQueryEXT rq;
-	rayQueryInitializeEXT(rq, realism_tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT | gl_RayFlagsOpaqueEXT, 0xFF, o, 0.0005, d / len, len - 0.01);
+	rayQueryInitializeEXT(rq, realism_tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT | (cull ? gl_RayFlagsNoOpaqueEXT : gl_RayFlagsOpaqueEXT), 0xFF, o, 0.0005, d / len, tmax);
 	for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(rq); rq_guard++) {
+		if (cull && rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+			RealismGIRecord rec = realism_gi_records.data[uint(rayQueryGetIntersectionInstanceIdEXT(rq, false))];
+			bool faces = false;
+			if (rec.tri_offset != 0xFFFFFFFFu && (rec.flags & 1u) == 0u) {
+				vec3 no = oct_to_vec3(unpackSnorm2x16(realism_tri_normals.data[rec.tri_offset + uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false))]));
+				faces = dot(vec3(dot(rec.nx, no), dot(rec.ny, no), dot(rec.nz, no)), d) < 0.0;
+			}
+			if (!faces) {
+				rayQueryConfirmIntersectionEXT(rq);
+			}
+		}
 	}
 	return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
 }
