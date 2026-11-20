@@ -819,6 +819,8 @@ protected:
 	bool _realism_rt_reflections_active(bool p_is_reflection_probe, const Ref<RenderSceneBuffersRD> &p_rb);
 	// Realism fork: short-range ray-traced AO (rt_ao).
 	RID realism_rt_ao;
+	// Realism fork: RT final gather (ddgi_gather, plan #18).
+	RID realism_rt_gather;
 	bool _realism_rt_ao_active(bool p_is_reflection_probe, const Ref<RenderSceneBuffersRD> &p_rb);
 	// Realism fork: fragment-stage ray queries (REALISM_RAY_QUERY scene shader define, set at init on
 	// ray-query devices when rt_shadows starts on or REALISM_PARAMS has scene_ray_query=1). With RT

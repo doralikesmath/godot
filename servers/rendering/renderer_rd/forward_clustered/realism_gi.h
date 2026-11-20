@@ -14,6 +14,7 @@
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
 
 #define RB_SCOPE_REALISM_RTR SNAME("realism_rtr")
+#define RB_SCOPE_REALISM_RTG SNAME("realism_rtg")
 #define RB_SCOPE_REALISM_RTAO SNAME("realism_rtao")
 
 namespace RendererRD {
@@ -196,6 +197,11 @@ private:
 	bool refl_initialized = false;
 	bool refl_supported = false;
 	uint64_t refl_frame = 0;
+	// Final gather (ddgi_gather): the reflection shader's GATHER variants (shader modes REFL_MAX + mode).
+	RID gather_pipelines[REFL_MAX];
+	RID gather_frame_ubo;
+	bool gather_supported = false;
+	uint64_t gather_frame = 0;
 
 	// Short-range RT AO (rt_ao).
 	struct AOPushConstant {
@@ -252,7 +258,12 @@ public:
 	bool reflections_supported();
 	// Traces, accumulates and denoises reflections for this frame; returns the RGBA16F result (rgb radiance,
 	// a = blend weight) at internal resolution, or RID().
-	RID render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersRD> &p_rb, RID p_depth, RID p_normal_roughness, const FrameInputs &p_inputs, const Projection &p_projection, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform);
+	RID render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersRD> &p_rb, RID p_depth, RID p_normal_roughness, const FrameInputs &p_inputs, const Projection &p_projection, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform, bool p_gather = false);
+	// Final gather (ddgi_gather, plan #18): short cosine rays with hit lighting, the DDGI volume as the far field;
+	// returns RGBA16F (rgb = irradiance / pi, a = weight) at internal resolution, or RID(). Needs a ready volume.
+	RID render_gather(RealismRT *p_rt, const Ref<RenderSceneBuffersRD> &p_rb, RID p_depth, RID p_normal_roughness, const FrameInputs &p_inputs, const Projection &p_projection, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform) {
+		return ready && reflections_supported() && gather_supported ? render_reflections(p_rt, p_rb, p_depth, p_normal_roughness, p_inputs, p_projection, p_prev_projection, p_prev_cam_transform, true) : RID();
+	}
 
 	RID get_irradiance_atlas() const { return irradiance_atlas; }
 	RID get_distance_atlas() const { return distance_atlas; }

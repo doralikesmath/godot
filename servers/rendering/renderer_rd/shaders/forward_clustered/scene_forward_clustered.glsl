@@ -1107,6 +1107,45 @@ layout(location = 2) out vec2 motion_vector;
 #define SPECULAR_SCHLICK_GGX
 #endif
 
+#if defined(REALISM_RAY_QUERY) && !defined(MODE_RENDER_SDF)
+// Realism fork (rt_local_shadows, plan #20): visibility of a point on a local light, one shadow ray per light and
+// pixel (TAA resolves the noise). p_vertex / p_normal / p_light_point / p_axis_* are in view space; the light's
+// point is jittered over a disc of radius p_radius around p_light_point (omni / spot), or over the rectangle
+// spanned by p_axis_a / p_axis_b (area lights; p_radius < 0). Opaque traversal; geometry that shouldn't block its
+// own lamp (bulbs, shades) uses cast_shadow off, as for shadow maps.
+float realism_rt_local_visibility(vec3 p_vertex, vec3 p_normal, vec3 p_light_point, float p_radius, vec3 p_axis_a, vec3 p_axis_b) {
+	mat4 iv = scene_data_block.data.inv_view_matrix;
+	float g = scene_data_block.data.taa_frame_count;
+	float u1 = fract(52.9829189 * fract(dot(gl_FragCoord.xy + 7.13 * g, vec2(0.06711056, 0.00583715))));
+	float u2 = fract(52.9829189 * fract(dot(gl_FragCoord.yx + 2.71 * g, vec2(0.06711056, 0.00583715))) + 0.61803398875 * g);
+	vec3 target = p_light_point;
+	if (p_radius < 0.0) {
+		target += p_axis_a * (u1 - 0.5) + p_axis_b * (u2 - 0.5);
+	} else if (p_radius > 0.0) {
+		vec3 L = normalize(p_light_point - p_vertex);
+		vec3 t = normalize(abs(L.y) < 0.99 ? cross(L, vec3(0.0, 1.0, 0.0)) : cross(L, vec3(1.0, 0.0, 0.0)));
+		vec3 b = cross(L, t);
+		float r = sqrt(u1) * p_radius;
+		float phi = 6.28318530718 * u2;
+		target += (t * cos(phi) + b * sin(phi)) * r;
+	}
+	vec3 wp = (iv * vec4(p_vertex, 1.0)).xyz;
+	vec3 wn = normalize(mat3(iv) * p_normal);
+	vec3 wt = (iv * vec4(target, 1.0)).xyz;
+	vec3 o = wp + wn * (0.004 + 0.001 * length(p_vertex));
+	vec3 d = wt - o;
+	float len = length(d);
+	if (len < 0.02) {
+		return 1.0;
+	}
+	rayQueryEXT rq;
+	rayQueryInitializeEXT(rq, realism_tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT | gl_RayFlagsOpaqueEXT, 0xFF, o, 0.0005, d / len, len - 0.01);
+	for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(rq); rq_guard++) {
+	}
+	return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
+}
+#endif
+
 #include "../scene_forward_lights_inc.glsl"
 
 #include "../scene_forward_gi_inc.glsl"
@@ -2294,6 +2333,11 @@ void fragment_shader(in SceneData scene_data) {
 			vec3 ddgi_view = normalize(mat3(inv_view_matrix) * view);
 			vec4 ddgi_irr = ddgi_sample_irradiance(ddgi_pos, ddgi_normal, ddgi_view);
 			ambient_light = mix(ambient_light, ddgi_irr.rgb * realism_ddgi_block.data.bias.w, ddgi_irr.a);
+			if (bool(scene_data.flags & SCENE_DATA_FLAGS_REALISM_RT_GATHER)) {
+				// The final gather (opaque passes): near-field rays + the volume as the far field, per pixel.
+				vec4 rtg = texelFetch(sampler2D(realism_rt_gather, SAMPLER_NEAREST_CLAMP), ivec2(gl_FragCoord.xy), 0);
+				ambient_light = mix(ambient_light, rtg.rgb, rtg.a * ddgi_irr.a);
+			}
 		}
 	}
 

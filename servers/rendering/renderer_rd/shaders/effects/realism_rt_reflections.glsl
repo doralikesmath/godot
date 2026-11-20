@@ -12,6 +12,10 @@
 //   MODE_TEMPORAL  depth-aware upsample of the trace, reprojection with the surface motion, 3x3 clamp, blend.
 //   MODE_DENOISE   edge-aware a-trous step whose footprint follows roughness (mirrors stay sharp).
 // Output rgb = pre-integrated specular radiance (what a reflection probe returns), a = blend weight.
+// GATHER (ddgi_gather, plan #18 first version): the same three passes as a diffuse final gather. One cosine ray per
+// traced pixel, `max_roughness` = the gather distance (m). A hit is lit like a reflection hit (albedo * (sun with an
+// RT shadow ray + the DDGI volume at the hit)); a miss reads the DDGI volume at the ray's end, facing along the ray
+// (the far field: the world cache). Output rgb = irradiance / pi (Godot's ambient_light units), a = 1.
 
 #ifdef MODE_TRACE
 #extension GL_EXT_ray_query : require
@@ -295,7 +299,11 @@ void main() {
 
 #ifdef MODE_TRACE
 	vec4 nr = normal_roughness_at(p);
+#ifdef GATHER
+	if (sky) {
+#else
 	if (sky || nr.w > params.max_roughness) {
+#endif
 		imageStore(out_radiance, tp, vec4(0.0, 0.0, 0.0, -1.0)); // Sky / too rough: not traced.
 		return;
 	}
@@ -309,20 +317,35 @@ void main() {
 	float g = float(params.frame_index);
 	vec2 u = vec2(fract(ign(vec2(p) + 5.588238 * g)), fract(ign(vec2(p.yx) + 3.17 * g) + 0.61803398875 * g));
 	vec3 vt = vec3(dot(v, tx), dot(v, ty), dot(v, n));
+#ifdef GATHER
+	// Cosine-weighted direction: the mean of the samples' radiance is irradiance / pi.
+	float cr = sqrt(u.x);
+	float cphi = 2.0 * M_PI * u.y;
+	vec3 dir = normalize(tx * (cr * cos(cphi)) + ty * (cr * sin(cphi)) + n * sqrt(max(0.0, 1.0 - u.x)));
+	float tmax = params.max_roughness;
+#else
 	vec3 h = sample_ggx_vndf(vt, alpha, u);
 	h = normalize(tx * h.x + ty * h.y + n * h.z);
 	vec3 dir = reflect(-v, h);
 	if (dot(dir, n) <= 0.0) {
 		dir = reflect(-v, n);
 	}
+	float tmax = frame.misc.z;
+#endif
 	vec3 origin = world_pos + n * (frame.misc.y * (1.0 + 0.02 * lin_depth));
 
 	rayQueryEXT rq;
-	rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0xFF, origin, 0.0005, dir, frame.misc.z);
+	rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0xFF, origin, 0.0005, dir, tmax);
 	TRACE_QUERY(rq);
 	vec3 radiance;
 	if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+#ifdef GATHER
+		// Far field from the world cache: the volume's irradiance at the ray's end, facing along the ray, is the
+		// (cosine-blurred) radiance arriving from beyond it.
+		radiance = frame.misc.w > 0.5 ? ddgi_sample_irradiance(origin + dir * tmax, dir, -dir).rgb * ddgi.bias.w : sky_radiance(dir, frame.sky.z);
+#else
 		radiance = sky_radiance(dir, nr.w * frame.sky.z);
+#endif
 	} else {
 		float t = rayQueryGetIntersectionTEXT(rq, true);
 		GIRecord rec = gi_records.data[uint(rayQueryGetIntersectionInstanceIdEXT(rq, true))];
@@ -414,7 +437,11 @@ void main() {
 			float prev_lin = pc.w; // view-space distance of this point in the previous frame
 			if (hist.a > 0.0 && abs(hist.a - prev_lin) < 0.05 * prev_lin + 0.02) {
 				// Mirrors move with the view: shorter history; rough lobes accumulate longer.
+#ifdef GATHER
+				float a = params.temporal_alpha;
+#else
 				float a = mix(0.5, params.temporal_alpha, clamp(nr.w / 0.3, 0.0, 1.0));
+#endif
 				vec3 h = clamp(hist.rgb, mn, mx);
 				result = mix(h, cur, a);
 			}
@@ -426,12 +453,20 @@ void main() {
 #ifdef MODE_DENOISE
 	vec4 c = texelFetch(denoise_in, p, 0);
 	vec4 nr = normal_roughness_at(p);
+#ifdef GATHER
+	float wgt = sky ? 0.0 : 1.0;
+#else
 	float wgt = sky ? 0.0 : blend_weight(nr.w);
+#endif
 	// Alpha: linear depth between steps (edge weights), the blend weight after the last step (pad0 = 1).
 	float out_a = params.pad0 == 1u ? wgt : (sky ? 0.0 : lin_depth);
 	// Footprint ~ roughness: rougher lobes blur more (in pixels at step 1); mirrors are left sharp.
 	float radius_px = nr.w * 8.0 * params.denoise_scale;
+#ifdef GATHER
+	if (sky || params.denoise_scale <= 0.0) {
+#else
 	if (sky || params.denoise_scale <= 0.0 || nr.w < 0.05 || float(params.step_size) > radius_px * 1.5) {
+#endif
 		imageStore(denoise_out, p, vec4(c.rgb, out_a));
 		return;
 	}
@@ -449,8 +484,13 @@ void main() {
 			}
 			vec4 nq = normal_roughness_at(q);
 			float wz = exp(-abs(s.a - lin_depth) / (0.02 * lin_depth + 0.01));
+#ifdef GATHER
+			float wn = pow(max(dot(nr.xyz, nq.xyz), 0.0), 16.0);
+			float wr = 1.0;
+#else
 			float wn = pow(max(dot(nr.xyz, nq.xyz), 0.0), 32.0);
 			float wr = exp(-abs(nq.w - nr.w) * 10.0);
+#endif
 			float ws = (x == 0 || y == 0) ? 0.5 : 0.25;
 			float w = ws * wz * wn * wr;
 			acc += s.rgb * w;

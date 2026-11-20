@@ -18,6 +18,8 @@
 #define SCENE_DATA_FLAGS_REALISM_RT_AO (1 << 12) // Realism fork: short-range ray-traced AO
 #define SCENE_DATA_FLAGS_REALISM_RT_GLASS_REFLECTIONS (1 << 13) // Realism fork: transparent surfaces ray-query their reflection
 #define SCENE_DATA_FLAGS_REALISM_ENGINE_FIXES (1 << 14) // Realism fork: stock shader bug fixes (engine_fixes param)
+#define SCENE_DATA_FLAGS_REALISM_RT_LOCAL_SHADOWS (1 << 16) // Realism fork: omni / spot / area shadows by ray query (rt_local_shadows)
+#define SCENE_DATA_FLAGS_REALISM_RT_GATHER (1 << 15) // Realism fork: RT final gather replaces the DDGI ambient (ddgi_gather)
 
 struct SceneData {
 	mat4 projection_matrix;

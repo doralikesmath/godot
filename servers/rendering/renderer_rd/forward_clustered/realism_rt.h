@@ -25,6 +25,7 @@ public:
 		uint32_t tlas_instances = 0; // Surfaces in the TLAS.
 		uint32_t blas_count = 0; // Cached BLASes.
 		uint32_t blas_built = 0; // Built this frame.
+		uint32_t blas_deferred = 0; // Cache misses left for a later frame (rt_blas_builds_per_frame).
 		uint32_t blas_decoded = 0; // Built this frame from CPU-decoded float positions (format fallback).
 		uint64_t scratch_released_bytes = 0; // Cumulative (not reset per frame): BLAS scratch freed (rt_release_blas_scratch).
 		uint32_t skipped_surfaces = 0; // Blended / non-triangle / unsupported surfaces.

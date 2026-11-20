@@ -826,6 +826,9 @@ bool RealismGI::reflections_supported() {
 	modes.push_back("\n#define MODE_TRACE\n");
 	modes.push_back("\n#define MODE_TEMPORAL\n");
 	modes.push_back("\n#define MODE_DENOISE\n");
+	modes.push_back("\n#define MODE_TRACE\n#define GATHER\n");
+	modes.push_back("\n#define MODE_TEMPORAL\n#define GATHER\n");
+	modes.push_back("\n#define MODE_DENOISE\n#define GATHER\n");
 	refl_shader.initialize(modes, octmap_array ? "\n#define USE_RADIANCE_OCTMAP_ARRAY\n" : "");
 	refl_version = refl_shader.version_create();
 	for (int i = 0; i < REFL_MAX; i++) {
@@ -837,12 +840,23 @@ bool RealismGI::reflections_supported() {
 		refl_pipelines[i] = rd->compute_pipeline_create(s);
 	}
 	refl_frame_ubo = rd->uniform_buffer_create(sizeof(ReflFrameUBO));
+	gather_supported = true;
+	for (int i = 0; i < REFL_MAX; i++) {
+		RID s = refl_shader.version_get_shader(refl_version, REFL_MAX + i);
+		if (s.is_null()) {
+			ERR_PRINT("Realism RT gather: shader mode " + itos(i) + " failed to compile; ddgi_gather stays off.");
+			gather_supported = false;
+			break;
+		}
+		gather_pipelines[i] = rd->compute_pipeline_create(s);
+	}
+	gather_frame_ubo = rd->uniform_buffer_create(sizeof(ReflFrameUBO));
 	refl_supported = true;
 	print_line("Realism RT reflections: ready (ray query, hit lighting).");
 	return true;
 }
 
-RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersRD> &p_rb, RID p_depth, RID p_normal_roughness, const FrameInputs &p_in, const Projection &p_projection, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform) {
+RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersRD> &p_rb, RID p_depth, RID p_normal_roughness, const FrameInputs &p_in, const Projection &p_projection, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform, bool p_gather) {
 	if (!reflections_supported() || p_rt == nullptr || p_rb.is_null() || p_depth.is_null() || p_normal_roughness.is_null()) {
 		return RID();
 	}
@@ -860,20 +874,27 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	UniformSetCacheRD *cache = UniformSetCacheRD::get_singleton();
 
 	const Size2i size = p_rb->get_internal_size();
-	const float scale = CLAMP(_p("rt_refl_trace_scale", 1.0f), 0.25f, 1.0f);
+	// The gather (p_gather) runs the same passes with the shader's GATHER variants, its own buffers, UBO and frame
+	// counter (both may run in one frame).
+	const StringName scope = p_gather ? RB_SCOPE_REALISM_RTG : RB_SCOPE_REALISM_RTR;
+	const int mode_base = p_gather ? int(REFL_MAX) : 0;
+	RID *pipelines = p_gather ? gather_pipelines : refl_pipelines;
+	RID frame_ubo = p_gather ? gather_frame_ubo : refl_frame_ubo;
+	const float scale = CLAMP(_p(p_gather ? "rt_gather_trace_scale" : "rt_refl_trace_scale", p_gather ? 0.5f : 1.0f), 0.25f, 1.0f);
 	const uint32_t div = scale <= 0.75f ? 2u : 1u;
 	const Size2i tsize((size.x + int(div) - 1) / int(div), (size.y + int(div) - 1) / int(div));
-	if (!p_rb->has_texture(RB_SCOPE_REALISM_RTR, SNAME("noisy")) || p_rb->get_texture_format(RB_SCOPE_REALISM_RTR, SNAME("noisy")).width != uint32_t(tsize.x)) {
-		p_rb->clear_context(RB_SCOPE_REALISM_RTR);
+	if (!p_rb->has_texture(scope, SNAME("noisy")) || p_rb->get_texture_format(scope, SNAME("noisy")).width != uint32_t(tsize.x)) {
+		p_rb->clear_context(scope);
 		const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
-		RID n = p_rb->create_texture(RB_SCOPE_REALISM_RTR, SNAME("noisy"), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, tsize, 1, 1, true);
+		RID n = p_rb->create_texture(scope, SNAME("noisy"), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, tsize, 1, 1, true);
 		rd->texture_clear(n, Color(0, 0, 0, 0), 0, 1, 0, 1);
 		for (const char *name : { "history_a", "history_b", "denoise_a", "denoise_b" }) {
-			RID t = p_rb->create_texture(RB_SCOPE_REALISM_RTR, StringName(name), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size, 1, 1, true);
+			RID t = p_rb->create_texture(scope, StringName(name), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size, 1, 1, true);
 			rd->texture_clear(t, Color(0, 0, 0, 0), 0, 1, 0, 1);
 		}
 	}
-	refl_frame++;
+	uint64_t &pass_frame = p_gather ? gather_frame : refl_frame;
+	pass_frame++;
 
 	ReflFrameUBO ubo = {};
 	MaterialStorage::store_camera(p_projection.inverse(), ubo.inv_projection);
@@ -891,18 +912,30 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	ubo.ambient[0] = p_in.ambient_color.r;
 	ubo.ambient[1] = p_in.ambient_color.g;
 	ubo.ambient[2] = p_in.ambient_color.b;
-	rd->buffer_update(refl_frame_ubo, 0, sizeof(ReflFrameUBO), &ubo);
+	if (p_gather) {
+		ubo.misc[1] = _p("rt_gather_normal_bias", 0.01f);
+	}
+	rd->buffer_update(frame_ubo, 0, sizeof(ReflFrameUBO), &ubo);
 
 	ReflPushConstant pc = {};
 	pc.size[0] = size.x;
 	pc.size[1] = size.y;
 	pc.trace_size[0] = tsize.x;
 	pc.trace_size[1] = tsize.y;
-	pc.frame_index = uint32_t(refl_frame & 0xFFFF);
+	pc.frame_index = uint32_t(pass_frame & 0xFFFF);
 	pc.trace_div = div;
 	pc.max_roughness = CLAMP(_p("rt_refl_max_roughness", 0.5f), 0.05f, 1.0f);
 	pc.temporal_alpha = CLAMP(_p("rt_refl_temporal_alpha", 0.12f), 0.01f, 1.0f);
 	pc.denoise_scale = CLAMP(_p("rt_refl_denoise_scale", 1.0f), 0.0f, 8.0f);
+	if (p_gather) {
+		// Gather distance: rt_gather_distance m, or by default rt_gather_cells x the probe spacing (beyond that the
+		// volume is the cache). Carried in max_roughness.
+		const float min_spacing = MIN(grid_spacing.x, MIN(grid_spacing.y, grid_spacing.z));
+		const float dist = _p("rt_gather_distance", 0.0f);
+		pc.max_roughness = dist > 0.0f ? dist : MAX(_p("rt_gather_cells", 1.0f), 0.1f) * min_spacing;
+		pc.temporal_alpha = CLAMP(_p("rt_gather_temporal_alpha", 0.1f), 0.01f, 1.0f);
+		pc.denoise_scale = CLAMP(_p("rt_gather_denoise", 1.0f), 0.0f, 8.0f);
+	}
 
 	RID nearest = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 	RID linear = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
@@ -911,23 +944,27 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	RID black = ts->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
 	RID radiance = p_in.radiance_valid && p_in.radiance_texture.is_valid() ? p_in.radiance_texture : ts->texture_rd_get_default(octmap_array ? TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK : TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
 
-	RID noisy = p_rb->get_texture(RB_SCOPE_REALISM_RTR, SNAME("noisy"));
-	RID hist_prev = p_rb->get_texture(RB_SCOPE_REALISM_RTR, (refl_frame & 1) ? SNAME("history_a") : SNAME("history_b"));
-	RID hist_cur = p_rb->get_texture(RB_SCOPE_REALISM_RTR, (refl_frame & 1) ? SNAME("history_b") : SNAME("history_a"));
-	RID den_a = p_rb->get_texture(RB_SCOPE_REALISM_RTR, SNAME("denoise_a"));
-	RID den_b = p_rb->get_texture(RB_SCOPE_REALISM_RTR, SNAME("denoise_b"));
+	RID noisy = p_rb->get_texture(scope, SNAME("noisy"));
+	RID hist_prev = p_rb->get_texture(scope, (pass_frame & 1) ? SNAME("history_a") : SNAME("history_b"));
+	RID hist_cur = p_rb->get_texture(scope, (pass_frame & 1) ? SNAME("history_b") : SNAME("history_a"));
+	RID den_a = p_rb->get_texture(scope, SNAME("denoise_a"));
+	RID den_b = p_rb->get_texture(scope, SNAME("denoise_b"));
 
 	auto set0 = [&](ReflMode p_mode) -> RID {
 		RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, p_depth }));
 		RD::Uniform u_nr(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest, p_normal_roughness }));
-		RD::Uniform u_frame(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 2, refl_frame_ubo);
-		return cache->get_cache(refl_shader.version_get_shader(refl_version, p_mode), 0, u_depth, u_nr, u_frame);
+		RD::Uniform u_frame(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 2, frame_ubo);
+		return cache->get_cache(refl_shader.version_get_shader(refl_version, mode_base + p_mode), 0, u_depth, u_nr, u_frame);
 	};
 
-	RENDER_TIMESTAMP("Realism RT Reflections Trace");
+	if (p_gather) {
+		RENDER_TIMESTAMP("Realism RT Gather Trace");
+	} else {
+		RENDER_TIMESTAMP("Realism RT Reflections Trace");
+	}
 	RD::ComputeListID cl = rd->compute_list_begin();
 	{
-		RID sh = refl_shader.version_get_shader(refl_version, REFL_TRACE);
+		RID sh = refl_shader.version_get_shader(refl_version, mode_base + REFL_TRACE);
 		RD::Uniform u_tlas(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, tlas);
 		RD::Uniform u_out(RD::UNIFORM_TYPE_IMAGE, 1, noisy);
 		RD::Uniform u_rec(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, records_buffer);
@@ -944,7 +981,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		RD::Uniform u_rad(RD::UNIFORM_TYPE_TEXTURE, 13, radiance);
 		RD::Uniform u_lights(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 14, LightStorage::get_singleton()->get_directional_light_buffer());
 		RD::Uniform u_ddgi(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 15, params_ubo);
-		rd->compute_list_bind_compute_pipeline(cl, refl_pipelines[REFL_TRACE]);
+		rd->compute_list_bind_compute_pipeline(cl, pipelines[REFL_TRACE]);
 		rd->compute_list_bind_uniform_set(cl, set0(REFL_TRACE), 0);
 		rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi), 1);
 		rd->compute_list_set_push_constant(cl, &pc, sizeof(ReflPushConstant));
@@ -952,14 +989,18 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	}
 	rd->compute_list_end();
 
-	RENDER_TIMESTAMP("Realism RT Reflections Temporal");
+	if (p_gather) {
+		RENDER_TIMESTAMP("Realism RT Gather Temporal");
+	} else {
+		RENDER_TIMESTAMP("Realism RT Reflections Temporal");
+	}
 	cl = rd->compute_list_begin();
 	{
-		RID sh = refl_shader.version_get_shader(refl_version, REFL_TEMPORAL);
+		RID sh = refl_shader.version_get_shader(refl_version, mode_base + REFL_TEMPORAL);
 		RD::Uniform u_cur(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, noisy }));
 		RD::Uniform u_prev(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ linear, hist_prev }));
 		RD::Uniform u_out(RD::UNIFORM_TYPE_IMAGE, 2, hist_cur);
-		rd->compute_list_bind_compute_pipeline(cl, refl_pipelines[REFL_TEMPORAL]);
+		rd->compute_list_bind_compute_pipeline(cl, pipelines[REFL_TEMPORAL]);
 		rd->compute_list_bind_uniform_set(cl, set0(REFL_TEMPORAL), 0);
 		rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_cur, u_prev, u_out), 1);
 		rd->compute_list_set_push_constant(cl, &pc, sizeof(ReflPushConstant));
@@ -967,20 +1008,28 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	}
 	rd->compute_list_end();
 
-	RENDER_TIMESTAMP("Realism RT Reflections Denoise");
+	if (p_gather) {
+		RENDER_TIMESTAMP("Realism RT Gather Denoise");
+	} else {
+		RENDER_TIMESTAMP("Realism RT Reflections Denoise");
+	}
 	cl = rd->compute_list_begin();
+	RID result = den_b;
 	{
-		RID sh = refl_shader.version_get_shader(refl_version, REFL_DENOISE);
-		const int steps[2] = { 1, 2 };
-		RID src[2] = { hist_cur, den_a };
-		RID dst[2] = { den_a, den_b };
-		rd->compute_list_bind_compute_pipeline(cl, refl_pipelines[REFL_DENOISE]);
+		RID sh = refl_shader.version_get_shader(refl_version, mode_base + REFL_DENOISE);
+		// Reflections: 2 steps (1, 2). The gather: 3 (1, 2, 4), ending in den_a.
+		const int nsteps = p_gather ? 3 : 2;
+		const int steps[3] = { 1, 2, 4 };
+		RID src[3] = { hist_cur, den_a, den_b };
+		RID dst[3] = { den_a, den_b, den_a };
+		result = dst[nsteps - 1];
+		rd->compute_list_bind_compute_pipeline(cl, pipelines[REFL_DENOISE]);
 		rd->compute_list_bind_uniform_set(cl, set0(REFL_DENOISE), 0);
-		for (int i = 0; i < 2; i++) {
+		for (int i = 0; i < nsteps; i++) {
 			RD::Uniform u_in(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, src[i] }));
 			RD::Uniform u_out(RD::UNIFORM_TYPE_IMAGE, 1, dst[i]);
 			pc.step_size = steps[i];
-			pc.last_step = i == 1 ? 1u : 0u;
+			pc.last_step = i == nsteps - 1 ? 1u : 0u;
 			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_in, u_out), 1);
 			rd->compute_list_set_push_constant(cl, &pc, sizeof(ReflPushConstant));
 			rd->compute_list_dispatch_threads(cl, size.x, size.y, 1);
@@ -989,11 +1038,11 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	}
 	rd->compute_list_end();
 	if (Realism *rs = Realism::get_singleton()) {
-		rs->set_stat("rtr_width", tsize.x);
-		rs->set_stat("rtr_height", tsize.y);
-		rs->set_stat("rtr_frames", double(refl_frame));
+		rs->set_stat(p_gather ? "rtg_width" : "rtr_width", tsize.x);
+		rs->set_stat(p_gather ? "rtg_height" : "rtr_height", tsize.y);
+		rs->set_stat(p_gather ? "rtg_frames" : "rtr_frames", double(pass_frame));
 	}
-	return den_b;
+	return result;
 }
 
 /* Short-range RT AO */

@@ -345,6 +345,16 @@ RID RealismRT::_get_surface_blas(void *p_surface, uint64_t p_format, bool p_opaq
 		blas_cache.erase(key); // Freed by RD together with its mesh buffers (RIDs can be reused): rebuild.
 		blas_cache_changed = true;
 	}
+	// rt_blas_builds_per_frame = N > 0: at most N new BLASes per frame. A scene's first RT frame otherwise builds every
+	// surface's BLAS in one command buffer, together with the frame and the GI volume's first full update: the longest
+	// GPU submission of a session (boot, layout or style swaps). The rest wait (not cached) and join the TLAS later.
+	if (const Realism *rsb = Realism::get_singleton()) {
+		const int budget = int(rsb->get_param("rt_blas_builds_per_frame", 128.0f));
+		if (budget > 0 && stats.blas_built >= uint32_t(budget)) {
+			stats.blas_deferred++;
+			return RID();
+		}
+	}
 
 	RD::AccelerationStructureGeometry g;
 	if (p_opaque) {
@@ -506,6 +516,7 @@ void RealismRT::_update_scene() {
 	MeshStorage *ms = MeshStorage::get_singleton();
 	stats.instances = instances.size();
 	stats.blas_built = 0;
+	stats.blas_deferred = 0;
 	stats.skipped_surfaces = 0;
 	stats.masked_surfaces = 0;
 	stats.masked_unknown = 0;
@@ -629,7 +640,7 @@ void RealismRT::_update_scene() {
 	// TLAS while the previous frame's passes still read it.
 	const bool force_rebuild = force_rebuild_cache || (rs_ring && rs_ring->get_param("rt_tlas_stress", 0.0f) > 0.5f);
 	blas_cache_changed = false;
-	const uint32_t ring = uint32_t(CLAMP(int(rs_ring ? rs_ring->get_param("rt_tlas_ring", 0.0f) : 0.0f), 0, 8));
+	const uint32_t ring = uint32_t(CLAMP(int(rs_ring ? rs_ring->get_param("rt_tlas_ring", 4.0f) : 0.0f), 0, 8));
 	if (ring >= 2 && (h != tlas_hash || !tlas_valid || force_rebuild)) {
 		// Ring mode: build into the next slot; the previous TLAS objects stay intact for frames still in flight.
 		if (tlas_ring.is_empty()) {
@@ -737,6 +748,7 @@ void RealismRT::_update_scene() {
 		realism->set_stat("rt_tlas_instances", stats.tlas_instances);
 		realism->set_stat("rt_blas_count", stats.blas_count);
 		realism->set_stat("rt_blas_built", stats.blas_built);
+		realism->set_stat("rt_blas_deferred", stats.blas_deferred);
 		realism->set_stat("rt_blas_decoded", stats.blas_decoded);
 		realism->set_stat("rt_blas_triangles", double(stats.blas_triangles));
 		realism->set_stat("rt_lod_instances", stats.lod_instances);

@@ -496,6 +496,8 @@ realism_ddgi_block;
 layout(set = 1, binding = 43) uniform texture2D realism_rt_reflection;
 // Realism fork: short-range ray-traced AO (rt_ao): r = AO; white when off.
 layout(set = 1, binding = 44) uniform texture2D realism_rt_ao;
+// Realism fork: RT final gather (ddgi_gather): rgb = irradiance / pi, a = weight; black when off.
+layout(set = 1, binding = 47) uniform texture2D realism_rt_gather;
 
 #endif
 
