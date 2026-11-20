@@ -629,6 +629,8 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 		u.grid_counts[a] = grid_counts[a];
 	}
 	u.grid_spacing[3] = min_spacing;
+	// ddgi_behind_weight: weight factor of probes behind the shaded surface's plane (1 = RTXGI's wrap weighting only).
+	u.grid_origin[3] = CLAMP(_p("ddgi_behind_weight", 1.0f), 0.0f, 1.0f);
 	u.grid_counts[3] = int32_t(total_probes);
 	u.atlas[0] = probes_per_row;
 	u.atlas[1] = IRRADIANCE_INTERIOR;

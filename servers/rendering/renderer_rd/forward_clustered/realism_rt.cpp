@@ -623,9 +623,12 @@ void RealismRT::_update_scene() {
 	stats.tlas_refit = false;
 	// Hang guard: never reuse a TLAS after RD invalidated it (a BLAS it references was rebuilt or freed), nor on a frame
 	// where the BLAS cache changed; a stale TLAS would point the GPU at freed acceleration structures.
-	const bool force_rebuild = blas_cache_changed || (tlas.is_valid() && rd->acceleration_structure_is_valid(tlas) && rd->acceleration_structure_is_invalidated(tlas));
-	blas_cache_changed = false;
+	const bool force_rebuild_cache = blas_cache_changed || (tlas.is_valid() && rd->acceleration_structure_is_valid(tlas) && rd->acceleration_structure_is_invalidated(tlas));
 	const Realism *rs_ring = Realism::get_singleton();
+	// rt_tlas_stress = 1 (diagnostics): a full TLAS rebuild every frame, the worst case for a frame that writes the
+	// TLAS while the previous frame's passes still read it.
+	const bool force_rebuild = force_rebuild_cache || (rs_ring && rs_ring->get_param("rt_tlas_stress", 0.0f) > 0.5f);
+	blas_cache_changed = false;
 	const uint32_t ring = uint32_t(CLAMP(int(rs_ring ? rs_ring->get_param("rt_tlas_ring", 0.0f) : 0.0f), 0, 8));
 	if (ring >= 2 && (h != tlas_hash || !tlas_valid || force_rebuild)) {
 		// Ring mode: build into the next slot; the previous TLAS objects stay intact for frames still in flight.

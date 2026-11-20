@@ -2,7 +2,7 @@
 // (effects/realism_gi.glsl) and the Forward+ scene shader. Mirrors RealismGI::ParamsUBO.
 
 struct DDGIParamsData {
-	vec4 grid_origin; // xyz: world position of probe (0,0,0)
+	vec4 grid_origin; // xyz: world position of probe (0,0,0), w: weight factor of probes behind the shaded plane (ddgi_behind_weight)
 	vec4 grid_spacing; // xyz: probe spacing (m), w: min spacing
 	ivec4 grid_counts; // xyz: probes per axis, w: total probes
 	ivec4 atlas; // x: probes per atlas row, y: irradiance interior texels, z: distance interior texels, w: rays per probe
