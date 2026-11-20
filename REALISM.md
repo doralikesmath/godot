@@ -184,7 +184,12 @@ The stock editor and the installed export templates are never replaced.
 **Presets:**
 - `realtime_high`:
   - `rt_shadows`, `rt_gi`, `rt_trace_scale=0.5`;
-  - **upscaler:** `upscaler=2` (FSR2) at `upscale_scale=0.67`, applied to the viewport by the app's `scripts/realism_gi.gd` (1 = MetalFX temporal, 3 = MetalFX spatial). MetalFX temporal is opt-in only: on the M5 it runs a Neural Engine model whose inference intermittently fails ("ANE inference operation failed"), leaving the GPU waiting forever (fence timeouts, an abort after ~14 min; ~1 in 60 launches, stage 2's crash report);
+  - **upscaler:** `upscaler=4`, FSR1 with TAA kept on, at `upscale_scale=0.67`, applied to the viewport by the app's `scripts/realism_gi.gd`. The other codes are 1 = MetalFX temporal, 2 = FSR2, 3 = MetalFX spatial. Committed in `997a11f`, together with stage 2's denoise budget. The evidence:
+    - **Turn test** (2F hall slats): TAA + FSR1 0.67 has a worst step of 0.087, against 0.14–0.16 for TAA alone (stage 0). FSR2 at 0.67/0.85 shimmers 2.5× more than TAA (median change 0.012 vs 0.005).
+    - **Cost:** FSR1 0.67 is the cheapest mode, 10.9 ms vs 14.1 ms for TAA (stage 0, 9-view mean).
+    - **MetalFX temporal** is opt-in only. On the M5, one launch hung the GPU with fence timeouts and aborted after ~14 min on an "ANE inference operation failed" (stage 2). That may be collateral from an RT boot hang with the same timing, which both RT hang guards now target.
+    - **FLIP vs Cycles** is the same in every mode (±0.003).
+    - **Hang gate:** 60 launches, FSR1 and MetalFX spatial alternating; in progress.
   - **GI:** 96 rays, update_div 2 with near radius 4 m, 1.0 m spacing. That's ~2 ms at 1080p; FLIP is S2 0.445, S4 0.527;
   - BLAS scratch release.
 - The `rendering/realism/preset` project setting selects a preset. REALISM_PRESET or `--realism-preset` replace it, and explicit features or params override it.
