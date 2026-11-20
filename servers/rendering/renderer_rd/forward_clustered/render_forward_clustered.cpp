@@ -1745,6 +1745,7 @@ RID RenderForwardClustered::_realism_tlas_binding() {
 			return t;
 		}
 	}
+	realism_dummy_tlas_binds++;
 	if (realism_dummy_tlas.is_null()) {
 		RD *rd = RD::get_singleton();
 		const float tri[9] = { 1e6f, 1e6f, 1e6f, 1e6f + 0.01f, 1e6f, 1e6f, 1e6f, 1e6f + 0.01f, 1e6f };
@@ -1835,6 +1836,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	realism_rt_ao = RID();
 	const bool realism_rt_gi = _realism_rt_gi_enabled();
 	realism_dir_shadow_skipped = false;
+	if (realism_scene_rq && Realism::get_singleton()) {
+		Realism::get_singleton()->set_stat("rt_dummy_tlas_binds", double(realism_dummy_tlas_binds));
+	}
 	if (realism_scene_rq && realism_rt != nullptr && !is_reflection_probe && realism_rt->is_supported()) {
 		// The fragment-stage ray-query variants bind the scene TLAS: build it before the first pass of the frame
 		// (a dummy TLAS bound every frame while no RT feature runs stalled the GPU on Metal).
@@ -5419,6 +5423,11 @@ RenderForwardClustered::RenderForwardClustered() {
 		}
 
 		scene_shader.init(defines);
+		if (realism_scene_rq) {
+			// Build the fallback TLAS now (setup command buffer), not in the middle of a frame.
+			_realism_tlas_binding();
+			realism_dummy_tlas_binds = 0;
+		}
 	}
 
 	/* shadow sampler */

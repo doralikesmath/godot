@@ -829,6 +829,7 @@ protected:
 	RID realism_dummy_vb;
 	RID realism_dummy_blas;
 	RID realism_dummy_tlas;
+	uint64_t realism_dummy_tlas_binds = 0; // Uniform sets built with the dummy (no scene TLAS yet).
 	RID _realism_tlas_binding();
 
 public:
