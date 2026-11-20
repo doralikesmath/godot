@@ -336,6 +336,11 @@ RID RealismRT::_get_surface_blas(void *p_surface, uint64_t p_format, bool p_opaq
 		return RID();
 	}
 	rd->blas_build(blas);
+	// Q3 #15: a mesh BLAS is built once (rebuilt only when RD frees the mesh buffers), so the scratch buffer RD keeps
+	// for rebuilds is dead weight; rt_release_blas_scratch 1 frees it after the build (mobile presets).
+	if (Realism *rs = Realism::get_singleton(); rs && rs->get_param("rt_release_blas_scratch", 0.0f) > 0.5f) {
+		stats.scratch_released_bytes += rd->acceleration_structure_release_scratch(blas);
+	}
 	ne.blas = blas;
 	blas_cache.insert(key, ne);
 	stats.blas_built++;
@@ -571,6 +576,7 @@ void RealismRT::_update_scene() {
 		realism->set_stat("rt_blas_count", stats.blas_count);
 		realism->set_stat("rt_blas_built", stats.blas_built);
 		realism->set_stat("rt_blas_decoded", stats.blas_decoded);
+		realism->set_stat("rt_scratch_released_mb", double(stats.scratch_released_bytes) / 1048576.0);
 		realism->set_stat("rt_skipped_surfaces", stats.skipped_surfaces);
 		realism->set_stat("rt_masked_surfaces", stats.masked_surfaces);
 		realism->set_stat("rt_masked_unknown", stats.masked_unknown);

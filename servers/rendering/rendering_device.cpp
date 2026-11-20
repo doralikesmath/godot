@@ -464,6 +464,25 @@ Error RenderingDevice::blas_build(RID p_blas) {
 	return OK;
 }
 
+uint64_t RenderingDevice::acceleration_structure_release_scratch(RID p_acceleration_structure) {
+	ERR_RENDER_THREAD_GUARD_V(0);
+
+	AccelerationStructure *as = acceleration_structure_owner.get_or_null(p_acceleration_structure);
+	ERR_FAIL_NULL_V_MSG(as, 0, "Acceleration structure argument is not valid.");
+	if (!as->scratch_buffer) {
+		return 0;
+	}
+
+	// Same size as _acceleration_structure_scratch_buffer_create() added to buffer_memory; freed once this frame's
+	// commands (including the build that uses it) have completed.
+	Buffer to_dispose = Buffer();
+	to_dispose.driver_id = as->scratch_buffer;
+	to_dispose.size = driver->acceleration_structure_get_scratch_size_bytes(as->driver_id);
+	frames[frame].buffers_to_dispose_of.push_back(to_dispose);
+	as->scratch_buffer = RDD::BufferID();
+	return to_dispose.size;
+}
+
 Error RenderingDevice::tlas_build(RID p_tlas, Span<AccelerationStructureInstance> p_instances) {
 	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
 

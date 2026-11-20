@@ -1385,6 +1385,9 @@ public:
 
 	bool acceleration_structure_is_valid(RID p_acceleration_structure) const { return acceleration_structure_owner.owns(p_acceleration_structure); } // Realism fork
 	Error blas_build(RID p_blas);
+	// Realism fork (Q3 #15): frees the scratch buffer an acceleration structure keeps for rebuilds, after this frame's
+	// GPU work (the next blas_build/tlas_build allocates one again). Returns the bytes released (0 if none).
+	uint64_t acceleration_structure_release_scratch(RID p_acceleration_structure);
 	Error tlas_build(RID p_tlas, Span<AccelerationStructureInstance> p_instances);
 
 private:

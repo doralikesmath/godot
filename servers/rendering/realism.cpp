@@ -52,7 +52,7 @@ static const RealismPreset _presets[] = {
 	{ "mobile_ultra", "rt_shadows,rt_gi",
 			"rt_trace_scale=0.5,rt_spp=1,rt_temporal_alpha=0.1,rt_denoise_scale=1,"
 			"ddgi_spacing=1.0,ddgi_rays=64,ddgi_fixed_rays=16,ddgi_update_div=4,ddgi_hysteresis=0.98,ddgi_shadows=1,"
-			"ddgi_readbacks_per_frame=64,ddgi_max_probes=4096" },
+			"ddgi_readbacks_per_frame=64,ddgi_max_probes=4096,rt_release_blas_scratch=1" },
 	{ "mobile_off", "", "" },
 	// Desktop real time (Q3 stage 1, plan #2): RT sun shadows traced at half resolution, RT GI on a real-time
 	// budget, MetalFX temporal upscaling at 0.67 render scale (metalfx_scale: applied by the app's

@@ -26,6 +26,7 @@ public:
 		uint32_t blas_count = 0; // Cached BLASes.
 		uint32_t blas_built = 0; // Built this frame.
 		uint32_t blas_decoded = 0; // Built this frame from CPU-decoded float positions (format fallback).
+		uint64_t scratch_released_bytes = 0; // Cumulative (not reset per frame): BLAS scratch freed (rt_release_blas_scratch).
 		uint32_t skipped_surfaces = 0; // Blended / non-triangle / unsupported surfaces.
 		uint32_t masked_surfaces = 0; // Alpha-tested / discard surfaces traced with an alpha program.
 		uint32_t masked_unknown = 0; // Discard surfaces with no recognised alpha program (traced opaque).
