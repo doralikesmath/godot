@@ -1875,6 +1875,12 @@ void fragment_shader(in SceneData scene_data) {
 #ifdef LIGHT_CLEARCOAT_USED
 	vec3 cc_specular_light = vec3(0.0);
 	vec3 cc_ref_vec = vec3(0.0);
+	if (bool(scene_data.flags & SCENE_DATA_FLAGS_REALISM_ENGINE_FIXES)) {
+		// Realism fork: the stock code only sets the clearcoat reflection vector inside the sky-reflection branch,
+		// so with sky reflections disabled reflection probes sampled clearcoat along a zero vector.
+		cc_ref_vec = reflect(-view, geo_normal);
+		cc_ref_vec = mix(cc_ref_vec, geo_normal, mix(0.001, 0.1, clearcoat_roughness));
+	}
 
 	if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_REFLECTION_CUBEMAP)) {
 		cc_ref_vec = reflect(-view, geo_normal);
