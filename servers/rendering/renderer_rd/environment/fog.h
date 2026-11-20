@@ -384,6 +384,7 @@ public:
 		RID realism_tlas;
 		bool realism_rt_sun = false;
 		float realism_max_distance = 2000.0f;
+		bool realism_occlusion = false; // rt_fog_occlusion: froxels the camera can't see get no sun (wall-straddling froxels)
 	};
 	void volumetric_fog_update(const VolumetricFogSettings &p_settings, const Projection &p_cam_projection, const Transform3D &p_cam_transform, const Transform3D &p_prev_cam_inv_transform, RID p_shadow_atlas, int p_directional_light_count, bool p_use_directional_shadows, int p_positional_light_count, int p_voxel_gi_count, const PagedArray<RID> &p_fog_volumes);
 };

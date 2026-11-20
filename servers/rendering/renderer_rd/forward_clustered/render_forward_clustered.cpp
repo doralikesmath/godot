@@ -1393,6 +1393,7 @@ void RenderForwardClustered::_update_volumetric_fog(Ref<RenderSceneBuffersRD> p_
 			settings.realism_tlas = _realism_tlas_binding();
 			settings.realism_rt_sun = (realism_dir_shadow_skipped && fog_rt > 0.5f) || fog_rt > 1.5f;
 			settings.realism_max_distance = rs ? rs->get_param("rt_fog_max_distance", 2000.0f) : 2000.0f;
+			settings.realism_occlusion = rs && rs->get_param("rt_fog_occlusion", 0.0f) > 0.5f;
 			if (rs) {
 				rs->set_stat("rt_fog_shadows_traced", settings.realism_rt_sun ? 1.0 : 0.0);
 			}

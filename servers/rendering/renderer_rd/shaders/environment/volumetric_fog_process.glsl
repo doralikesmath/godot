@@ -194,7 +194,7 @@ layout(set = 0, binding = 15, std140) uniform Params {
 	mat3 radiance_inverse_xform;
 
 	vec4 realism_cam_origin; // Realism fork: xyz = camera position (world); w unused.
-	vec4 realism_sun; // Realism fork (rt_fog_shadows): x > 0.5 = trace the first shadowed directional light; z = max ray length; y, w unused.
+	vec4 realism_sun; // Realism fork (rt_fog_shadows): x > 0.5 = trace the first shadowed directional light; y > 0.5 = rt_fog_occlusion; z = max ray length; w unused.
 }
 params;
 
@@ -260,6 +260,22 @@ float realism_fog_sun_visibility(vec3 p_view_pos, vec3 p_light_dir_view, float p
 	float r = sqrt(h.x) * tan_half;
 	float phi = 6.28318530718 * h.y;
 	vec3 dir = normalize(L + (t * cos(phi) + b * sin(phi)) * r);
+	if (params.realism_sun.y > 0.5) {
+		// rt_fog_occlusion: a froxel sample that the camera can't see (inside a wall or slab, or beyond it) gets no sun.
+		// Froxels straddle walls; without this the sunlit outside half of a wall-side froxel bleeds into the room
+		// through the volume's trilinear filtering (bright seams along walls and ceilings).
+		vec3 to_cam = params.realism_cam_origin.xyz - wp;
+		float dc = length(to_cam);
+		if (dc > 0.01) {
+			rayQueryEXT cq;
+			rayQueryInitializeEXT(cq, realism_tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT | gl_RayFlagsOpaqueEXT, 0xFF, wp, 0.001, to_cam / dc, dc - 0.05);
+			for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(cq); rq_guard++) {
+			}
+			if (rayQueryGetIntersectionTypeEXT(cq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+				return 0.0;
+			}
+		}
+	}
 	rayQueryEXT rq;
 	rayQueryInitializeEXT(rq, realism_tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT | gl_RayFlagsOpaqueEXT, 0xFF, wp, 0.001, dir, params.realism_sun.z);
 	for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(rq); rq_guard++) {
