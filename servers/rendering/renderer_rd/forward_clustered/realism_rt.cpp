@@ -634,6 +634,10 @@ RID RealismRT::render_sun_shadows(const Ref<RenderSceneBuffersRD> &p_rb, RID p_d
 	// Mobile budget: rt_trace_scale <= 0.75 traces one pixel per 2x2 block (rotated every frame) and the temporal
 	// pass upsamples it with depth weights; 1.0 (default) is the full-resolution trace.
 	pc.trace_div = (realism ? realism->get_param("rt_trace_scale", 1.0f) : 1.0f) <= 0.75f ? 2 : 1;
+	// Mobile budget for the filter (the 3 a-trous passes cost more than the trace at 720p on the M5: 2.85 vs 1.80 ms):
+	// rt_denoise_taps 25 (5x5, default) or 9 (3x3); rt_denoise_passes 1-3 (steps 1, 2, 4; default 3).
+	pc.denoise_radius = (realism ? realism->get_param("rt_denoise_taps", 25.0f) : 25.0f) <= 9.0f ? 1 : 2;
+	const int denoise_passes = CLAMP(int(realism ? realism->get_param("rt_denoise_passes", 3.0f) : 3.0f), 1, 3);
 	pc.trace_size[0] = (size.x + pc.trace_div - 1) / pc.trace_div;
 	pc.trace_size[1] = (size.y + pc.trace_div - 1) / pc.trace_div;
 	if (Realism *rs = Realism::get_singleton()) {
@@ -702,7 +706,9 @@ RID RealismRT::render_sun_shadows(const Ref<RenderSceneBuffersRD> &p_rb, RID p_d
 	rd->compute_list_end();
 	RENDER_TIMESTAMP("Realism RT Shadows Denoise");
 	cl = rd->compute_list_begin();
-	// 3. Edge-aware a-trous denoise: steps 1, 2, 4 (hist_cur -> den_a -> den_b -> den_a).
+	// 3. Edge-aware a-trous denoise: steps 1, 2, 4 (hist_cur -> den_a -> den_b -> den_a), the first
+	// rt_denoise_passes of them; the result is the last pass's output.
+	RID denoised = hist_cur;
 	{
 		RID sh = shader.version_get_shader(shader_version, MODE_DENOISE);
 		const int steps[3] = { 1, 2, 4 };
@@ -710,7 +716,7 @@ RID RealismRT::render_sun_shadows(const Ref<RenderSceneBuffersRD> &p_rb, RID p_d
 		RID dst[3] = { den_a, den_b, den_a };
 		rd->compute_list_bind_compute_pipeline(cl, pipelines[MODE_DENOISE]);
 		rd->compute_list_bind_uniform_set(cl, set0(MODE_DENOISE), 0);
-		for (int i = 0; i < 3; i++) {
+		for (int i = 0; i < denoise_passes; i++) {
 			RD::Uniform u_in(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, src[i] }));
 			RD::Uniform u_out(RD::UNIFORM_TYPE_IMAGE, 1, dst[i]);
 			pc.step_size = steps[i];
@@ -718,6 +724,7 @@ RID RealismRT::render_sun_shadows(const Ref<RenderSceneBuffersRD> &p_rb, RID p_d
 			rd->compute_list_set_push_constant(cl, &pc, sizeof(PushConstant));
 			rd->compute_list_dispatch_threads(cl, size.x, size.y, 1);
 			rd->compute_list_add_barrier(cl);
+			denoised = dst[i];
 		}
 	}
 	rd->compute_list_end();
@@ -751,5 +758,5 @@ RID RealismRT::render_sun_shadows(const Ref<RenderSceneBuffersRD> &p_rb, RID p_d
 			}
 		}
 	}
-	return den_a;
+	return denoised;
 }

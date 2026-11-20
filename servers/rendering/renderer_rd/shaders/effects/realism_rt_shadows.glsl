@@ -95,7 +95,7 @@ layout(push_constant, std430) uniform Params {
 
 	ivec2 trace_size; // trace resolution: ceil(size / trace_div)
 	int trace_div; // 1 = full-resolution trace; 2 = one traced pixel per 2x2 block (rt_trace_scale <= 0.75)
-	uint pad0;
+	int denoise_radius; // a-trous kernel radius: 2 = 5x5 B3 spline (default), 1 = 3x3 (rt_denoise_taps 9)
 }
 params;
 
@@ -385,9 +385,11 @@ void main() {
 		float sigma_min = c.a < 4.0 ? 3.0 / c.a : 0.5;
 		float wsum = 0.0;
 		float vsum = 0.0;
-		const float k[3] = float[](0.375, 0.25, 0.0625); // B3 spline
-		for (int y = -2; y <= 2; y++) {
-			for (int x = -2; x <= 2; x++) {
+		const float k5[3] = float[](0.375, 0.25, 0.0625); // B3 spline (5x5)
+		const float k3[2] = float[](0.5, 0.25); // linear B-spline (3x3), for the mobile budget
+		int r = params.denoise_radius <= 1 ? 1 : 2;
+		for (int y = -r; y <= r; y++) {
+			for (int x = -r; x <= r; x++) {
 				ivec2 q = clamp(p + ivec2(x, y) * params.step_size, ivec2(0), params.size - 1);
 				vec4 s = texelFetch(denoise_in, q, 0);
 				if (s.g <= 0.0) {
@@ -399,7 +401,7 @@ void main() {
 				float dist2 = float(x * x + y * y) * float(params.step_size * params.step_size);
 				// denoise_scale 0 = geometric weights only (the 4b8775d filter), for A/B runs.
 				float wp = (params.denoise_scale <= 0.0 || (x == 0 && y == 0)) ? 1.0 : exp(-dist2 / (2.0 * sigma * sigma));
-				float w = k[abs(x)] * k[abs(y)] * wd * wn * wp;
+				float w = (r == 1 ? k3[abs(x)] * k3[abs(y)] : k5[abs(x)] * k5[abs(y)]) * wd * wn * wp;
 				wsum += w;
 				vsum += w * s.r;
 			}
