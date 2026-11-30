@@ -91,7 +91,13 @@ static const RealismPreset _presets[] = {
 			// night 0.2984 -> 0.2966, test room night 0.1382 -> 0.1378, day unchanged, wall blotches mostly gone; 1080p
 			// night living_sun 19.4 -> 16.2 ms, kitchen 16.0 -> 12.9, bed01 14.6 -> 13.4 (day +0.08 ms). Gate: 20/20
 			// clean launches of the night variant (godot_77f51b7_gate).
-			"rt_local_light_cull=1" },
+			"rt_local_light_cull=1,"
+			// Temporal stability (q3-engine6, plan #16): the turn test's pops are at the RT-shadows-only level (19 day / 17
+			// night, all from the front glass), but a still camera shows FSR1 at 0.6 doubling the frame-to-frame noise of
+			// native TAA (mean |dY| 0.0020 vs 0.0010 by day). Softer RCAS (FSR sharpness 1.2 instead of Godot's 0.2):
+			// -25 / -29 % noise (day / night), FLIP architect 0.3146 -> 0.3141, test room 0.3531 -> 0.3539, house night
+			// 0.2983 -> 0.2974; no cost. Applied by the addon's apply_viewport.
+			"upscale_sharpness=1.2" },
 	// (engine_fixes, the clearcoat reflection-vector fix, is not in a preset: interleaved A/B on the architect, b28,
 	// ext_front 0.213 -> 0.220, bed02 / kitchen / living within 0.001.)
 };
