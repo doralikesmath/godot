@@ -864,10 +864,10 @@ RID RealismRT::_shadow_mask(bool p_local, const Ref<RenderSceneBuffersRD> &p_rb,
 	if (p_local) {
 		// rt_local_spp lights picked (one ray each) per traced pixel and frame; the ratio converges over the history.
 		pc.spp = uint32_t(CLAMP(realism ? realism->get_param("rt_local_spp", 1.0f) : 1.0f, 1.0f, 16.0f));
-		pc.temporal_alpha = CLAMP(realism ? realism->get_param("rt_local_temporal_alpha", 0.1f) : 0.1f, 0.01f, 1.0f);
+		pc.temporal_alpha = CLAMP(realism ? realism->get_param("rt_local_temporal_alpha", 0.05f) : 0.05f, 0.01f, 1.0f);
 		pc.local_count = local_light_count;
 		pc.local_near = realism ? realism->get_param("rt_local_near", 0.0f) : 0.0f;
-		pc.local_pen_floor_px = realism ? realism->get_param("rt_local_denoise_px", 3.0f) : 3.0f;
+		pc.local_pen_floor_px = realism ? realism->get_param("rt_local_denoise_px", 6.0f) : 6.0f;
 		pc.normal_bias = realism ? realism->get_param("rt_local_normal_bias", 0.01f) : 0.01f;
 	}
 	pc.directional_light_count = p_directional_light_count;
@@ -885,7 +885,8 @@ RID RealismRT::_shadow_mask(bool p_local, const Ref<RenderSceneBuffersRD> &p_rb,
 	if (realism && realism->get_param("rt_denoise_skip", 0.0f) > 0.5f) {
 		pc.denoise_radius |= 0x100;
 	}
-	const int denoise_passes = CLAMP(int(realism ? realism->get_param("rt_denoise_passes", 3.0f) : 3.0f), 1, 3);
+	// The local-light ratio (many lights, 1 pick per traced pixel) needs the widest filter: rt_local_denoise_passes (3).
+	const int denoise_passes = p_local ? CLAMP(int(realism ? realism->get_param("rt_local_denoise_passes", 3.0f) : 3.0f), 1, 3) : CLAMP(int(realism ? realism->get_param("rt_denoise_passes", 3.0f) : 3.0f), 1, 3);
 	pc.trace_size[0] = (size.x + pc.trace_div - 1) / pc.trace_div;
 	pc.trace_size[1] = (size.y + pc.trace_div - 1) / pc.trace_div;
 	if (Realism *rs = Realism::get_singleton()) {

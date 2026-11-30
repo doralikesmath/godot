@@ -469,51 +469,59 @@ void main() {
 		vec3 world_pos = (frame.cam_to_world * vec4(view_pos, 1.0)).xyz;
 		vec3 n = normalize(mat3(frame.cam_to_world) * decode_normal_view(p));
 		vec3 origin = world_pos + n * (params.normal_bias * (1.0 + 0.02 * lin_depth));
-		uint rng = (uint(p.x) * 73856093u) ^ (uint(p.y) * 19349663u) ^ (params.frame_index * 83492791u);
-		uint spp = clamp(params.spp, 1u, 16u);
-		float vsum = 0.0;
-		float pen_sum = 0.0;
-		uint picks = 0u;
-		uint blocked = 0u;
-		for (uint s = 0u; s < spp; s++) {
-			// Weighted reservoir sampling over the shadowed lights (one pass, one pick).
-			float wsum = 0.0;
-			uint chosen = 0xFFFFFFFFu;
-			for (uint i = 0u; i < params.local_count; i++) {
+		// Total unshadowed weight of the shadowed lights (first pass), then spp picks by inverting the CDF with
+		// stratified blue-noise numbers (interleaved gradient noise, rotated per frame): neighbouring pixels pick
+		// different lights in proportion, which the a-trous passes average far better than independent picks.
+		float wsum = 0.0;
+		for (uint i = 0u; i < params.local_count; i++) {
+			if ((local_lights.data[i].flags & 4u) != 0u && local_lights.data[i].shadow_opacity > 0.001) {
+				wsum += max(dot(local_light_unshadowed(i, world_pos, n), vec3(0.2126, 0.7152, 0.0722)), 0.0);
+			}
+		}
+		if (wsum > 0.0) {
+			uint spp = clamp(params.spp, 1u, 16u);
+			float fi = float(params.frame_index);
+			float u0 = ign(vec2(p) + 5.588238 * fi);
+			uint rng = (uint(p.x) * 73856093u) ^ (uint(p.y) * 19349663u) ^ (params.frame_index * 83492791u);
+			float vsum = 0.0;
+			float pen_sum = 0.0;
+			uint blocked = 0u;
+			uint k = 0u;
+			float target = (u0 + 0.0) / float(spp) * wsum;
+			float cdf = 0.0;
+			// One pass over the lights serves every pick: the targets are increasing.
+			for (uint i = 0u; i < params.local_count && k < spp; i++) {
 				if ((local_lights.data[i].flags & 4u) == 0u || local_lights.data[i].shadow_opacity <= 0.001) {
 					continue;
 				}
-				float w = dot(local_light_unshadowed(i, world_pos, n), vec3(0.2126, 0.7152, 0.0722));
+				float w = max(dot(local_light_unshadowed(i, world_pos, n), vec3(0.2126, 0.7152, 0.0722)), 0.0);
 				if (w <= 0.0) {
 					continue;
 				}
-				wsum += w;
-				if (local_rand(rng) * wsum <= w) {
-					chosen = i;
+				cdf += w;
+				while (k < spp && cdf >= target) {
+					float radius;
+					vec3 target_pt = local_light_point(i, world_pos, rng, radius);
+					float t;
+					float v = local_visibility(origin, target_pt, t);
+					vsum += mix(1.0, v, local_lights.data[i].shadow_opacity);
+					if (v < 0.5) {
+						// Penumbra on the receiver ~ blocker distance x emitter size / (blocker -> emitter distance).
+						float D = distance(origin, target_pt);
+						pen_sum += t * 2.0 * radius / max(D - t, 0.01);
+						blocked++;
+					}
+					k++;
+					target = (u0 + float(k)) / float(spp) * wsum;
 				}
 			}
-			if (chosen == 0xFFFFFFFFu) {
-				break; // no shadowed light reaches this pixel: R = 1
+			if (k > 0u) {
+				vis = vsum / float(k);
 			}
-			float radius;
-			vec3 target = local_light_point(chosen, world_pos, rng, radius);
-			float t;
-			float v = local_visibility(origin, target, t);
-			vsum += mix(1.0, v, local_lights.data[chosen].shadow_opacity);
-			picks++;
-			if (v < 0.5) {
-				// Penumbra on the receiver ~ blocker distance x emitter size / (blocker -> emitter distance).
-				float D = distance(origin, target);
-				pen_sum += t * 2.0 * radius / max(D - t, 0.01);
-				blocked++;
+			if (blocked > 0u) {
+				// Stochastic light selection is noisy even under hard shadows: at least local_pen_floor_px of filtering.
+				pen_px = max((pen_sum / float(blocked)) / pixel_footprint(lin_depth), params.local_pen_floor_px);
 			}
-		}
-		if (picks > 0u) {
-			vis = vsum / float(picks);
-		}
-		if (blocked > 0u) {
-			// Stochastic light selection is noisy even under hard shadows: at least local_pen_floor_px of filtering.
-			pen_px = max((pen_sum / float(blocked)) / pixel_footprint(lin_depth), params.local_pen_floor_px);
 		}
 	}
 	imageStore(out_visibility, tp, vec4(vis, sky ? 0.0 : lin_depth, pen_px, 1.0));
