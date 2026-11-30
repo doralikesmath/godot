@@ -1207,7 +1207,7 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 	params.realism_sun[2] = p_settings.realism_max_distance;
 	params.realism_sun[3] = 0.0f;
 	params.realism_gi[0] = realism_fog_ray_query && p_settings.realism_ddgi_params.is_valid() ? p_settings.realism_gi_weight : 0.0f;
-	params.realism_gi[1] = 0.0f;
+	params.realism_gi[1] = p_settings.realism_gi_phase;
 	params.realism_gi[2] = 0.0f;
 	params.realism_gi[3] = 0.0f;
 

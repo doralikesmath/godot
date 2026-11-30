@@ -195,7 +195,7 @@ layout(set = 0, binding = 15, std140) uniform Params {
 
 	vec4 realism_cam_origin; // Realism fork: xyz = camera position (world); w unused.
 	vec4 realism_sun; // Realism fork (rt_fog_shadows): x > 0.5 = trace the first shadowed directional light; y > 0.5 = rt_fog_occlusion; z = max ray length; w unused.
-	vec4 realism_gi; // Realism fork (rt_fog_gi): x = weight of the DDGI volume as the ambient light; yzw unused.
+	vec4 realism_gi; // Realism fork (rt_fog_gi): x = weight of the DDGI volume as the ambient light; y = phase-aware weight (rt_fog_gi_phase); zw unused.
 }
 params;
 
@@ -222,7 +222,10 @@ realism_fog_ddgi;
 // Mean incoming radiance at p_wp (the in-scattered radiance of an isotropic medium): the probes' irradiance texels
 // (E / pi) averaged over the 6 axis directions, trilinear over the 8 surrounding probes with Chebyshev visibility
 // (no surface normal, so no wrap or behind-plane weights). r_coverage: 1 inside the volume, 0 one cell outside.
-vec3 realism_fog_ddgi_radiance(vec3 p_wp, out float r_coverage) {
+// p_dir_w: the incoming direction to favour (world; the view ray for forward scattering) and p_aniso its weight
+// (|g| x rt_fog_gi_phase): the in-scattered radiance is approximated as mix(the mean over 6 axes (isotropic part),
+// the probe's cosine-lobe radiance around p_dir_w, p_aniso), as Godot does for the sky.
+vec3 realism_fog_ddgi_radiance(vec3 p_wp, vec3 p_dir_w, float p_aniso, out float r_coverage) {
 	vec3 spacing = ddgi.grid_spacing.xyz;
 	vec3 grid_max = ddgi.grid_origin.xyz + vec3(ddgi.grid_counts.xyz - 1) * spacing;
 	vec3 outside = max(max(ddgi.grid_origin.xyz - p_wp, p_wp - grid_max), vec3(0.0)) / spacing;
@@ -260,7 +263,12 @@ vec3 realism_fog_ddgi_radiance(vec3 p_wp, out float r_coverage) {
 		for (int a = 0; a < 6; a++) {
 			irr += textureLod(sampler2D(ddgi_irradiance_atlas, linear_sampler), ddgi_atlas_uv(index, axes[a], ddgi.atlas.y, ddgi.atlas_inv_size.xy), 0.0).rgb;
 		}
-		sum += irr * (w / 6.0);
+		irr /= 6.0;
+		if (p_aniso > 0.0) {
+			vec3 lobe = textureLod(sampler2D(ddgi_irradiance_atlas, linear_sampler), ddgi_atlas_uv(index, p_dir_w, ddgi.atlas.y, ddgi.atlas_inv_size.xy), 0.0).rgb;
+			irr = mix(irr, lobe, p_aniso);
+		}
+		sum += irr * w;
 		wsum += w;
 	}
 	return wsum > 0.0 ? sum / wsum * ddgi.bias.w : vec3(0.0);
@@ -585,7 +593,10 @@ void main() {
 		if (params.realism_gi.x > 0.0) {
 			// Inside the DDGI volume its light replaces the uniform ambient (as for surfaces in the scene shader).
 			float gi_coverage;
-			vec3 gi_light = realism_fog_ddgi_radiance(mat3(params.cam_rotation) * view_pos + params.realism_cam_origin.xyz, gi_coverage);
+			// Forward scattering (g > 0) favours light arriving along the view ray from beyond the froxel; back scattering
+			// light from behind the camera (the direction Godot's sky term uses: view ray x sign(g)).
+			vec3 gi_dir = mat3(params.cam_rotation) * (safe_normalize(view_pos) * sign(params.phase_g));
+			vec3 gi_light = realism_fog_ddgi_radiance(mat3(params.cam_rotation) * view_pos + params.realism_cam_origin.xyz, gi_dir, abs(params.phase_g) * params.realism_gi.y, gi_coverage);
 			ambient_term = mix(ambient_term, gi_light * params.realism_gi.x, gi_coverage);
 		}
 #endif

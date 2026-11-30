@@ -191,7 +191,7 @@ private:
 
 			float realism_cam_origin[4]; // Realism fork: camera position (world).
 			float realism_sun[4]; // Realism fork (rt_fog_shadows): trace flag, unused, max distance, unused.
-			float realism_gi[4]; // Realism fork (rt_fog_gi): x = weight of the DDGI volume as the fog's ambient light (0 = off).
+			float realism_gi[4]; // Realism fork (rt_fog_gi): x = weight of the DDGI volume as the fog's ambient light (0 = off); y = 1: phase-aware.
 		};
 
 		VolumetricFogProcessShaderRD process_shader;
@@ -391,6 +391,7 @@ public:
 		// rt_fog_gi: the DDGI volume (rt_gi) lights the fog (sky through openings + bounce light), replacing the ambient
 		// term inside the volume. Valid textures / UBO whenever the fog shader has ray queries (dummies when off).
 		float realism_gi_weight = 0.0f;
+		float realism_gi_phase = 1.0f; // rt_fog_gi_phase: 1 = the GI light is weighted by the fog's phase function (anisotropy).
 		RID realism_ddgi_irradiance;
 		RID realism_ddgi_distance;
 		RID realism_ddgi_probe_data;

@@ -1401,6 +1401,9 @@ void RenderForwardClustered::_update_volumetric_fog(Ref<RenderSceneBuffersRD> p_
 			RendererRD::Fog::get_singleton()->realism_fog_gi_ubo_size = sizeof(RendererRD::RealismGI::ParamsUBO);
 			if (gi_w > 0.0f && realism_gi != nullptr && realism_gi->is_ready() && _realism_rt_gi_enabled()) {
 				settings.realism_gi_weight = gi_w;
+				// rt_fog_gi_phase (1, default): the GI light reaches the eye through the fog's phase function, like
+				// Godot's own sky term: mix(mean over directions, the light arriving along the view ray, |g|).
+				settings.realism_gi_phase = rs ? CLAMP(rs->get_param("rt_fog_gi_phase", 1.0f), 0.0f, 1.0f) : 1.0f;
 				settings.realism_ddgi_irradiance = realism_gi->get_irradiance_atlas();
 				settings.realism_ddgi_distance = realism_gi->get_distance_atlas();
 				settings.realism_ddgi_probe_data = realism_gi->get_probe_data();
