@@ -338,6 +338,7 @@ public:
 	struct RealismGILight {
 		RID light; // The Light base (parameters).
 		Transform3D transform;
+		RID instance; // The renderer's light instance (rt_local_light_cull maps it to the frame's light buffers).
 	};
 	virtual void realism_set_gi_lights(const LocalVector<RealismGILight> &p_lights) {}
 	// Realism fork (rt_local_shadows): true when the renderer traces positional lights' shadows in every pass this

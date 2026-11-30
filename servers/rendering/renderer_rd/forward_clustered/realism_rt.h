@@ -56,6 +56,7 @@ private:
 		MODE_TEMPORAL,
 		MODE_DENOISE,
 		MODE_TRACE_LOCAL, // rt_local_stochastic: many-light shadow ratio
+		MODE_LIGHT_MASK, // rt_local_light_cull: per-tile kept lights + the Forward+ light mask
 		MODE_MAX
 	};
 
@@ -80,8 +81,16 @@ private:
 		uint32_t local_count; // MODE_TRACE_LOCAL: lights in local_lights_buffer
 		float local_near; // rt_local_near
 		float local_pen_floor_px; // rt_local_denoise_px
-		float local_pad;
+		uint32_t local_flags; // bit 0: light cull; bit 1: reset the tile masks; bit 2: MODE_DENOISE multiplies by k
+
+		int32_t tiles[2]; // CULL_TILE px tiles of the internal resolution
+		uint32_t ring; // discovery slot of this frame
+		float explore; // rt_local_explore
 	};
+	// rt_local_light_cull (many-light shadows v2): mirrors realism_rt_shadows.glsl.
+	static constexpr int CULL_TILE = 16;
+	static constexpr uint32_t CULL_WORDS = 8;
+	static constexpr uint32_t CULL_RING = 8;
 
 	struct FrameUBO {
 		float inv_projection[16];
@@ -157,6 +166,20 @@ private:
 	RID local_lights_buffer; // rt_local_stochastic: LocalLight records (set_local_lights)
 	uint32_t local_lights_capacity = 0;
 	uint32_t local_light_count = 0;
+	// rt_local_light_cull: per-tile kept-light masks + discovery ring (GPU only), the Forward+ light mask, and each local
+	// light's slot in the frame's omni / spot / area buffers.
+	RID light_cull_buffer;
+	RID forward_mask_buffer;
+	RID light_map_buffer;
+	uint32_t light_map_capacity = 0;
+	Size2i cull_tiles;
+	uint32_t cull_ring = 0;
+	bool cull_reset = true;
+	bool cull_active = false; // The forward mask was written this frame.
+	uint64_t cull_lights_hash = 0;
+	bool cull_have_map = false;
+	uint64_t mask_last_frame[2] = { UINT64_MAX, UINT64_MAX }; // Sun / local: frame_counter of the last mask (a gap = stale history).
+	Transform3D cull_prev_cam;
 	RID _shadow_mask(bool p_local, const Ref<RenderSceneBuffersRD> &p_rb, RID p_depth, RID p_normal_roughness, uint32_t p_directional_light_count, const Projection &p_projection, const Transform3D &p_cam_transform, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform);
 
 	HashMap<uint64_t, MaskedGeometry> masked_geometry; // Key: surface vertex/index buffer hash.
@@ -213,7 +236,13 @@ public:
 
 	// rt_local_stochastic (many-light shadows): the scene's local lights for MODE_TRACE_LOCAL, p_count records of
 	// p_stride bytes (RealismGI::LocalLight, 96 bytes), uploaded each frame.
-	void set_local_lights(const void *p_data, uint32_t p_count, uint32_t p_stride);
+	// p_forward_map (optional, p_count entries): each light's (type << 16) | index in the frame's Forward+ omni (0) /
+	// spot (1) / area (2) buffer, 0xFFFFFFFF if it isn't in them; needed for rt_local_light_cull.
+	// p_identity: a hash of which lights are in the list, in which order (a change resets the tile masks).
+	void set_local_lights(const void *p_data, uint32_t p_count, uint32_t p_stride, const uint32_t *p_forward_map = nullptr, uint64_t p_identity = 0);
+	// rt_local_light_cull: the Forward+ per-tile light mask written by this frame's render_local_shadows (set 1 binding
+	// 49 of the scene shader), or RID() when no mask was written.
+	RID get_forward_light_mask() const { return cull_active ? forward_mask_buffer : RID(); }
 	// Traces, accumulates and denoises the shadowed / unshadowed ratio of the local lighting (r) at internal
 	// resolution; RID() when unavailable or no light was set. Call after render_sun_shadows (it builds the TLAS).
 	RID render_local_shadows(const Ref<RenderSceneBuffersRD> &p_rb, RID p_depth, RID p_normal_roughness, const Projection &p_projection, const Transform3D &p_cam_transform, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform);

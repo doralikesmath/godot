@@ -3751,6 +3751,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 				RendererSceneRender::RealismGILight gl;
 				gl.light = ins->base;
 				gl.transform = ins->transform;
+				gl.instance = static_cast<InstanceLightData *>(ins->base_data)->instance;
 				gi_lights.push_back(gl);
 			}
 		}

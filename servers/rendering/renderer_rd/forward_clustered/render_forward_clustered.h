@@ -810,7 +810,10 @@ protected:
 	LocalVector<RendererRD::RealismGI::LocalLight> realism_gi_local; // ... in the GI pass's layout, this frame
 	LocalVector<RendererRD::RealismGI::LocalLight> realism_local_direct; // rt_local_stochastic: direct energies, this frame
 	RID realism_rt_local_mask; // rt_local_stochastic: shadowed / unshadowed local-lighting ratio (r), this frame
-	void _realism_build_local_lights(const RenderDataRD *p_render_data, bool p_for_gi, LocalVector<RendererRD::RealismGI::LocalLight> &r_out);
+	LocalVector<uint32_t> realism_local_map; // rt_local_light_cull: each record's slot in the frame's light buffers
+	// r_map (optional): per record, (type << 16) | index in the frame's omni (0) / spot (1) / area (2) light buffer, or
+	// 0xFFFFFFFF; r_identity: a hash of which lights the records are, in order.
+	void _realism_build_local_lights(const RenderDataRD *p_render_data, bool p_for_gi, LocalVector<RendererRD::RealismGI::LocalLight> &r_out, LocalVector<uint32_t> *r_map = nullptr, uint64_t *r_identity = nullptr);
 	RID realism_rt_mask; // Valid only between the RT pass and the end of this frame's opaque pass.
 	bool _realism_rt_shadows_active(bool p_is_reflection_probe, const Ref<RenderSceneBuffersRD> &p_rb);
 	// Realism fork: ray-traced dynamic diffuse GI (rt_gi), a DDGI probe volume on the same TLAS.
@@ -837,6 +840,7 @@ protected:
 	RID realism_dummy_blas;
 	RID realism_dummy_tlas;
 	RID realism_dummy_ssbo; // Stand-in for the GI record / triangle-normal buffers before they exist.
+	RID realism_zero_ssbo; // Stand-in for the many-light tile mask (header 0 = no culling).
 	uint64_t realism_dummy_tlas_binds = 0; // Uniform sets built with the dummy (no scene TLAS yet).
 	RID _realism_tlas_binding();
 

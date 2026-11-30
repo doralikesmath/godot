@@ -2950,6 +2950,21 @@ void fragment_shader(in SceneData scene_data) {
 	}
 
 #ifndef USE_VERTEX_LIGHTING
+#if defined(REALISM_LOCAL_MASK) && !defined(MODE_RENDER_SDF)
+	// Realism fork (rt_local_light_cull): this tile's light mask (the shadowed lights found blocked over the whole tile
+	// are skipped; the many-light ratio carries the light of every visible one).
+	uint realism_cull_base = 0u;
+	if (bool(scene_data.flags & SCENE_DATA_FLAGS_REALISM_RT_LOCAL_STOCH)) {
+		uint realism_tiles_x = realism_light_mask.data[0];
+		if (realism_tiles_x != 0u) {
+			uvec2 realism_tile = uvec2(gl_FragCoord.xy) >> 4u;
+			realism_cull_base = 4u + (realism_tile.y * realism_tiles_x + realism_tile.x) * 3u * realism_light_mask.data[1];
+		}
+	}
+#define REALISM_CULL_MASK(m_type, m_word) if (realism_cull_base != 0u && (m_word) < realism_light_mask.data[1]) { mask &= realism_light_mask.data[realism_cull_base + (m_type) * realism_light_mask.data[1] + (m_word)]; }
+#else
+#define REALISM_CULL_MASK(m_type, m_word)
+#endif
 	{ //omni lights
 
 		uint cluster_omni_offset = cluster_offset;
@@ -2967,6 +2982,7 @@ void fragment_shader(in SceneData scene_data) {
 		for (uint i = item_from; i < item_to; i++) {
 			uint mask = cluster_buffer.data[cluster_omni_offset + i];
 			mask &= cluster_get_range_clip_mask(i, item_min, item_max);
+			REALISM_CULL_MASK(0u, i)
 
 			uint merged_mask = subgroupBroadcastFirst(subgroupOr(mask));
 			while (merged_mask != 0) {
@@ -3028,6 +3044,7 @@ void fragment_shader(in SceneData scene_data) {
 		for (uint i = item_from; i < item_to; i++) {
 			uint mask = cluster_buffer.data[cluster_spot_offset + i];
 			mask &= cluster_get_range_clip_mask(i, item_min, item_max);
+			REALISM_CULL_MASK(1u, i)
 
 			uint merged_mask = subgroupBroadcastFirst(subgroupOr(mask));
 			while (merged_mask != 0) {
@@ -3089,6 +3106,7 @@ void fragment_shader(in SceneData scene_data) {
 		for (uint i = item_from; i < item_to; i++) {
 			uint mask = cluster_buffer.data[cluster_area_offset + i];
 			mask &= cluster_get_range_clip_mask(i, item_min, item_max);
+			REALISM_CULL_MASK(2u, i)
 
 			uint merged_mask = subgroupBroadcastFirst(subgroupOr(mask));
 			while (merged_mask != 0) {

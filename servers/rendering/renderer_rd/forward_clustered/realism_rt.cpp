@@ -45,6 +45,7 @@ bool RealismRT::is_supported() {
 	modes.push_back("\n#define MODE_TEMPORAL\n");
 	modes.push_back("\n#define MODE_DENOISE\n");
 	modes.push_back("\n#define MODE_TRACE_LOCAL\n");
+	modes.push_back("\n#define MODE_LIGHT_MASK\n");
 	shader.initialize(modes);
 	shader_version = shader.version_create();
 	for (int i = 0; i < MODE_MAX; i++) {
@@ -88,7 +89,7 @@ RealismRT::~RealismRT() {
 	if (probe_buffer.is_valid()) {
 		rd->free_rid(probe_buffer);
 	}
-	for (RID b : { masked_idx_buffer, masked_uv_buffer, masked_record_buffer, local_lights_buffer }) {
+	for (RID b : { masked_idx_buffer, masked_uv_buffer, masked_record_buffer, local_lights_buffer, light_cull_buffer, forward_mask_buffer, light_map_buffer }) {
 		if (b.is_valid()) {
 			rd->free_rid(b);
 		}
@@ -802,7 +803,7 @@ void RealismRT::_ensure_buffers(const Ref<RenderSceneBuffersRD> &p_rb, bool p_lo
 	}
 }
 
-void RealismRT::set_local_lights(const void *p_data, uint32_t p_count, uint32_t p_stride) {
+void RealismRT::set_local_lights(const void *p_data, uint32_t p_count, uint32_t p_stride, const uint32_t *p_forward_map, uint64_t p_identity) {
 	RD *rd = RD::get_singleton();
 	local_light_count = p_count;
 	if (p_count == 0 || p_data == nullptr) {
@@ -817,6 +818,24 @@ void RealismRT::set_local_lights(const void *p_data, uint32_t p_count, uint32_t 
 		local_lights_buffer = rd->storage_buffer_create(local_lights_capacity * p_stride);
 	}
 	rd->buffer_update(local_lights_buffer, 0, p_count * p_stride, p_data);
+	// rt_local_light_cull: the tile masks index this list, so another list (lights added, removed, shown, hidden)
+	// starts them over.
+	const uint64_t ident = _fnv64(p_identity ^ 0x9e3779b97f4a7c15ull, &p_count, sizeof(p_count));
+	if (ident != cull_lights_hash) {
+		cull_lights_hash = ident;
+		cull_reset = true;
+	}
+	cull_have_map = p_forward_map != nullptr;
+	if (cull_have_map) {
+		if (light_map_buffer.is_null() || p_count > light_map_capacity) {
+			if (light_map_buffer.is_valid()) {
+				rd->free_rid(light_map_buffer);
+			}
+			light_map_capacity = MAX(Math::next_power_of_2(p_count), 16u);
+			light_map_buffer = rd->storage_buffer_create(light_map_capacity * sizeof(uint32_t));
+		}
+		rd->buffer_update(light_map_buffer, 0, p_count * sizeof(uint32_t), p_forward_map);
+	}
 }
 
 RID RealismRT::render_sun_shadows(const Ref<RenderSceneBuffersRD> &p_rb, RID p_depth, RID p_normal_roughness, uint32_t p_directional_light_count, const Projection &p_projection, const Transform3D &p_cam_transform, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform) {
@@ -870,6 +889,44 @@ RID RealismRT::_shadow_mask(bool p_local, const Ref<RenderSceneBuffersRD> &p_rb,
 		pc.local_pen_floor_px = realism ? realism->get_param("rt_local_denoise_px", 6.0f) : 6.0f;
 		pc.normal_bias = realism ? realism->get_param("rt_local_normal_bias", 0.01f) : 0.01f;
 	}
+	// rt_local_light_cull (v2, default on): per 16 px tile, the shadowed lights that the picks found blocked there (and
+	// never visible over the last CULL_RING frames) are dropped from the tile, and the Forward+ opaque pass skips them.
+	bool cull = false;
+	if (p_local) {
+		RD *rdl = RD::get_singleton();
+		cull = cull_have_map && light_map_buffer.is_valid() && (realism ? realism->get_param("rt_local_light_cull", 1.0f) : 1.0f) > 0.5f;
+		const Size2i tiles((size.x + CULL_TILE - 1) / CULL_TILE, (size.y + CULL_TILE - 1) / CULL_TILE);
+		if (light_cull_buffer.is_null() || tiles != cull_tiles) {
+			for (RID *b : { &light_cull_buffer, &forward_mask_buffer }) {
+				if (b->is_valid()) {
+					rdl->free_rid(*b);
+				}
+			}
+			const uint32_t nt = uint32_t(tiles.x * tiles.y);
+			light_cull_buffer = rdl->storage_buffer_create(nt * CULL_WORDS * (1 + 2 * CULL_RING) * sizeof(uint32_t));
+			forward_mask_buffer = rdl->storage_buffer_create((4 + nt * 3 * CULL_WORDS) * sizeof(uint32_t));
+			cull_tiles = tiles;
+			cull_reset = true;
+		}
+		// Screen-space masks: a camera cut (rt_local_cull_reset_m metres or rt_local_cull_reset_deg degrees in a frame)
+		// starts them over.
+		const float cut_m = realism ? realism->get_param("rt_local_cull_reset_m", 0.5f) : 0.5f;
+		const float cut_deg = realism ? realism->get_param("rt_local_cull_reset_deg", 15.0f) : 15.0f;
+		const Vector3 f0 = -cull_prev_cam.basis.get_column(2).normalized();
+		const Vector3 f1 = -p_cam_transform.basis.get_column(2).normalized();
+		if (cull_prev_cam.origin.distance_to(p_cam_transform.origin) > cut_m || f0.dot(f1) < Math::cos(Math::deg_to_rad(cut_deg))) {
+			cull_reset = true;
+		}
+		cull_prev_cam = p_cam_transform;
+		if (!cull) {
+			cull_reset = true;
+		}
+		pc.local_flags = (cull ? 1u : 0u) | (cull_reset ? 2u : 0u);
+		pc.tiles[0] = tiles.x;
+		pc.tiles[1] = tiles.y;
+		pc.ring = cull_ring;
+		pc.explore = CLAMP(realism ? realism->get_param("rt_local_explore", 0.15f) : 0.15f, 0.0f, 1.0f);
+	}
 	pc.directional_light_count = p_directional_light_count;
 	pc.fallback_tan_half = Math::tan(Math::deg_to_rad(realism ? realism->get_param("rt_sun_angle_deg", 0.6f) : 0.6f) * 0.5f);
 	pc.denoise_scale = CLAMP(realism ? realism->get_param("rt_denoise_scale", 1.0f) : 1.0f, 0.0f, 16.0f);
@@ -906,6 +963,14 @@ RID RealismRT::_shadow_mask(bool p_local, const Ref<RenderSceneBuffersRD> &p_rb,
 	RID noisy = p_rb->get_texture(RB_SCOPE_REALISM_RT, StringName(px + "noisy"));
 	RID hist_prev = p_rb->get_texture(RB_SCOPE_REALISM_RT, StringName(px + ((frame_counter & 1) ? "history_a" : "history_b")));
 	RID hist_cur = p_rb->get_texture(RB_SCOPE_REALISM_RT, StringName(px + ((frame_counter & 1) ? "history_b" : "history_a")));
+	{
+		// A mask skipped for a frame or more (e.g. the sun's at night) restarts from an empty history.
+		uint64_t &last = mask_last_frame[p_local ? 1 : 0];
+		if (last != UINT64_MAX && frame_counter > last + 1) {
+			rd->texture_clear(hist_prev, Color(0, 0, 0, 0), 0, 1, 0, 1);
+		}
+		last = frame_counter;
+	}
 	RID den_a = p_rb->get_texture(RB_SCOPE_REALISM_RT, StringName(px + "denoise_a"));
 	RID den_b = p_rb->get_texture(RB_SCOPE_REALISM_RT, StringName(px + "denoise_b"));
 	const Mode trace_mode = p_local ? MODE_TRACE_LOCAL : MODE_TRACE;
@@ -924,6 +989,23 @@ RID RealismRT::_shadow_mask(bool p_local, const Ref<RenderSceneBuffersRD> &p_rb,
 	RENDER_TIMESTAMP(p_local ? "Realism RT Local Trace" : "Realism RT Shadows Trace");
 	RD::ComputeListID cl = rd->compute_list_begin();
 
+	// 0. rt_local_light_cull: this frame's kept lights per tile and the Forward+ light mask.
+	cull_active = false;
+	if (p_local && cull) {
+		RID sh = shader.version_get_shader(shader_version, MODE_LIGHT_MASK);
+		RD::Uniform u_cull(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, light_cull_buffer);
+		RD::Uniform u_fwd(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, forward_mask_buffer);
+		RD::Uniform u_lights(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, local_lights_buffer);
+		RD::Uniform u_map(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, light_map_buffer);
+		rd->compute_list_bind_compute_pipeline(cl, pipelines[MODE_LIGHT_MASK]);
+		rd->compute_list_bind_uniform_set(cl, set0(MODE_LIGHT_MASK), 0);
+		rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_cull, u_fwd, u_lights, u_map), 1);
+		rd->compute_list_set_push_constant(cl, &pc, sizeof(PushConstant));
+		rd->compute_list_dispatch_threads(cl, pc.tiles[0], pc.tiles[1], 1);
+		rd->compute_list_add_barrier(cl);
+		cull_active = true;
+	}
+
 	// 1. Trace.
 	{
 		RID sh = shader.version_get_shader(shader_version, trace_mode);
@@ -939,7 +1021,8 @@ RID RealismRT::_shadow_mask(bool p_local, const Ref<RenderSceneBuffersRD> &p_rb,
 		RD::Uniform u_probe(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, probe_buffer);
 		if (p_local) {
 			RD::Uniform u_lights(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, local_lights_buffer);
-			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_out, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_probe, u_lights), 1);
+			RD::Uniform u_cull(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, light_cull_buffer);
+			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_out, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_probe, u_lights, u_cull), 1);
 		} else {
 			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_out, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_probe), 1);
 		}
@@ -976,11 +1059,15 @@ RID RealismRT::_shadow_mask(bool p_local, const Ref<RenderSceneBuffersRD> &p_rb,
 		RID dst[3] = { den_a, den_b, den_a };
 		rd->compute_list_bind_compute_pipeline(cl, pipelines[MODE_DENOISE]);
 		rd->compute_list_bind_uniform_set(cl, set0(MODE_DENOISE), 0);
+		const uint32_t base_flags = pc.local_flags & ~4u;
 		for (int i = 0; i < denoise_passes; i++) {
 			RD::Uniform u_in(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, src[i] }));
 			RD::Uniform u_out(RD::UNIFORM_TYPE_IMAGE, 1, dst[i]);
+			RD::Uniform u_trace(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ nearest, noisy }));
 			pc.step_size = steps[i];
-			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_in, u_out), 1);
+			// The local ratio's last pass: R_all x k (the kept lights' ratio, rt_local_light_cull).
+			pc.local_flags = base_flags | ((p_local && cull && i == denoise_passes - 1) ? 4u : 0u);
+			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_in, u_out, u_trace), 1);
 			rd->compute_list_set_push_constant(cl, &pc, sizeof(PushConstant));
 			rd->compute_list_dispatch_threads(cl, size.x, size.y, 1);
 			rd->compute_list_add_barrier(cl);
@@ -988,6 +1075,10 @@ RID RealismRT::_shadow_mask(bool p_local, const Ref<RenderSceneBuffersRD> &p_rb,
 		}
 	}
 	rd->compute_list_end();
+	if (p_local && cull) {
+		cull_ring = (cull_ring + 1) % CULL_RING;
+		cull_reset = false;
+	}
 
 	// Debug blocker probe: read back the probed pixel's first shadow ray (stalls; only when asked).
 	if (!p_local && pc.probe[0] >= 0 && pc.probe[1] >= 0) {

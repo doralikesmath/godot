@@ -129,6 +129,11 @@ private:
 
 		ForwardID forward_id = -1;
 
+		// Realism fork (rt_local_light_cull): this instance's index in the omni / spot / area buffer of the
+		// update_light_buffers() call numbered realism_buffer_serial.
+		uint32_t realism_buffer_index = 0;
+		uint64_t realism_buffer_serial = 0;
+
 		LightInstance() {}
 	};
 
@@ -185,6 +190,7 @@ private:
 	LightData *spot_lights = nullptr;
 	LightData *area_lights = nullptr;
 	LightInstanceDepthSort *omni_light_sort = nullptr;
+	uint64_t realism_light_buffer_serial = 0; // Realism fork: update_light_buffers() calls so far.
 	LightInstanceDepthSort *spot_light_sort = nullptr;
 	LightInstanceDepthSort *area_light_sort = nullptr;
 	RID omni_light_buffer;
@@ -675,6 +681,17 @@ public:
 	_FORCE_INLINE_ void light_instance_set_cull_mask(RID p_light_instance, uint32_t p_cull_mask) {
 		LightInstance *li = light_instance_owner.get_or_null(p_light_instance);
 		li->cull_mask = p_cull_mask;
+	}
+
+	// Realism fork (rt_local_light_cull): the light instance's index in the light buffer of its type (omni, spot or
+	// area) written by the latest update_light_buffers() call; false if that call left it out.
+	bool light_instance_get_realism_buffer_index(RID p_light_instance, uint32_t &r_index) {
+		const LightInstance *li = light_instance_owner.get_or_null(p_light_instance);
+		if (li == nullptr || li->realism_buffer_serial != realism_light_buffer_serial || realism_light_buffer_serial == 0) {
+			return false;
+		}
+		r_index = li->realism_buffer_index;
+		return true;
 	}
 
 	_FORCE_INLINE_ uint32_t light_instance_get_cull_mask(RID p_light_instance) {

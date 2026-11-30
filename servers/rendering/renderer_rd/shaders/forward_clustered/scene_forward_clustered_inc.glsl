@@ -515,6 +515,12 @@ layout(set = 1, binding = 47) uniform texture2D realism_rt_gather;
 // rt_local_stochastic: shadowed / unshadowed ratio of the local lighting (r), opaque passes; white when off.
 layout(set = 1, binding = 48) uniform texture2D realism_rt_local_mask;
 #define REALISM_LOCAL_MASK
+// rt_local_light_cull: per 16 px tile, the omni / spot / area lights (8 words each, buffer indices < 256) the opaque
+// pass evaluates; data[0] = tiles per row (0 = no culling), data[1] = words per light type, tiles from data[4].
+layout(set = 1, binding = 49, std430) restrict readonly buffer RealismLightMask {
+	uint data[];
+}
+realism_light_mask;
 
 #endif
 

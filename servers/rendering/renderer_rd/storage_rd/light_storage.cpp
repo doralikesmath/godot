@@ -962,6 +962,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 	}
 
 	bool using_forward_ids = forward_id_storage->uses_forward_ids();
+	realism_light_buffer_serial++;
 
 	for (uint32_t i = 0; i < (omni_light_count + spot_light_count + area_light_count); i++) {
 		uint32_t index;
@@ -998,6 +999,8 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 			ForwardIDType forward_id_type = _light_type_to_forward_id_type(light_instance->light_type);
 			forward_id_storage->map_forward_id(forward_id_type, light_instance->forward_id, index, light_instance->last_pass);
 		}
+		light_instance->realism_buffer_index = index;
+		light_instance->realism_buffer_serial = realism_light_buffer_serial;
 
 		LightData &light_data = *light_data_ptr;
 		Transform3D light_transform = light_instance->transform;
