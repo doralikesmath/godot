@@ -20,6 +20,8 @@
 #define SCENE_DATA_FLAGS_REALISM_ENGINE_FIXES (1 << 14) // Realism fork: stock shader bug fixes (engine_fixes param)
 #define SCENE_DATA_FLAGS_REALISM_RT_LOCAL_SHADOWS (1 << 16) // Realism fork: omni / spot / area shadows by ray query (rt_local_shadows)
 #define SCENE_DATA_FLAGS_REALISM_RT_GATHER (1 << 15) // Realism fork: RT final gather replaces the DDGI ambient (ddgi_gather)
+#define SCENE_DATA_FLAGS_REALISM_RT_LOCAL_STOCH (1 << 17) // Realism fork: shadowed local lights x the many-light ratio mask (rt_local_stochastic, opaque pass)
+#define SCENE_DATA_FLAGS_REALISM_RT_LOCAL_STOCH_ALPHA (1 << 18) // Realism fork: rt_local_stochastic in other passes: shadowed local lights unshadowed (their maps aren't drawn)
 
 struct SceneData {
 	mat4 projection_matrix;

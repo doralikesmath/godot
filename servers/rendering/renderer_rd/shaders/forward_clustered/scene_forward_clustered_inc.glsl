@@ -512,6 +512,9 @@ layout(set = 1, binding = 43) uniform texture2D realism_rt_reflection;
 layout(set = 1, binding = 44) uniform texture2D realism_rt_ao;
 // Realism fork: RT final gather (ddgi_gather): rgb = irradiance / pi, a = weight; black when off.
 layout(set = 1, binding = 47) uniform texture2D realism_rt_gather;
+// rt_local_stochastic: shadowed / unshadowed ratio of the local lighting (r), opaque passes; white when off.
+layout(set = 1, binding = 48) uniform texture2D realism_rt_local_mask;
+#define REALISM_LOCAL_MASK
 
 #endif
 

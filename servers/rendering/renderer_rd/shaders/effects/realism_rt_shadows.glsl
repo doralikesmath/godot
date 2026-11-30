@@ -17,10 +17,19 @@
 //   MODE_DENOISE   edge-aware a-trous step (depth + normal weights) whose spatial extent follows the
 //                  penumbra (Gaussian with sigma = penumbra px): sharp contact shadows and thin light
 //                  streaks stay sharp, wide penumbras are smoothed; run with step 1, 2, 4
+//   MODE_TRACE_LOCAL  many-light shadows (rt_local_stochastic, MegaLights-style; Heitz et al. 2018 ratio estimator):
+//                  per traced pixel, rt_local_spp shadowed local lights are picked with probability proportional to
+//                  their unshadowed Lambert contribution w_i (reservoir sampling over the scene's light list) and each
+//                  gets one shadow ray toward a jittered point on the light. The mean visibility of the picks is an
+//                  unbiased estimate of R = sum(w_i V_i) / sum(w_i), the shadowed / unshadowed ratio of the pixel's
+//                  local lighting; the same temporal + a-trous passes denoise it, and the Forward+ shader multiplies
+//                  every shadowed local light by R instead of sampling its shadow map. Cost: one ALU loop over the
+//                  lights and rt_local_spp rays per traced pixel, whatever the number of shadowed lights.
 // Texel layout of every intermediate (rgba16f): r visibility, g linear depth (0 = sky),
 // b penumbra width in pixels (0 = no blocker seen), a history length in frames.
 
-#ifdef MODE_TRACE
+#if defined(MODE_TRACE) || defined(MODE_TRACE_LOCAL)
+#define TRACE_ANY
 #extension GL_EXT_ray_query : require
 #extension GL_EXT_nonuniform_qualifier : enable
 #endif
@@ -98,10 +107,15 @@ layout(push_constant, std430) uniform Params {
 	int denoise_radius; // bits 0-7: a-trous kernel radius, 2 = 5x5 B3 spline (default), 1 = 3x3 (rt_denoise_taps 9);
 	// bit 8: skip uniform pixels (rt_denoise_skip): converged, fully lit or fully shadowed with the 4 cross
 	// neighbours at this step the same, so the weighted mean would be (almost) the centre value.
+
+	uint local_count; // MODE_TRACE_LOCAL: lights in the list
+	float local_near; // rt_local_near: shadow rays stop this far short of the light (a shadow map's near plane)
+	float local_pen_floor_px; // rt_local_denoise_px: minimum filter width where a blocker was seen
+	float local_pad;
 }
 params;
 
-#ifdef MODE_TRACE
+#ifdef TRACE_ANY
 layout(set = 1, binding = 0) uniform accelerationStructureEXT tlas;
 layout(rgba16f, set = 1, binding = 1) uniform restrict writeonly image2D out_visibility;
 
@@ -146,6 +160,31 @@ layout(set = 1, binding = 7, std430) restrict writeonly buffer Probe {
 	uint valid;
 }
 probe;
+
+#ifdef MODE_TRACE_LOCAL
+// The renderer's local lights, world space (RealismRT::set_local_lights; the same record as the GI volume's
+// GILocalLight in realism_gi.glsl): colour = linear colour x energy in the clustered renderer's units.
+struct LocalLight {
+	vec3 position;
+	float inv_range;
+	vec3 color;
+	float attenuation;
+	vec3 direction; // emission axis
+	float cos_spot; // spot cone cosine (-2: not a spot)
+	vec3 area_a;
+	float spot_exp;
+	vec3 area_b;
+	uint flags; // bits 0-1: 0 omni, 1 spot, 2 area; bit 2: casts shadows
+	float size;
+	float shadow_opacity;
+	vec2 pad;
+};
+
+layout(set = 1, binding = 8, std430) restrict readonly buffer LocalLights {
+	LocalLight data[];
+}
+local_lights;
+#endif
 
 bool masked_hit_blocks(uint rec_i, uint prim, vec2 bary, bool front) {
 	MaskedRecord r = mask_rec.data[rec_i];
@@ -241,9 +280,103 @@ float ign(vec2 p) { // Interleaved gradient noise (Jimenez 2014): a blue-ish per
 	return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
 }
 
+#ifdef MODE_TRACE_LOCAL
+// Unshadowed Lambert irradiance factor of light p_i at p_pos / p_n (the clustered renderer's falloffs; as
+// local_light_unshadowed in realism_gi.glsl).
+vec3 local_light_unshadowed(uint p_i, vec3 p_pos, vec3 p_n) {
+	LocalLight l = local_lights.data[p_i];
+	vec3 rel = l.position - p_pos;
+	float d = length(rel);
+	if (d * l.inv_range >= 1.0 || d < 1e-4) {
+		return vec3(0.0);
+	}
+	vec3 L = rel / d;
+	float ndl = dot(p_n, L);
+	if (ndl <= 0.0) {
+		return vec3(0.0);
+	}
+	uint type = l.flags & 3u;
+	float emit = 1.0;
+	float dd = d;
+	if (type == 2u) {
+		emit = dot(-L, l.direction);
+		if (emit <= 0.0) {
+			return vec3(0.0);
+		}
+		dd = max(d, 0.5 * sqrt(length(l.area_a) * length(l.area_b)));
+	}
+	float nd = d * l.inv_range;
+	nd *= nd;
+	nd *= nd;
+	nd = max(1.0 - nd, 0.0);
+	float atten = nd * nd * pow(max(dd, 0.0001), -l.attenuation) * emit;
+	if (type == 1u) {
+		float scos = max(dot(-L, l.direction), l.cos_spot);
+		float rim = max(0.0001, (1.0 - scos) / (1.0 - l.cos_spot));
+		atten *= 1.0 - pow(rim, l.spot_exp);
+	}
+	return l.color * (atten * ndl);
+}
+
+float local_rand(inout uint p_state) {
+	p_state = p_state * 747796405u + 2891336453u;
+	uint w = ((p_state >> ((p_state >> 28u) + 4u)) ^ p_state) * 277803737u;
+	return float((w >> 22u) ^ w) * (1.0 / 4294967296.0);
+}
+
+// A point on light p_i for a shadow ray from p_pos: jittered over its sphere of radius light_size (omni / spot) or
+// over its rectangle (area). r_radius: the emitter's half size seen from p_pos (penumbra estimate).
+vec3 local_light_point(uint p_i, vec3 p_pos, inout uint p_rng, out float r_radius) {
+	LocalLight l = local_lights.data[p_i];
+	float u1 = local_rand(p_rng);
+	float u2 = local_rand(p_rng);
+	if ((l.flags & 3u) == 2u) {
+		r_radius = 0.5 * max(length(l.area_a), length(l.area_b));
+		return l.position + l.area_a * (u1 - 0.5) + l.area_b * (u2 - 0.5);
+	}
+	r_radius = max(l.size, 0.0);
+	if (l.size <= 0.0) {
+		return l.position;
+	}
+	vec3 L = normalize(l.position - p_pos);
+	vec3 t = normalize(abs(L.y) < 0.99 ? cross(L, vec3(0.0, 1.0, 0.0)) : cross(L, vec3(1.0, 0.0, 0.0)));
+	vec3 b = cross(L, t);
+	float r = sqrt(u1) * l.size;
+	float phi = 6.28318530718 * u2;
+	return l.position + (t * cos(phi) + b * sin(phi)) * r;
+}
+
+// 1 = the segment toward p_target is free (stopping rt_local_near short of it); r_t: the blocker's distance.
+float local_visibility(vec3 p_origin, vec3 p_target, out float r_t) {
+	vec3 d = p_target - p_origin;
+	float len = length(d);
+	float tmax = len - max(params.local_near, 0.01);
+	r_t = 0.0;
+	if (tmax <= 0.001) {
+		return 1.0;
+	}
+	rayQueryEXT rq;
+	rayQueryInitializeEXT(rq, tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0xFF, p_origin, 0.0005, d / len, tmax);
+	for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(rq); rq_guard++) {
+		if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+			uint rec_i = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+			if (rec_i == OPAQUE_INSTANCE_ID ||
+					masked_hit_blocks(rec_i, uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false)), rayQueryGetIntersectionBarycentricsEXT(rq, false), rayQueryGetIntersectionFrontFaceEXT(rq, false))) {
+				rayQueryConfirmIntersectionEXT(rq);
+			}
+		}
+	}
+	if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+		r_t = rayQueryGetIntersectionTEXT(rq, true);
+		return 0.0;
+	}
+	return 1.0;
+}
+#endif
+
 void main() {
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-#ifdef MODE_TRACE
+#ifdef TRACE_ANY
 	ivec2 tp = p; // trace texel
 	if (any(greaterThanEqual(tp, params.trace_size))) {
 		return;
@@ -324,6 +457,63 @@ void main() {
 			// an over-estimate when several blockers overlap), in pixels at this depth.
 			float d = hit_t / float(hits);
 			pen_px = max(d * 2.0 * tan_half / pixel_footprint(lin_depth), 1e-3);
+		}
+	}
+	imageStore(out_visibility, tp, vec4(vis, sky ? 0.0 : lin_depth, pen_px, 1.0));
+#endif
+
+#ifdef MODE_TRACE_LOCAL
+	float vis = 1.0;
+	float pen_px = 0.0;
+	if (!sky && params.local_count > 0u) {
+		vec3 world_pos = (frame.cam_to_world * vec4(view_pos, 1.0)).xyz;
+		vec3 n = normalize(mat3(frame.cam_to_world) * decode_normal_view(p));
+		vec3 origin = world_pos + n * (params.normal_bias * (1.0 + 0.02 * lin_depth));
+		uint rng = (uint(p.x) * 73856093u) ^ (uint(p.y) * 19349663u) ^ (params.frame_index * 83492791u);
+		uint spp = clamp(params.spp, 1u, 16u);
+		float vsum = 0.0;
+		float pen_sum = 0.0;
+		uint picks = 0u;
+		uint blocked = 0u;
+		for (uint s = 0u; s < spp; s++) {
+			// Weighted reservoir sampling over the shadowed lights (one pass, one pick).
+			float wsum = 0.0;
+			uint chosen = 0xFFFFFFFFu;
+			for (uint i = 0u; i < params.local_count; i++) {
+				if ((local_lights.data[i].flags & 4u) == 0u || local_lights.data[i].shadow_opacity <= 0.001) {
+					continue;
+				}
+				float w = dot(local_light_unshadowed(i, world_pos, n), vec3(0.2126, 0.7152, 0.0722));
+				if (w <= 0.0) {
+					continue;
+				}
+				wsum += w;
+				if (local_rand(rng) * wsum <= w) {
+					chosen = i;
+				}
+			}
+			if (chosen == 0xFFFFFFFFu) {
+				break; // no shadowed light reaches this pixel: R = 1
+			}
+			float radius;
+			vec3 target = local_light_point(chosen, world_pos, rng, radius);
+			float t;
+			float v = local_visibility(origin, target, t);
+			vsum += mix(1.0, v, local_lights.data[chosen].shadow_opacity);
+			picks++;
+			if (v < 0.5) {
+				// Penumbra on the receiver ~ blocker distance x emitter size / (blocker -> emitter distance).
+				float D = distance(origin, target);
+				pen_sum += t * 2.0 * radius / max(D - t, 0.01);
+				blocked++;
+			}
+		}
+		if (picks > 0u) {
+			vis = vsum / float(picks);
+		}
+		if (blocked > 0u) {
+			// Stochastic light selection is noisy even under hard shadows: at least local_pen_floor_px of filtering.
+			pen_px = max((pen_sum / float(blocked)) / pixel_footprint(lin_depth), params.local_pen_floor_px);
 		}
 	}
 	imageStore(out_visibility, tp, vec4(vis, sky ? 0.0 : lin_depth, pen_px, 1.0));

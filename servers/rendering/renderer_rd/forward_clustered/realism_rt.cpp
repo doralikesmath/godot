@@ -44,6 +44,7 @@ bool RealismRT::is_supported() {
 	modes.push_back("\n#define MODE_TRACE\n");
 	modes.push_back("\n#define MODE_TEMPORAL\n");
 	modes.push_back("\n#define MODE_DENOISE\n");
+	modes.push_back("\n#define MODE_TRACE_LOCAL\n");
 	shader.initialize(modes);
 	shader_version = shader.version_create();
 	for (int i = 0; i < MODE_MAX; i++) {
@@ -87,7 +88,7 @@ RealismRT::~RealismRT() {
 	if (probe_buffer.is_valid()) {
 		rd->free_rid(probe_buffer);
 	}
-	for (RID b : { masked_idx_buffer, masked_uv_buffer, masked_record_buffer }) {
+	for (RID b : { masked_idx_buffer, masked_uv_buffer, masked_record_buffer, local_lights_buffer }) {
 		if (b.is_valid()) {
 			rd->free_rid(b);
 		}
@@ -786,27 +787,57 @@ void RealismRT::_update_scene() {
 	}
 }
 
-void RealismRT::_ensure_buffers(const Ref<RenderSceneBuffersRD> &p_rb) {
-	if (p_rb->has_texture(RB_SCOPE_REALISM_RT, SNAME("noisy"))) {
+void RealismRT::_ensure_buffers(const Ref<RenderSceneBuffersRD> &p_rb, bool p_local) {
+	// The sun mask's textures, or the local-light ratio's ("l_" prefix, rt_local_stochastic), created on first use.
+	const String prefix = p_local ? "l_" : "";
+	if (p_rb->has_texture(RB_SCOPE_REALISM_RT, StringName(prefix + "noisy"))) {
 		return;
 	}
 	const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
 	const Size2i size = p_rb->get_internal_size();
 	const char *names[] = { "noisy", "history_a", "history_b", "denoise_a", "denoise_b" };
 	for (const char *n : names) {
-		RID t = p_rb->create_texture(RB_SCOPE_REALISM_RT, StringName(n), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size, 1, 1, true);
+		RID t = p_rb->create_texture(RB_SCOPE_REALISM_RT, StringName(prefix + n), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size, 1, 1, true);
 		RD::get_singleton()->texture_clear(t, Color(0, 0, 0, 0), 0, 1, 0, 1); // depth 0 = invalid history, length 0
 	}
 }
 
+void RealismRT::set_local_lights(const void *p_data, uint32_t p_count, uint32_t p_stride) {
+	RD *rd = RD::get_singleton();
+	local_light_count = p_count;
+	if (p_count == 0 || p_data == nullptr) {
+		local_light_count = 0;
+		return;
+	}
+	if (local_lights_buffer.is_null() || p_count > local_lights_capacity) {
+		if (local_lights_buffer.is_valid()) {
+			rd->free_rid(local_lights_buffer);
+		}
+		local_lights_capacity = MAX(Math::next_power_of_2(p_count), 16u);
+		local_lights_buffer = rd->storage_buffer_create(local_lights_capacity * p_stride);
+	}
+	rd->buffer_update(local_lights_buffer, 0, p_count * p_stride, p_data);
+}
+
 RID RealismRT::render_sun_shadows(const Ref<RenderSceneBuffersRD> &p_rb, RID p_depth, RID p_normal_roughness, uint32_t p_directional_light_count, const Projection &p_projection, const Transform3D &p_cam_transform, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform) {
+	return _shadow_mask(false, p_rb, p_depth, p_normal_roughness, p_directional_light_count, p_projection, p_cam_transform, p_prev_projection, p_prev_cam_transform);
+}
+
+RID RealismRT::render_local_shadows(const Ref<RenderSceneBuffersRD> &p_rb, RID p_depth, RID p_normal_roughness, const Projection &p_projection, const Transform3D &p_cam_transform, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform) {
+	if (local_light_count == 0 || local_lights_buffer.is_null()) {
+		return RID();
+	}
+	return _shadow_mask(true, p_rb, p_depth, p_normal_roughness, 0, p_projection, p_cam_transform, p_prev_projection, p_prev_cam_transform);
+}
+
+RID RealismRT::_shadow_mask(bool p_local, const Ref<RenderSceneBuffersRD> &p_rb, RID p_depth, RID p_normal_roughness, uint32_t p_directional_light_count, const Projection &p_projection, const Transform3D &p_cam_transform, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform) {
 	if (!is_supported() || p_rb.is_null() || p_depth.is_null() || p_normal_roughness.is_null()) {
 		return RID();
 	}
 	if (!update_scene()) {
 		return RID();
 	}
-	_ensure_buffers(p_rb);
+	_ensure_buffers(p_rb, p_local);
 
 	RD *rd = RD::get_singleton();
 	MaterialStorage *mat_storage = MaterialStorage::get_singleton();
@@ -830,6 +861,15 @@ RID RealismRT::render_sun_shadows(const Ref<RenderSceneBuffersRD> &p_rb, RID p_d
 	pc.spp = uint32_t(CLAMP(realism ? realism->get_param("rt_spp", 1.0f) : 1.0f, 1.0f, 64.0f));
 	pc.normal_bias = realism ? realism->get_param("rt_normal_bias", 0.003f) : 0.003f; // 3 mm: best mean sunlit IoU over 17 regions (sweep 0.003-0.02 m)
 	pc.temporal_alpha = CLAMP(realism ? realism->get_param("rt_temporal_alpha", 0.15f) : 0.15f, 0.01f, 1.0f);
+	if (p_local) {
+		// rt_local_spp lights picked (one ray each) per traced pixel and frame; the ratio converges over the history.
+		pc.spp = uint32_t(CLAMP(realism ? realism->get_param("rt_local_spp", 1.0f) : 1.0f, 1.0f, 16.0f));
+		pc.temporal_alpha = CLAMP(realism ? realism->get_param("rt_local_temporal_alpha", 0.1f) : 0.1f, 0.01f, 1.0f);
+		pc.local_count = local_light_count;
+		pc.local_near = realism ? realism->get_param("rt_local_near", 0.0f) : 0.0f;
+		pc.local_pen_floor_px = realism ? realism->get_param("rt_local_denoise_px", 3.0f) : 3.0f;
+		pc.normal_bias = realism ? realism->get_param("rt_local_normal_bias", 0.01f) : 0.01f;
+	}
 	pc.directional_light_count = p_directional_light_count;
 	pc.fallback_tan_half = Math::tan(Math::deg_to_rad(realism ? realism->get_param("rt_sun_angle_deg", 0.6f) : 0.6f) * 0.5f);
 	pc.denoise_scale = CLAMP(realism ? realism->get_param("rt_denoise_scale", 1.0f) : 1.0f, 0.0f, 16.0f);
@@ -857,11 +897,13 @@ RID RealismRT::render_sun_shadows(const Ref<RenderSceneBuffersRD> &p_rb, RID p_d
 	RID linear = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 	UniformSetCacheRD *cache = UniformSetCacheRD::get_singleton();
 
-	RID noisy = p_rb->get_texture(RB_SCOPE_REALISM_RT, SNAME("noisy"));
-	RID hist_prev = p_rb->get_texture(RB_SCOPE_REALISM_RT, (frame_counter & 1) ? SNAME("history_a") : SNAME("history_b"));
-	RID hist_cur = p_rb->get_texture(RB_SCOPE_REALISM_RT, (frame_counter & 1) ? SNAME("history_b") : SNAME("history_a"));
-	RID den_a = p_rb->get_texture(RB_SCOPE_REALISM_RT, SNAME("denoise_a"));
-	RID den_b = p_rb->get_texture(RB_SCOPE_REALISM_RT, SNAME("denoise_b"));
+	const String px = p_local ? "l_" : "";
+	RID noisy = p_rb->get_texture(RB_SCOPE_REALISM_RT, StringName(px + "noisy"));
+	RID hist_prev = p_rb->get_texture(RB_SCOPE_REALISM_RT, StringName(px + ((frame_counter & 1) ? "history_a" : "history_b")));
+	RID hist_cur = p_rb->get_texture(RB_SCOPE_REALISM_RT, StringName(px + ((frame_counter & 1) ? "history_b" : "history_a")));
+	RID den_a = p_rb->get_texture(RB_SCOPE_REALISM_RT, StringName(px + "denoise_a"));
+	RID den_b = p_rb->get_texture(RB_SCOPE_REALISM_RT, StringName(px + "denoise_b"));
+	const Mode trace_mode = p_local ? MODE_TRACE_LOCAL : MODE_TRACE;
 
 	auto set0 = [&](Mode p_mode) -> RID {
 		RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, p_depth }));
@@ -874,12 +916,12 @@ RID RealismRT::render_sun_shadows(const Ref<RenderSceneBuffersRD> &p_rb, RID p_d
 	// Sub-pass timestamps (the frame profile's "Realism RT Shadows" marker, set by the caller, also covers the scene
 	// update and TLAS build above): trace, temporal, denoise. Separate compute lists, since RD can't capture a
 	// timestamp inside one; the render graph keeps the barriers between them.
-	RENDER_TIMESTAMP("Realism RT Shadows Trace");
+	RENDER_TIMESTAMP(p_local ? "Realism RT Local Trace" : "Realism RT Shadows Trace");
 	RD::ComputeListID cl = rd->compute_list_begin();
 
 	// 1. Trace.
 	{
-		RID sh = shader.version_get_shader(shader_version, MODE_TRACE);
+		RID sh = shader.version_get_shader(shader_version, trace_mode);
 		RD::Uniform u_tlas(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, tlas);
 		RD::Uniform u_out(RD::UNIFORM_TYPE_IMAGE, 1, noisy);
 		RD::Uniform u_midx(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, masked_idx_buffer);
@@ -887,16 +929,21 @@ RID RealismRT::render_sun_shadows(const Ref<RenderSceneBuffersRD> &p_rb, RID p_d
 		RD::Uniform u_mrec(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, masked_record_buffer);
 		RD::Uniform u_mtex(RD::UNIFORM_TYPE_TEXTURE, 5, get_masked_textures_rd());
 		RD::Uniform u_msamp(RD::UNIFORM_TYPE_SAMPLER, 6, mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED));
-		rd->compute_list_bind_compute_pipeline(cl, pipelines[MODE_TRACE]);
-		rd->compute_list_bind_uniform_set(cl, set0(MODE_TRACE), 0);
+		rd->compute_list_bind_compute_pipeline(cl, pipelines[trace_mode]);
+		rd->compute_list_bind_uniform_set(cl, set0(trace_mode), 0);
 		RD::Uniform u_probe(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, probe_buffer);
-		rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_out, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_probe), 1);
+		if (p_local) {
+			RD::Uniform u_lights(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, local_lights_buffer);
+			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_out, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_probe, u_lights), 1);
+		} else {
+			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_out, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_probe), 1);
+		}
 		rd->compute_list_set_push_constant(cl, &pc, sizeof(PushConstant));
 		rd->compute_list_dispatch_threads(cl, pc.trace_size[0], pc.trace_size[1], 1);
 		rd->compute_list_add_barrier(cl);
 	}
 	rd->compute_list_end();
-	RENDER_TIMESTAMP("Realism RT Shadows Temporal");
+	RENDER_TIMESTAMP(p_local ? "Realism RT Local Temporal" : "Realism RT Shadows Temporal");
 	cl = rd->compute_list_begin();
 	// 2. Temporal accumulation.
 	{
@@ -912,7 +959,7 @@ RID RealismRT::render_sun_shadows(const Ref<RenderSceneBuffersRD> &p_rb, RID p_d
 		rd->compute_list_add_barrier(cl);
 	}
 	rd->compute_list_end();
-	RENDER_TIMESTAMP("Realism RT Shadows Denoise");
+	RENDER_TIMESTAMP(p_local ? "Realism RT Local Denoise" : "Realism RT Shadows Denoise");
 	cl = rd->compute_list_begin();
 	// 3. Edge-aware a-trous denoise: steps 1, 2, 4 (hist_cur -> den_a -> den_b -> den_a), the first
 	// rt_denoise_passes of them; the result is the last pass's output.
@@ -938,7 +985,7 @@ RID RealismRT::render_sun_shadows(const Ref<RenderSceneBuffersRD> &p_rb, RID p_d
 	rd->compute_list_end();
 
 	// Debug blocker probe: read back the probed pixel's first shadow ray (stalls; only when asked).
-	if (pc.probe[0] >= 0 && pc.probe[1] >= 0) {
+	if (!p_local && pc.probe[0] >= 0 && pc.probe[1] >= 0) {
 		Vector<uint8_t> d = rd->buffer_get_data(probe_buffer);
 		if (d.size() >= 16) {
 			const uint32_t *u = (const uint32_t *)d.ptr();

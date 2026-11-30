@@ -195,6 +195,7 @@ layout(set = 0, binding = 15, std140) uniform Params {
 
 	vec4 realism_cam_origin; // Realism fork: xyz = camera position (world); w unused.
 	vec4 realism_sun; // Realism fork (rt_fog_shadows): x > 0.5 = trace the first shadowed directional light; y > 0.5 = rt_fog_occlusion; z = max ray length; w unused.
+	vec4 realism_gi; // Realism fork (rt_fog_gi): x = weight of the DDGI volume as the ambient light; yzw unused.
 }
 params;
 
@@ -204,6 +205,66 @@ params;
 // and the disc point change every frame, and the fog's temporal reprojection averages them (soft shafts).
 #extension GL_EXT_ray_query : enable
 layout(set = 2, binding = 0) uniform accelerationStructureEXT realism_tlas;
+
+// Realism fork (rt_fog_gi): the DDGI volume (rt_gi) as the fog's ambient light: sky through the openings and bounce
+// light, with the probes' visibility, instead of the environment's uniform ambient.
+#include "../realism_ddgi_data_inc.glsl"
+layout(set = 2, binding = 1) uniform texture2D ddgi_irradiance_atlas;
+layout(set = 2, binding = 2) uniform texture2D ddgi_distance_atlas;
+layout(set = 2, binding = 3) uniform texture2D ddgi_probe_data;
+layout(set = 2, binding = 4, std140) uniform RealismFogDDGI {
+	DDGIParamsData data;
+}
+realism_fog_ddgi;
+#define ddgi realism_fog_ddgi.data
+#include "../realism_ddgi_inc.glsl"
+
+// Mean incoming radiance at p_wp (the in-scattered radiance of an isotropic medium): the probes' irradiance texels
+// (E / pi) averaged over the 6 axis directions, trilinear over the 8 surrounding probes with Chebyshev visibility
+// (no surface normal, so no wrap or behind-plane weights). r_coverage: 1 inside the volume, 0 one cell outside.
+vec3 realism_fog_ddgi_radiance(vec3 p_wp, out float r_coverage) {
+	vec3 spacing = ddgi.grid_spacing.xyz;
+	vec3 grid_max = ddgi.grid_origin.xyz + vec3(ddgi.grid_counts.xyz - 1) * spacing;
+	vec3 outside = max(max(ddgi.grid_origin.xyz - p_wp, p_wp - grid_max), vec3(0.0)) / spacing;
+	r_coverage = 1.0 - clamp(max(outside.x, max(outside.y, outside.z)), 0.0, 1.0);
+	if (r_coverage <= 0.0 || ddgi.grid_counts.w <= 0) {
+		r_coverage = 0.0;
+		return vec3(0.0);
+	}
+	ivec3 base = clamp(ivec3(floor((p_wp - ddgi.grid_origin.xyz) / spacing)), ivec3(0), ddgi.grid_counts.xyz - 1);
+	vec3 alpha = clamp((p_wp - ddgi_probe_grid_position(base)) / spacing, vec3(0.0), vec3(1.0));
+	const vec3 axes[6] = vec3[](vec3(1.0, 0.0, 0.0), vec3(-1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, -1.0, 0.0), vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, -1.0));
+	vec3 sum = vec3(0.0);
+	float wsum = 0.0;
+	for (int i = 0; i < 8; i++) {
+		ivec3 offs = ivec3(i, i >> 1, i >> 2) & ivec3(1);
+		ivec3 coords = clamp(base + offs, ivec3(0), ddgi.grid_counts.xyz - 1);
+		int index = ddgi_probe_index(coords);
+		vec4 pdata = texelFetch(sampler2D(ddgi_probe_data, linear_sampler), ddgi_probe_texel(index), 0);
+		if (pdata.w < 0.5) {
+			continue; // inactive (inside geometry)
+		}
+		vec3 probe_pos = ddgi_probe_grid_position(coords) + pdata.xyz;
+		vec3 tri = max(vec3(0.001), mix(1.0 - alpha, alpha, vec3(offs)));
+		float w = tri.x * tri.y * tri.z;
+		vec3 d = p_wp - probe_pos;
+		float dist = length(d);
+		vec2 m = textureLod(sampler2D(ddgi_distance_atlas, linear_sampler), ddgi_atlas_uv(index, d / max(dist, 1e-5), ddgi.atlas.z, ddgi.atlas_inv_size.zw), 0.0).rg;
+		if (dist > m.x) {
+			float variance = abs(m.x * m.x - m.y);
+			float dd = dist - m.x;
+			float cheb = variance / (variance + dd * dd);
+			w *= max(0.05, cheb * cheb * cheb);
+		}
+		vec3 irr = vec3(0.0);
+		for (int a = 0; a < 6; a++) {
+			irr += textureLod(sampler2D(ddgi_irradiance_atlas, linear_sampler), ddgi_atlas_uv(index, axes[a], ddgi.atlas.y, ddgi.atlas_inv_size.xy), 0.0).rgb;
+		}
+		sum += irr * (w / 6.0);
+		wsum += w;
+	}
+	return wsum > 0.0 ? sum / wsum * ddgi.bias.w : vec3(0.0);
+}
 #endif
 #ifndef MODE_COPY
 layout(set = 0, binding = 16) uniform texture3D prev_density_texture;
@@ -502,6 +563,7 @@ void main() {
 		}
 
 		// Compute light from sky
+		vec3 ambient_term = vec3(0.0); // Realism fork: kept apart so the DDGI volume can replace it (rt_fog_gi).
 		if (params.ambient_inject > 0.0) {
 			vec3 isotropic = vec3(0.0);
 			vec3 anisotropic = vec3(0.0);
@@ -517,8 +579,17 @@ void main() {
 #endif //USE_RADIANCE_OCTMAP_ARRAY
 			}
 
-			total_light += mix(params.ambient_color, mix(isotropic, anisotropic, abs(params.phase_g)), params.sky_contribution) * params.ambient_inject;
+			ambient_term = mix(params.ambient_color, mix(isotropic, anisotropic, abs(params.phase_g)), params.sky_contribution) * params.ambient_inject;
 		}
+#if defined(REALISM_RAY_QUERY) && defined(MODE_DENSITY)
+		if (params.realism_gi.x > 0.0) {
+			// Inside the DDGI volume its light replaces the uniform ambient (as for surfaces in the scene shader).
+			float gi_coverage;
+			vec3 gi_light = realism_fog_ddgi_radiance(mat3(params.cam_rotation) * view_pos + params.realism_cam_origin.xyz, gi_coverage);
+			ambient_term = mix(ambient_term, gi_light * params.realism_gi.x, gi_coverage);
+		}
+#endif
+		total_light += ambient_term;
 
 		//compute lights from cluster
 

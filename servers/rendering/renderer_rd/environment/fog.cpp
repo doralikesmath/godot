@@ -348,6 +348,10 @@ ALBEDO = vec3(1.0);
 
 void Fog::free_fog_shader() {
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
+	if (realism_fog_gi_dummy_ubo.is_valid()) {
+		RD::get_singleton()->free_rid(realism_fog_gi_dummy_ubo);
+		realism_fog_gi_dummy_ubo = RID();
+	}
 	for (int i = 0; i < VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_MAX; i++) {
 		volumetric_fog.process_pipelines[i].free();
 	}
@@ -1202,6 +1206,10 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 	params.realism_sun[1] = p_settings.realism_occlusion ? 1.0f : 0.0f;
 	params.realism_sun[2] = p_settings.realism_max_distance;
 	params.realism_sun[3] = 0.0f;
+	params.realism_gi[0] = realism_fog_ray_query && p_settings.realism_ddgi_params.is_valid() ? p_settings.realism_gi_weight : 0.0f;
+	params.realism_gi[1] = 0.0f;
+	params.realism_gi[2] = 0.0f;
+	params.realism_gi[3] = 0.0f;
 
 	RD::get_singleton()->draw_command_begin_label("Render Volumetric Fog");
 
@@ -1219,9 +1227,19 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 	}
 	if (realism_fog_ray_query) {
 		// Realism fork: set 2 = the scene TLAS (a dummy when there's none: the variant always declares it).
+		// Bindings 1-4: the DDGI volume (rt_fog_gi), or stand-ins when it's off.
 		RD::Uniform u_tlas(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, p_settings.realism_tlas);
+		RID black = RendererRD::TextureStorage::get_singleton()->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+		const bool gi = p_settings.realism_ddgi_params.is_valid();
+		RD::Uniform u_irr(RD::UNIFORM_TYPE_TEXTURE, 1, gi ? p_settings.realism_ddgi_irradiance : black);
+		RD::Uniform u_dist(RD::UNIFORM_TYPE_TEXTURE, 2, gi ? p_settings.realism_ddgi_distance : black);
+		RD::Uniform u_pd(RD::UNIFORM_TYPE_TEXTURE, 3, gi ? p_settings.realism_ddgi_probe_data : black);
+		if (realism_fog_gi_dummy_ubo.is_null()) {
+			realism_fog_gi_dummy_ubo = RD::get_singleton()->uniform_buffer_create(realism_fog_gi_ubo_size);
+		}
+		RD::Uniform u_ubo(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 4, gi ? p_settings.realism_ddgi_params : realism_fog_gi_dummy_ubo);
 		RID density_shader = volumetric_fog.process_shader.version_get_shader(volumetric_fog.process_shader_version, _get_fog_process_variant(using_sdfgi ? VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_SDFGI : VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY));
-		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, UniformSetCacheRD::get_singleton()->get_cache(density_shader, 2, u_tlas), 2);
+		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, UniformSetCacheRD::get_singleton()->get_cache(density_shader, 2, u_tlas, u_irr, u_dist, u_pd, u_ubo), 2);
 	}
 	RD::get_singleton()->compute_list_dispatch_threads(compute_list, fog->width, fog->height, fog->depth);
 	RD::get_singleton()->compute_list_add_barrier(compute_list);

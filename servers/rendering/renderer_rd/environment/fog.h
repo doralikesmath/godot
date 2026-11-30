@@ -191,6 +191,7 @@ private:
 
 			float realism_cam_origin[4]; // Realism fork: camera position (world).
 			float realism_sun[4]; // Realism fork (rt_fog_shadows): trace flag, unused, max distance, unused.
+			float realism_gi[4]; // Realism fork (rt_fog_gi): x = weight of the DDGI volume as the fog's ambient light (0 = off).
 		};
 
 		VolumetricFogProcessShaderRD process_shader;
@@ -352,6 +353,8 @@ public:
 	void init_fog_shader(uint32_t p_max_directional_lights, int p_roughness_layers, bool p_is_using_radiance_octmap_array);
 	// Realism fork: the fog's density pass was compiled with ray queries (REALISM_RAY_QUERY, rt_fog_shadows).
 	bool realism_fog_ray_query = false;
+	RID realism_fog_gi_dummy_ubo; // rt_fog_gi off: a stand-in for the DDGI parameters UBO
+	uint32_t realism_fog_gi_ubo_size = 1024; // >= sizeof(RealismGI::ParamsUBO); set by the renderer
 	void free_fog_shader();
 
 	struct VolumetricFogSettings {
@@ -385,6 +388,13 @@ public:
 		bool realism_rt_sun = false;
 		float realism_max_distance = 2000.0f;
 		bool realism_occlusion = false; // rt_fog_occlusion: froxels the camera can't see get no sun (wall-straddling froxels)
+		// rt_fog_gi: the DDGI volume (rt_gi) lights the fog (sky through openings + bounce light), replacing the ambient
+		// term inside the volume. Valid textures / UBO whenever the fog shader has ray queries (dummies when off).
+		float realism_gi_weight = 0.0f;
+		RID realism_ddgi_irradiance;
+		RID realism_ddgi_distance;
+		RID realism_ddgi_probe_data;
+		RID realism_ddgi_params;
 	};
 	void volumetric_fog_update(const VolumetricFogSettings &p_settings, const Projection &p_cam_projection, const Transform3D &p_cam_transform, const Transform3D &p_prev_cam_inv_transform, RID p_shadow_atlas, int p_directional_light_count, bool p_use_directional_shadows, int p_positional_light_count, int p_voxel_gi_count, const PagedArray<RID> &p_fog_volumes);
 };

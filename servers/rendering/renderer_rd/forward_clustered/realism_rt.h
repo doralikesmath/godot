@@ -55,6 +55,7 @@ private:
 		MODE_TRACE,
 		MODE_TEMPORAL,
 		MODE_DENOISE,
+		MODE_TRACE_LOCAL, // rt_local_stochastic: many-light shadow ratio
 		MODE_MAX
 	};
 
@@ -75,6 +76,11 @@ private:
 		int32_t trace_size[2]; // ceil(size / trace_div)
 		int32_t trace_div; // 1 = full-resolution trace, 2 = one traced pixel per 2x2 block (rt_trace_scale)
 		int32_t denoise_radius; // bits 0-7: 2 = 5x5 a-trous kernel (default), 1 = 3x3 (rt_denoise_taps 9); bit 8: rt_denoise_skip
+
+		uint32_t local_count; // MODE_TRACE_LOCAL: lights in local_lights_buffer
+		float local_near; // rt_local_near
+		float local_pen_floor_px; // rt_local_denoise_px
+		float local_pad;
 	};
 
 	struct FrameUBO {
@@ -148,6 +154,10 @@ private:
 	bool tlas_allow_update = false;
 	LocalVector<RD::AccelerationStructureInstance> tlas_instances;
 	RID probe_buffer; // Debug blocker probe (rt_probe_x / rt_probe_y).
+	RID local_lights_buffer; // rt_local_stochastic: LocalLight records (set_local_lights)
+	uint32_t local_lights_capacity = 0;
+	uint32_t local_light_count = 0;
+	RID _shadow_mask(bool p_local, const Ref<RenderSceneBuffersRD> &p_rb, RID p_depth, RID p_normal_roughness, uint32_t p_directional_light_count, const Projection &p_projection, const Transform3D &p_cam_transform, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform);
 
 	HashMap<uint64_t, MaskedGeometry> masked_geometry; // Key: surface vertex/index buffer hash.
 	HashMap<uint64_t, uint32_t> masked_record_index; // Key: geometry key ^ material.
@@ -173,7 +183,7 @@ private:
 	bool _get_masked_geometry(uint64_t p_key, RID p_mesh, int p_surface, MaskedGeometry &r_geometry);
 	void _upload_masked();
 	void _update_scene();
-	void _ensure_buffers(const Ref<RenderSceneBuffersRD> &p_rb);
+	void _ensure_buffers(const Ref<RenderSceneBuffersRD> &p_rb, bool p_local = false);
 
 public:
 	bool is_supported(); // Lazy init: device ray-query support + shader compiled.
@@ -200,6 +210,13 @@ public:
 	// Traces, accumulates and denoises the sun visibility for this frame; returns the R16G16 mask
 	// (r = visibility) at internal resolution, or RID() when unavailable.
 	RID render_sun_shadows(const Ref<RenderSceneBuffersRD> &p_rb, RID p_depth, RID p_normal_roughness, uint32_t p_directional_light_count, const Projection &p_projection, const Transform3D &p_cam_transform, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform);
+
+	// rt_local_stochastic (many-light shadows): the scene's local lights for MODE_TRACE_LOCAL, p_count records of
+	// p_stride bytes (RealismGI::LocalLight, 96 bytes), uploaded each frame.
+	void set_local_lights(const void *p_data, uint32_t p_count, uint32_t p_stride);
+	// Traces, accumulates and denoises the shadowed / unshadowed ratio of the local lighting (r) at internal
+	// resolution; RID() when unavailable or no light was set. Call after render_sun_shadows (it builds the TLAS).
+	RID render_local_shadows(const Ref<RenderSceneBuffersRD> &p_rb, RID p_depth, RID p_normal_roughness, const Projection &p_projection, const Transform3D &p_cam_transform, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform);
 
 	const Stats &get_stats() const { return stats; }
 

@@ -1394,8 +1394,21 @@ void RenderForwardClustered::_update_volumetric_fog(Ref<RenderSceneBuffersRD> p_
 			settings.realism_rt_sun = (realism_dir_shadow_skipped && fog_rt > 0.5f) || fog_rt > 1.5f;
 			settings.realism_max_distance = rs ? rs->get_param("rt_fog_max_distance", 2000.0f) : 2000.0f;
 			settings.realism_occlusion = rs && rs->get_param("rt_fog_occlusion", 0.0f) > 0.5f;
+			// rt_fog_gi: the DDGI volume as the fog's ambient light (0 = off, the default; > 0 = its weight; < 0 = the
+			// environment's volumetric_fog_gi_inject). The volume is last frame's (the fog updates before the GI pass).
+			const float fog_gi = rs ? rs->get_param("rt_fog_gi", 0.0f) : 0.0f;
+			const float gi_w = fog_gi < 0.0f ? environment_get_volumetric_fog_gi_inject(p_environment) : fog_gi;
+			RendererRD::Fog::get_singleton()->realism_fog_gi_ubo_size = sizeof(RendererRD::RealismGI::ParamsUBO);
+			if (gi_w > 0.0f && realism_gi != nullptr && realism_gi->is_ready() && _realism_rt_gi_enabled()) {
+				settings.realism_gi_weight = gi_w;
+				settings.realism_ddgi_irradiance = realism_gi->get_irradiance_atlas();
+				settings.realism_ddgi_distance = realism_gi->get_distance_atlas();
+				settings.realism_ddgi_probe_data = realism_gi->get_probe_data();
+				settings.realism_ddgi_params = realism_gi->get_params_ubo();
+			}
 			if (rs) {
 				rs->set_stat("rt_fog_shadows_traced", settings.realism_rt_sun ? 1.0 : 0.0);
+				rs->set_stat("rt_fog_gi", double(settings.realism_ddgi_params.is_valid() ? gi_w : 0.0f));
 			}
 		}
 
@@ -1740,6 +1753,65 @@ void RenderForwardClustered::realism_set_rt_instances(const LocalVector<RealismR
 	realism_rt->set_instances(p_instances);
 }
 
+void RenderForwardClustered::_realism_build_local_lights(const RenderDataRD *p_render_data, bool p_for_gi, LocalVector<RendererRD::RealismGI::LocalLight> &r_out) {
+	// Realism fork: the scenario's local lights (scene cull, realism_gi_lights) in RealismGI::LocalLight records, with
+	// the clustered renderer's energy conversion (_update_light_buffers). p_for_gi: times the light's indirect energy,
+	// and lights with bake mode "disabled" left out (as for SDFGI / VoxelGI / lightmaps); otherwise direct energies
+	// (rt_local_stochastic's light picking).
+	r_out.clear();
+	RendererRD::LightStorage *ls = RendererRD::LightStorage::get_singleton();
+	const bool physical = is_using_physical_light_units();
+	const float exposure = p_render_data->camera_attributes.is_valid() ? RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes) : 1.0f;
+	for (const RealismGILight &gl : realism_gi_lights) {
+		if (!ls->owns_light(gl.light) || (p_for_gi && ls->light_get_bake_mode(gl.light) == RSE::LIGHT_BAKE_DISABLED)) {
+			continue;
+		}
+		const RSE::LightType type = ls->light_get_type(gl.light);
+		float energy = (ls->light_is_negative(gl.light) ? -1.0f : 1.0f) * ls->light_get_param(gl.light, RSE::LIGHT_PARAM_ENERGY) * (p_for_gi ? ls->light_get_param(gl.light, RSE::LIGHT_PARAM_INDIRECT_ENERGY) : 1.0f) * exposure;
+		if (physical) {
+			energy *= ls->light_get_param(gl.light, RSE::LIGHT_PARAM_INTENSITY) / (type == RSE::LIGHT_OMNI ? Math::PI * 4.0f : (type == RSE::LIGHT_AREA ? Math::PI * 2.0f : Math::PI));
+		} else {
+			energy *= Math::PI;
+		}
+		RendererRD::RealismGI::LocalLight l = {};
+		Vector2 area_size = type == RSE::LIGHT_AREA ? ls->light_area_get_size(gl.light) : Vector2();
+		if (type == RSE::LIGHT_AREA) {
+			const float area = area_size.x * area_size.y;
+			if (area <= 0.0f) {
+				continue;
+			}
+			if (!ls->light_area_get_normalize_energy(gl.light)) {
+				energy *= area; // The point-light form of the rectangle's form factor (see realism_gi.glsl).
+			}
+		}
+		if (energy == 0.0f) {
+			continue;
+		}
+		const Color c = ls->light_get_color(gl.light).srgb_to_linear();
+		const Vector3 pos = gl.transform.origin;
+		const Vector3 dir = gl.transform.basis.xform(Vector3(0, 0, -1)).normalized();
+		const Vector3 aa = gl.transform.basis.xform(Vector3(1, 0, 0)).normalized() * area_size.x;
+		const Vector3 ab = gl.transform.basis.xform(Vector3(0, 1, 0)).normalized() * area_size.y;
+		for (int k = 0; k < 3; k++) {
+			l.position[k] = pos[k];
+			l.direction[k] = dir[k];
+			l.area_a[k] = aa[k];
+			l.area_b[k] = ab[k];
+		}
+		l.color[0] = c.r * energy;
+		l.color[1] = c.g * energy;
+		l.color[2] = c.b * energy;
+		l.inv_range = 1.0f / MAX(0.001f, ls->light_get_param(gl.light, RSE::LIGHT_PARAM_RANGE));
+		l.attenuation = ls->light_get_param(gl.light, RSE::LIGHT_PARAM_ATTENUATION);
+		l.cos_spot = type == RSE::LIGHT_SPOT ? Math::cos(Math::deg_to_rad(ls->light_get_param(gl.light, RSE::LIGHT_PARAM_SPOT_ANGLE))) : -2.0f;
+		l.spot_exp = 1.0f / MAX(0.0001f, ls->light_get_param(gl.light, RSE::LIGHT_PARAM_SPOT_ATTENUATION));
+		l.flags = (type == RSE::LIGHT_SPOT ? 1u : (type == RSE::LIGHT_AREA ? 2u : 0u)) | (ls->light_has_shadow(gl.light) ? 4u : 0u);
+		l.size = ls->light_get_param(gl.light, RSE::LIGHT_PARAM_SIZE);
+		l.shadow_opacity = ls->light_get_param(gl.light, RSE::LIGHT_PARAM_SHADOW_OPACITY);
+		r_out.push_back(l);
+	}
+}
+
 bool RenderForwardClustered::_realism_rt_shadows_active(bool p_is_reflection_probe, const Ref<RenderSceneBuffersRD> &p_rb) {
 	const Realism *realism = Realism::get_singleton();
 	if (p_is_reflection_probe || realism == nullptr || !realism->is_feature_enabled(Realism::FEATURE_RT_SHADOWS) || realism_rt == nullptr) {
@@ -1759,7 +1831,7 @@ bool RenderForwardClustered::realism_traces_local_shadows(RID p_environment) {
 	if (!realism_scene_rq || rs == nullptr || realism_rt == nullptr || !realism_rt->get_tlas().is_valid()) {
 		return false;
 	}
-	if (rs->get_param("rt_local_shadows", 0.0f) < 0.5f || rs->get_param("rt_local_shadow_maps", 0.0f) > 0.5f) {
+	if ((rs->get_param("rt_local_shadows", 0.0f) < 0.5f && rs->get_param("rt_local_stochastic", 0.0f) < 0.5f) || rs->get_param("rt_local_shadow_maps", 0.0f) > 0.5f) {
 		return false;
 	}
 	return !(p_environment.is_valid() && environment_get_volumetric_fog_enabled(p_environment));
@@ -1863,6 +1935,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	const bool realism_rt_ao_on = rb_data.is_valid() && _realism_rt_ao_active(is_reflection_probe, rb);
 	realism_rt_ao = RID();
 	realism_rt_gather = RID();
+	realism_rt_local_mask = RID();
 	const bool realism_rt_gi = _realism_rt_gi_enabled();
 	realism_dir_shadow_skipped = false;
 	if (realism_scene_rq && Realism::get_singleton()) {
@@ -2373,57 +2446,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		// with bake mode "disabled" stay out of GI, as with SDFGI / VoxelGI / lightmaps.
 		realism_gi_local.clear();
 		if (Realism::get_singleton()->get_param("ddgi_local_lights", 0.0f) > 0.5f) {
-			RendererRD::LightStorage *ls = RendererRD::LightStorage::get_singleton();
-			const bool physical = is_using_physical_light_units();
-			const float exposure = p_render_data->camera_attributes.is_valid() ? RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes) : 1.0f;
-			for (const RealismGILight &gl : realism_gi_lights) {
-				if (!ls->owns_light(gl.light) || ls->light_get_bake_mode(gl.light) == RSE::LIGHT_BAKE_DISABLED) {
-					continue;
-				}
-				const RSE::LightType type = ls->light_get_type(gl.light);
-				float energy = (ls->light_is_negative(gl.light) ? -1.0f : 1.0f) * ls->light_get_param(gl.light, RSE::LIGHT_PARAM_ENERGY) * ls->light_get_param(gl.light, RSE::LIGHT_PARAM_INDIRECT_ENERGY) * exposure;
-				if (physical) {
-					energy *= ls->light_get_param(gl.light, RSE::LIGHT_PARAM_INTENSITY) / (type == RSE::LIGHT_OMNI ? Math::PI * 4.0f : (type == RSE::LIGHT_AREA ? Math::PI * 2.0f : Math::PI));
-				} else {
-					energy *= Math::PI;
-				}
-				RendererRD::RealismGI::LocalLight l = {};
-				Vector2 area_size = type == RSE::LIGHT_AREA ? ls->light_area_get_size(gl.light) : Vector2();
-				if (type == RSE::LIGHT_AREA) {
-					const float area = area_size.x * area_size.y;
-					if (area <= 0.0f) {
-						continue;
-					}
-					if (!ls->light_area_get_normalize_energy(gl.light)) {
-						energy *= area; // The point-light form of the rectangle's form factor (see realism_gi.glsl).
-					}
-				}
-				if (energy == 0.0f) {
-					continue;
-				}
-				const Color c = ls->light_get_color(gl.light).srgb_to_linear();
-				const Vector3 pos = gl.transform.origin;
-				const Vector3 dir = gl.transform.basis.xform(Vector3(0, 0, -1)).normalized();
-				const Vector3 aa = gl.transform.basis.xform(Vector3(1, 0, 0)).normalized() * area_size.x;
-				const Vector3 ab = gl.transform.basis.xform(Vector3(0, 1, 0)).normalized() * area_size.y;
-				for (int k = 0; k < 3; k++) {
-					l.position[k] = pos[k];
-					l.direction[k] = dir[k];
-					l.area_a[k] = aa[k];
-					l.area_b[k] = ab[k];
-				}
-				l.color[0] = c.r * energy;
-				l.color[1] = c.g * energy;
-				l.color[2] = c.b * energy;
-				l.inv_range = 1.0f / MAX(0.001f, ls->light_get_param(gl.light, RSE::LIGHT_PARAM_RANGE));
-				l.attenuation = ls->light_get_param(gl.light, RSE::LIGHT_PARAM_ATTENUATION);
-				l.cos_spot = type == RSE::LIGHT_SPOT ? Math::cos(Math::deg_to_rad(ls->light_get_param(gl.light, RSE::LIGHT_PARAM_SPOT_ANGLE))) : -2.0f;
-				l.spot_exp = 1.0f / MAX(0.0001f, ls->light_get_param(gl.light, RSE::LIGHT_PARAM_SPOT_ATTENUATION));
-				l.flags = (type == RSE::LIGHT_SPOT ? 1u : (type == RSE::LIGHT_AREA ? 2u : 0u)) | (ls->light_has_shadow(gl.light) ? 4u : 0u);
-				l.size = ls->light_get_param(gl.light, RSE::LIGHT_PARAM_SIZE);
-				l.shadow_opacity = ls->light_get_param(gl.light, RSE::LIGHT_PARAM_SHADOW_OPACITY);
-				realism_gi_local.push_back(l);
-			}
+			_realism_build_local_lights(p_render_data, true, realism_gi_local);
 		}
 		gi_in.local_lights = realism_gi_local.ptr();
 		gi_in.local_light_count = realism_gi_local.size();
@@ -2447,6 +2470,20 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 				sd->get_cam_projection(), sd->cam_transform, prev_correction * sd->prev_cam_projection, sd->prev_cam_transform);
 		RD::get_singleton()->draw_command_end_label();
 		RENDER_TIMESTAMP("Realism RT Shadows End");
+		if (!is_reflection_probe && Realism::get_singleton()->get_param("rt_local_stochastic", 0.0f) > 0.5f) {
+			// Realism fork (rt_local_stochastic): many-light shadows. A few shadowed local lights per pixel, picked by
+			// their unshadowed contribution, get one ray each; the denoised shadowed / unshadowed ratio replaces every
+			// shadowed omni / spot / area light's shadow map in the opaque pass (cost independent of the light count).
+			RENDER_TIMESTAMP("Realism RT Local");
+			RD::get_singleton()->draw_command_begin_label("Realism RT Local");
+			_realism_build_local_lights(p_render_data, false, realism_local_direct);
+			realism_rt->set_local_lights(realism_local_direct.ptr(), realism_local_direct.size(), sizeof(RendererRD::RealismGI::LocalLight));
+			realism_rt_local_mask = realism_rt->render_local_shadows(rb, rb->get_depth_texture(0), rb_data->get_normal_roughness(0),
+					sd->get_cam_projection(), sd->cam_transform, prev_correction * sd->prev_cam_projection, sd->prev_cam_transform);
+			Realism::get_singleton()->set_stat("rt_local_stochastic_lights", double(realism_local_direct.size()));
+			RD::get_singleton()->draw_command_end_label();
+			RENDER_TIMESTAMP("Realism RT Local End");
+		}
 	}
 
 	if (realism_rt_refl && rb_data->has_normal_roughness()) {
@@ -2514,6 +2551,11 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			Realism::get_singleton() && Realism::get_singleton()->get_param("rt_local_shadows", 0.0f) > 0.5f;
 	if (realism_local_rq) {
 		p_render_data->scene_data->realism_flags |= RenderSceneDataRD::REALISM_FLAG_RT_LOCAL_SHADOWS;
+	}
+	if (realism_rt_local_mask.is_valid()) {
+		// rt_local_stochastic: shadowed local lights x the ratio mask (opaque pass); it takes precedence over the per-light
+		// ray queries of rt_local_shadows.
+		p_render_data->scene_data->realism_flags |= RenderSceneDataRD::REALISM_FLAG_RT_LOCAL_STOCH;
 	}
 	// Realism fork: the opaque pass only traces fragment rays for local-light shadows, or for the sun when its mask
 	// is missing this frame; otherwise its pipelines are specialised without the ray-query code (scene_rq_spec = 0
@@ -2753,7 +2795,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	p_render_data->scene_data->realism_flags = (realism_dir_shadow_skipped && realism_alpha_rq ? RenderSceneDataRD::REALISM_FLAG_RT_ALPHA_SHADOW : 0) |
 			(realism_gi_ready && realism_ddgi_transparent ? RenderSceneDataRD::REALISM_FLAG_DDGI : 0) |
 			(realism_glass_refl ? RenderSceneDataRD::REALISM_FLAG_RT_GLASS_REFLECTIONS : 0) |
-			(realism_local_rq ? RenderSceneDataRD::REALISM_FLAG_RT_LOCAL_SHADOWS : 0);
+			(realism_local_rq ? RenderSceneDataRD::REALISM_FLAG_RT_LOCAL_SHADOWS : 0) |
+			// rt_local_stochastic: the ratio mask holds the opaque surfaces; transparent receivers leave shadowed local
+			// lights unshadowed (their maps aren't drawn), or ray-query them per light when rt_local_shadows is on too.
+			(realism_rt_local_mask.is_valid() && !realism_local_rq ? RenderSceneDataRD::REALISM_FLAG_RT_LOCAL_STOCH_ALPHA : 0);
 	// Realism fork: the transparent pass carries the ray-query code of the features on this frame only.
 	base_specialization.realism_rq_sun = realism_scene_rq && (!realism_rq_spec || (p_render_data->scene_data->realism_flags & RenderSceneDataRD::REALISM_FLAG_RT_ALPHA_SHADOW));
 	base_specialization.realism_rq_local = realism_scene_rq && (!realism_rq_spec || realism_local_rq);
@@ -4163,6 +4208,15 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
 		const bool use_gather = realism_rt_gather.is_valid() && (p_render_list == RENDER_LIST_OPAQUE || p_render_list == RENDER_LIST_MOTION);
 		u.append_id(use_gather ? realism_rt_gather : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
+		uniforms.push_back(u);
+	}
+	{
+		// Realism fork (rt_local_stochastic): the local-lighting shadow ratio (r) for the opaque passes; white when off.
+		RD::Uniform u;
+		u.binding = 48;
+		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		const bool use_local = realism_rt_local_mask.is_valid() && (p_render_list == RENDER_LIST_OPAQUE || p_render_list == RENDER_LIST_MOTION);
+		u.append_id(use_local ? realism_rt_local_mask : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE));
 		uniforms.push_back(u);
 	}
 	if (realism_scene_rq) {

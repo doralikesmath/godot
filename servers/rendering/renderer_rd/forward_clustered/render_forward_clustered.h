@@ -808,6 +808,9 @@ protected:
 	LocalVector<RealismRTInstance> realism_rt_pending;
 	LocalVector<RealismGILight> realism_gi_lights; // ddgi_local_lights: the scenario's local lights (scene cull)
 	LocalVector<RendererRD::RealismGI::LocalLight> realism_gi_local; // ... in the GI pass's layout, this frame
+	LocalVector<RendererRD::RealismGI::LocalLight> realism_local_direct; // rt_local_stochastic: direct energies, this frame
+	RID realism_rt_local_mask; // rt_local_stochastic: shadowed / unshadowed local-lighting ratio (r), this frame
+	void _realism_build_local_lights(const RenderDataRD *p_render_data, bool p_for_gi, LocalVector<RendererRD::RealismGI::LocalLight> &r_out);
 	RID realism_rt_mask; // Valid only between the RT pass and the end of this frame's opaque pass.
 	bool _realism_rt_shadows_active(bool p_is_reflection_probe, const Ref<RenderSceneBuffersRD> &p_rb);
 	// Realism fork: ray-traced dynamic diffuse GI (rt_gi), a DDGI probe volume on the same TLAS.
