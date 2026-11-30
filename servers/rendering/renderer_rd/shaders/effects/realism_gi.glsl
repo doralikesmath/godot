@@ -517,6 +517,7 @@ void main() {
 	if (params.local_count > 0u) {
 		radiance += local_lights_radiance(hit, n, (ray_i * 9781u + uint(probe) * 6271u) ^ (params.frame * 26699u));
 	}
+	radiance *= ddgi.local.w; // ddgi_unexposed: the light buffers carry the camera exposure, the volume doesn't.
 	if (ddgi.misc.z > 0u) {
 		radiance += ddgi_sample_irradiance(hit, n, -dir).rgb * ddgi.trace.y; // Multi-bounce (last frame's volume).
 	}

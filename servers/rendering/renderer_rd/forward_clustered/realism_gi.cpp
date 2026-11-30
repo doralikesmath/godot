@@ -689,6 +689,22 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 	// ddgi_behind_outdoor = f > 0: the behind-plane fade (ddgi_behind_weight) only applies to "outdoor" probes, whose
 	// fixed rays escape to the sky more than fraction f (above a roof slab, outside a wall); bits 8-15 of misc.w.
 	u.misc[3] |= uint32_t(CLAMP(_p("ddgi_behind_outdoor", 0.0f), 0.0f, 1.0f) * 255.0f + 0.5f) << 8;
+	// ddgi_unexposed = 1: the volume holds radiance without the camera exposure. The light buffers (sun, local lights)
+	// and the sky's IBL scale carry the camera's exposure normalization, so a volume accumulated over frames in those
+	// units was stale by the exposure ratio for many frames whenever the exposure changed (the hysteresis and the
+	// multi-bounce feedback converge slowly), and reflection-probe captures, whose lights carry no exposure, read it
+	// exposure-times too bright. The trace scales its light inputs by 1 / exposure (local.w); readers scale a sample
+	// by their own pass's exposure (scene shader: emissive_exposure_normalization; main-view compute passes:
+	// DDGI_VIEW_SCALE). The absolute thresholds of the blend scale with it, so a steady image is unchanged.
+	u.local[3] = 1.0f;
+	if (_p("ddgi_unexposed", 0.0f) > 0.5f) {
+		const float inv = 1.0f / MAX(p_in.exposure, 1e-6f);
+		u.local[3] = inv;
+		u.sky[1] *= inv;
+		u.relocate[2] *= inv;
+		u.relocate[3] *= inv;
+		u.misc[3] |= 8u; // DDGI_FLAG_UNEXPOSED
+	}
 	rd->buffer_update(params_ubo, 0, sizeof(ParamsUBO), &u);
 
 	// ddgi_local_lights (plan: local lights in the GI volume): 1 = every local light unshadowed (range falloff only),

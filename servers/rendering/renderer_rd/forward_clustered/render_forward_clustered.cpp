@@ -2469,6 +2469,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	if ((realism_rt_gi || realism_rt_refl) && !is_reflection_probe && rb_data.is_valid()) {
 		gi_in.directional_light_count = p_render_data->directional_light_count;
 		gi_in.cam_transform = p_render_data->scene_data->cam_transform;
+		if (p_render_data->camera_attributes.is_valid()) {
+			gi_in.exposure = RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes);
+		}
 		if (p_render_data->environment.is_valid()) {
 			const Color ac = environment_get_ambient_light(p_render_data->environment).srgb_to_linear();
 			const float ae = environment_get_ambient_light_energy(p_render_data->environment);

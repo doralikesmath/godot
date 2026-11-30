@@ -17,9 +17,14 @@ struct DDGIParamsData {
 	vec4 relocate; // x: min front-face distance, y: backface fraction threshold, z: change threshold, w: brightness clamp
 	uvec4 misc; // x: directional light count, y: fixed rays, z: frames since reset, w: flags
 	vec4 ambient; // rgb: miss radiance when there is no sky (the environment's ambient colour x energy); w: ddgi_specular (scene shader)
-	vec4 local; // local-light shadow rays (DDGI hits and rt_local_shadows): x: rt_local_near (m), y: 1 = rt_local_cull; z: ddgi_change_rel (0 = absolute change threshold); w: unused
+	vec4 local; // local-light shadow rays (DDGI hits and rt_local_shadows): x: rt_local_near (m), y: 1 = rt_local_cull; z: ddgi_change_rel (0 = absolute change threshold); w: light-input scale of the trace (1 / the camera exposure with ddgi_unexposed, else 1)
 };
 
 #define DDGI_FLAG_RELOCATE 1u
 #define DDGI_FLAG_CLASSIFY 2u
 #define DDGI_FLAG_SHADOWS 4u
+#define DDGI_FLAG_UNEXPOSED 8u // ddgi_unexposed: the volume holds radiance without the camera exposure
+
+// A volume sample's scale in a compute pass of the main view (lit with the main camera's exposure): the ambient gain,
+// times the camera exposure when the volume is stored unexposed (local.w = 1 / exposure; 1 otherwise).
+#define DDGI_VIEW_SCALE(d) ((d).bias.w / max((d).local.w, 1e-20))

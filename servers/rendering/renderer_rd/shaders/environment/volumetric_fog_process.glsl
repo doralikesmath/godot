@@ -271,7 +271,7 @@ vec3 realism_fog_ddgi_radiance(vec3 p_wp, vec3 p_dir_w, float p_aniso, out float
 		sum += irr * w;
 		wsum += w;
 	}
-	return wsum > 0.0 ? sum / wsum * ddgi.bias.w : vec3(0.0);
+	return wsum > 0.0 ? sum / wsum * DDGI_VIEW_SCALE(ddgi) : vec3(0.0);
 }
 #endif
 #ifndef MODE_COPY

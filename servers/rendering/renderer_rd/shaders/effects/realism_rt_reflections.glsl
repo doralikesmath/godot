@@ -342,7 +342,7 @@ void main() {
 #ifdef GATHER
 		// Far field from the world cache: the volume's irradiance at the ray's end, facing along the ray, is the
 		// (cosine-blurred) radiance arriving from beyond it.
-		radiance = frame.misc.w > 0.5 ? ddgi_sample_irradiance(origin + dir * tmax, dir, -dir).rgb * ddgi.bias.w : sky_radiance(dir, frame.sky.z);
+		radiance = frame.misc.w > 0.5 ? ddgi_sample_irradiance(origin + dir * tmax, dir, -dir).rgb * DDGI_VIEW_SCALE(ddgi) : sky_radiance(dir, frame.sky.z);
 #else
 		radiance = sky_radiance(dir, nr.w * frame.sky.z);
 #endif
@@ -376,7 +376,7 @@ void main() {
 			light += directional_lights.data[i].color * directional_lights.data[i].energy * (ndl * vis / M_PI);
 		}
 		if (frame.misc.w > 0.5) {
-			light += ddgi_sample_irradiance(hit, hn, -dir).rgb * ddgi.bias.w;
+			light += ddgi_sample_irradiance(hit, hn, -dir).rgb * DDGI_VIEW_SCALE(ddgi);
 		} else {
 			light += sky_radiance(hn, frame.sky.z); // No volume: the sky's (blurred) light from above the hit.
 		}

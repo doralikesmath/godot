@@ -1174,6 +1174,13 @@ float realism_rt_local_visibility(vec3 p_vertex, vec3 p_normal, vec3 p_light_poi
 #define DDGI_PROBE_DATA(m_texel) texelFetch(sampler2D(ddgi_probe_data, SAMPLER_NEAREST_CLAMP), m_texel, 0)
 #include "../realism_ddgi_inc.glsl"
 
+// The scale of a volume sample in this pass: the ambient gain, times this pass's exposure when the volume is stored
+// without the camera exposure (ddgi_unexposed): the main view's camera exposure, 1 in a reflection-probe capture (whose
+// lights carry no exposure either; the probe is scaled by the view's exposure when sampled).
+float realism_ddgi_scale() {
+	return realism_ddgi_block.data.bias.w * (((realism_ddgi_block.data.misc.w & DDGI_FLAG_UNEXPOSED) != 0u) ? scene_data_block.data.emissive_exposure_normalization : 1.0);
+}
+
 #ifdef REALISM_RAY_QUERY
 // Realism fork: one shadow ray toward a jittered point on the sun disc (TAA resolves the noise).
 // Masked geometry is traced as opaque here (no alpha programs in the scene shader).
@@ -1244,7 +1251,7 @@ vec3 realism_rt_glass_reflection(vec3 p_world_pos, vec3 p_world_dir, vec3 p_view
 		light += directional_lights.data[i].color * directional_lights.data[i].energy * (ndl * vis / M_PI);
 	}
 	if (bool(scene_data_block.data.flags & SCENE_DATA_FLAGS_REALISM_DDGI)) {
-		light += ddgi_sample_irradiance(hit, hn, -p_world_dir).rgb * ddgi.bias.w;
+		light += ddgi_sample_irradiance(hit, hn, -p_world_dir).rgb * realism_ddgi_scale();
 	} else {
 		light += scene_data_block.data.ambient_light_color_energy.rgb;
 	}
@@ -1909,7 +1916,7 @@ void fragment_shader(in SceneData scene_data) {
 		) {
 			vec3 spec_dir_world = normalize(mat3(inv_view_matrix) * mix(reflect(-view, normal), normal, roughness * roughness));
 			vec4 spec_ddgi = ddgi_sample_irradiance((inv_view_matrix * vec4(vertex, 1.0)).xyz, spec_dir_world, normalize(mat3(inv_view_matrix) * view));
-			vec3 spec_irr = spec_ddgi.rgb * realism_ddgi_block.data.bias.w;
+			vec3 spec_irr = spec_ddgi.rgb * realism_ddgi_scale();
 			vec2 blur_uv = vec3_to_oct_with_border(ref_vec, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
 			vec3 sky_blur = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(blur_uv, MAX_ROUGHNESS_LOD), 0.0).rgb;
@@ -2350,7 +2357,7 @@ void fragment_shader(in SceneData scene_data) {
 			vec3 ddgi_normal = normalize(mat3(inv_view_matrix) * indirect_normal);
 			vec3 ddgi_view = normalize(mat3(inv_view_matrix) * view);
 			vec4 ddgi_irr = ddgi_sample_irradiance(ddgi_pos, ddgi_normal, ddgi_view);
-			ambient_light = mix(ambient_light, ddgi_irr.rgb * realism_ddgi_block.data.bias.w, ddgi_irr.a);
+			ambient_light = mix(ambient_light, ddgi_irr.rgb * realism_ddgi_scale(), ddgi_irr.a);
 			if (bool(scene_data.flags & SCENE_DATA_FLAGS_REALISM_RT_GATHER)) {
 				// The final gather (opaque passes): near-field rays + the volume as the far field, per pixel.
 				vec4 rtg = texelFetch(sampler2D(realism_rt_gather, SAMPLER_NEAREST_CLAMP), ivec2(gl_FragCoord.xy), 0);

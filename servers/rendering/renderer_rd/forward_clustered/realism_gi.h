@@ -68,6 +68,7 @@ public:
 		bool radiance_valid = false;
 		Basis sky_orientation;
 		float ibl_exposure = 1.0; // As the scene shader's IBL_exposure_normalization.
+		float exposure = 1.0; // The camera's exposure normalization (light energies in the light buffers carry it).
 		uint32_t directional_light_count = 0;
 		Transform3D cam_transform; // The directional light buffer is in this camera's view space.
 		Color ambient_color; // Linear ambient colour x energy: the miss radiance when there is no sky.
