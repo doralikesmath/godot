@@ -1764,7 +1764,7 @@ void RenderForwardClustered::_realism_build_local_lights(const RenderDataRD *p_r
 	}
 	uint64_t identity = 14695981039346656037ull;
 	uint32_t atlasless = 0;
-	const int atlasless_mode = Realism::get_singleton() ? int(Realism::get_singleton()->get_param("rt_local_atlasless", 1.0f)) : 1;
+	const int atlasless_mode = Realism::get_singleton() ? int(Realism::get_singleton()->get_param("rt_local_atlasless", 0.0f)) : 0;
 	// Volumetric fog samples the positional atlas for every shadowed light: no stand-in shadows then.
 	const bool fog_on = p_render_data->environment.is_valid() && environment_get_volumetric_fog_enabled(p_render_data->environment);
 	RendererRD::LightStorage *ls = RendererRD::LightStorage::get_singleton();
@@ -1825,8 +1825,9 @@ void RenderForwardClustered::_realism_build_local_lights(const RenderDataRD *p_r
 			map_entry = mapped ? ((t << 16) | idx) : 0xFFFFFFFFu;
 			if (mapped && (l.flags & 4u) && l.shadow_opacity > 0.001f && !fwd_shadowed) {
 				// A shadowed light without a positional atlas slot (the atlas holds a limited number; Godot then draws the
-				// light unshadowed). rt_local_atlasless: 1 (default) = shade it with the many-light ratio like the others
-				// (consistent: every shadowed light is ray traced); 0 = leave it unshadowed and out of the ratio.
+				// light unshadowed). rt_local_atlasless: 0 (default) = as with shadow maps, it stays unshadowed, and out of the
+				// ratio and the tile masks; 1 = shade it with the many-light ratio like the others (every shadowed light
+				// ray traced; house night: darker, FLIP 0.2980 -> 0.2992, the scene already renders at 0.8x Cycles).
 				atlasless++;
 				if (atlasless_mode == 0 || fog_on) {
 					l.flags &= ~4u;
