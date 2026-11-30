@@ -133,6 +133,7 @@ private:
 		// update_light_buffers() call numbered realism_buffer_serial.
 		uint32_t realism_buffer_index = 0;
 		uint64_t realism_buffer_serial = 0;
+		bool realism_buffer_shadowed = false; // Its LightData got a shadow (an atlas slot) in that call.
 
 		LightInstance() {}
 	};
@@ -685,14 +686,21 @@ public:
 
 	// Realism fork (rt_local_light_cull): the light instance's index in the light buffer of its type (omni, spot or
 	// area) written by the latest update_light_buffers() call; false if that call left it out.
-	bool light_instance_get_realism_buffer_index(RID p_light_instance, uint32_t &r_index) {
+	// r_shadowed: whether its LightData has a shadow (a positional atlas slot) this frame.
+	bool light_instance_get_realism_buffer_index(RID p_light_instance, uint32_t &r_index, bool *r_shadowed = nullptr) {
 		const LightInstance *li = light_instance_owner.get_or_null(p_light_instance);
 		if (li == nullptr || li->realism_buffer_serial != realism_light_buffer_serial || realism_light_buffer_serial == 0) {
 			return false;
 		}
 		r_index = li->realism_buffer_index;
+		if (r_shadowed) {
+			*r_shadowed = li->realism_buffer_shadowed;
+		}
 		return true;
 	}
+	// Realism fork (rt_local_atlasless = 1): give a light of the current light buffers a shadow opacity although it has
+	// no positional atlas slot, so the Forward+ passes shade it with the many-light ratio (its map is never sampled).
+	void realism_set_buffer_shadow_opacity(RSE::LightType p_type, uint32_t p_index, float p_opacity);
 
 	_FORCE_INLINE_ uint32_t light_instance_get_cull_mask(RID p_light_instance) {
 		LightInstance *li = light_instance_owner.get_or_null(p_light_instance);

@@ -1763,6 +1763,10 @@ void RenderForwardClustered::_realism_build_local_lights(const RenderDataRD *p_r
 		r_map->clear();
 	}
 	uint64_t identity = 14695981039346656037ull;
+	uint32_t atlasless = 0;
+	const int atlasless_mode = Realism::get_singleton() ? int(Realism::get_singleton()->get_param("rt_local_atlasless", 1.0f)) : 1;
+	// Volumetric fog samples the positional atlas for every shadowed light: no stand-in shadows then.
+	const bool fog_on = p_render_data->environment.is_valid() && environment_get_volumetric_fog_enabled(p_render_data->environment);
 	RendererRD::LightStorage *ls = RendererRD::LightStorage::get_singleton();
 	const bool physical = is_using_physical_light_units();
 	const float exposure = p_render_data->camera_attributes.is_valid() ? RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes) : 1.0f;
@@ -1812,12 +1816,28 @@ void RenderForwardClustered::_realism_build_local_lights(const RenderDataRD *p_r
 		l.flags = (type == RSE::LIGHT_SPOT ? 1u : (type == RSE::LIGHT_AREA ? 2u : 0u)) | (ls->light_has_shadow(gl.light) ? 4u : 0u);
 		l.size = ls->light_get_param(gl.light, RSE::LIGHT_PARAM_SIZE);
 		l.shadow_opacity = ls->light_get_param(gl.light, RSE::LIGHT_PARAM_SHADOW_OPACITY);
-		r_out.push_back(l);
+		uint32_t map_entry = 0xFFFFFFFFu;
 		if (r_map) {
 			uint32_t idx = 0;
-			const bool mapped = gl.instance.is_valid() && ls->owns_light_instance(gl.instance) && ls->light_instance_get_realism_buffer_index(gl.instance, idx) && idx < 0xFFFFu;
+			bool fwd_shadowed = false;
+			const bool mapped = gl.instance.is_valid() && ls->owns_light_instance(gl.instance) && ls->light_instance_get_realism_buffer_index(gl.instance, idx, &fwd_shadowed) && idx < 0xFFFFu;
 			const uint32_t t = type == RSE::LIGHT_SPOT ? 1u : (type == RSE::LIGHT_AREA ? 2u : 0u);
-			r_map->push_back(mapped ? ((t << 16) | idx) : 0xFFFFFFFFu);
+			map_entry = mapped ? ((t << 16) | idx) : 0xFFFFFFFFu;
+			if (mapped && (l.flags & 4u) && l.shadow_opacity > 0.001f && !fwd_shadowed) {
+				// A shadowed light without a positional atlas slot (the atlas holds a limited number; Godot then draws the
+				// light unshadowed). rt_local_atlasless: 1 (default) = shade it with the many-light ratio like the others
+				// (consistent: every shadowed light is ray traced); 0 = leave it unshadowed and out of the ratio.
+				atlasless++;
+				if (atlasless_mode == 0 || fog_on) {
+					l.flags &= ~4u;
+				} else {
+					ls->realism_set_buffer_shadow_opacity(type, idx, l.shadow_opacity);
+				}
+			}
+		}
+		r_out.push_back(l);
+		if (r_map) {
+			r_map->push_back(map_entry);
 		}
 		const uint64_t id = gl.light.get_id();
 		for (int b = 0; b < 8; b++) {
@@ -1826,6 +1846,9 @@ void RenderForwardClustered::_realism_build_local_lights(const RenderDataRD *p_r
 	}
 	if (r_identity) {
 		*r_identity = identity;
+	}
+	if (r_map && Realism::get_singleton()) {
+		Realism::get_singleton()->set_stat("rt_local_atlasless", double(atlasless));
 	}
 }
 

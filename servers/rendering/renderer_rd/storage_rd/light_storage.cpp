@@ -294,6 +294,14 @@ void LightStorage::light_set_negative(RID p_light, bool p_enable) {
 	light->negative = p_enable;
 }
 
+void LightStorage::realism_set_buffer_shadow_opacity(RSE::LightType p_type, uint32_t p_index, float p_opacity) {
+	LightData *arr = p_type == RSE::LIGHT_OMNI ? omni_lights : (p_type == RSE::LIGHT_SPOT ? spot_lights : area_lights);
+	RID buf = p_type == RSE::LIGHT_OMNI ? omni_light_buffer : (p_type == RSE::LIGHT_SPOT ? spot_light_buffer : area_light_buffer);
+	ERR_FAIL_COND(arr == nullptr || buf.is_null() || p_index >= max_lights);
+	arr[p_index].shadow_opacity = p_opacity;
+	RD::get_singleton()->buffer_update(buf, p_index * sizeof(LightData) + offsetof(LightData, shadow_opacity), sizeof(float), &arr[p_index].shadow_opacity);
+}
+
 void LightStorage::light_set_cull_mask(RID p_light, uint32_t p_mask) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
@@ -1241,6 +1249,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 		}
 
 		light_instance->cull_mask = light->cull_mask;
+		light_instance->realism_buffer_shadowed = light_data.shadow_opacity > 0.001f;
 
 		// hook for subclass to do further processing.
 		RendererSceneRenderRD::get_singleton()->setup_added_light(type, light_transform, radius, spot_angle, area_size);
