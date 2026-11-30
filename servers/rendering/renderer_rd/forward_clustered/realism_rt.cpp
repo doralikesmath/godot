@@ -863,7 +863,7 @@ RID RealismRT::_shadow_mask(bool p_local, const Ref<RenderSceneBuffersRD> &p_rb,
 	pc.temporal_alpha = CLAMP(realism ? realism->get_param("rt_temporal_alpha", 0.15f) : 0.15f, 0.01f, 1.0f);
 	if (p_local) {
 		// rt_local_spp lights picked (one ray each) per traced pixel and frame; the ratio converges over the history.
-		pc.spp = uint32_t(CLAMP(realism ? realism->get_param("rt_local_spp", 1.0f) : 1.0f, 1.0f, 16.0f));
+		pc.spp = uint32_t(CLAMP(realism ? realism->get_param("rt_local_spp", 1.0f) : 1.0f, 1.0f, 4.0f));
 		pc.temporal_alpha = CLAMP(realism ? realism->get_param("rt_local_temporal_alpha", 0.05f) : 0.05f, 0.01f, 1.0f);
 		pc.local_count = local_light_count;
 		pc.local_near = realism ? realism->get_param("rt_local_near", 0.0f) : 0.0f;
@@ -881,6 +881,10 @@ RID RealismRT::_shadow_mask(bool p_local, const Ref<RenderSceneBuffersRD> &p_rb,
 	// Mobile budget for the filter (the 3 a-trous passes cost more than the trace at 720p on the M5: 2.85 vs 1.80 ms):
 	// rt_denoise_taps 25 (5x5, default) or 9 (3x3); rt_denoise_passes 1-3 (steps 1, 2, 4; default 3).
 	pc.denoise_radius = (realism ? realism->get_param("rt_denoise_taps", 25.0f) : 25.0f) <= 9.0f ? 1 : 2;
+	if (p_local) {
+		// rt_local_denoise_taps: 9 (3x3 B-spline, default; three passes still reach +-7 px) or 25 (5x5).
+		pc.denoise_radius = (realism ? realism->get_param("rt_local_denoise_taps", 9.0f) : 9.0f) <= 9.0f ? 1 : 2;
+	}
 	// rt_denoise_skip 1: converged fully lit / umbra pixels whose 4 cross neighbours agree keep their value (bit 8).
 	if (realism && realism->get_param("rt_denoise_skip", 0.0f) > 0.5f) {
 		pc.denoise_radius |= 0x100;

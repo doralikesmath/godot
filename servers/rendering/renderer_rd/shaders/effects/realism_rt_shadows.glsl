@@ -469,51 +469,63 @@ void main() {
 		vec3 world_pos = (frame.cam_to_world * vec4(view_pos, 1.0)).xyz;
 		vec3 n = normalize(mat3(frame.cam_to_world) * decode_normal_view(p));
 		vec3 origin = world_pos + n * (params.normal_bias * (1.0 + 0.02 * lin_depth));
-		// Total unshadowed weight of the shadowed lights (first pass), then spp picks by inverting the CDF with
-		// stratified blue-noise numbers (interleaved gradient noise, rotated per frame): neighbouring pixels pick
-		// different lights in proportion, which the a-trous passes average far better than independent picks.
+		// spp picks in proportion to the shadowed lights' unshadowed weights, in one pass: a streaming reservoir per pick
+		// driven by a single uniform that is rescaled at every candidate (keep: u < w/S -> u /= w/S, else
+		// u = (u - w/S) / (1 - w/S)). The pick is then a monotone function of u (an inverse CDF in reverse order), so
+		// stratified blue-noise u (interleaved gradient noise rotated per frame) makes neighbouring pixels pick different
+		// lights in proportion, which the a-trous passes average far better than independent picks.
+		const uint MAX_PICKS = 4u;
+		uint spp = clamp(params.spp, 1u, MAX_PICKS);
+		float u0 = ign(vec2(p) + 5.588238 * float(params.frame_index));
+		float u[MAX_PICKS];
+		uint pick[MAX_PICKS];
+		for (uint j = 0u; j < MAX_PICKS; j++) {
+			u[j] = fract(u0 + float(j) / float(spp));
+			pick[j] = 0xFFFFFFFFu;
+		}
 		float wsum = 0.0;
 		for (uint i = 0u; i < params.local_count; i++) {
-			if ((local_lights.data[i].flags & 4u) != 0u && local_lights.data[i].shadow_opacity > 0.001) {
-				wsum += max(dot(local_light_unshadowed(i, world_pos, n), vec3(0.2126, 0.7152, 0.0722)), 0.0);
+			if ((local_lights.data[i].flags & 4u) == 0u || local_lights.data[i].shadow_opacity <= 0.001) {
+				continue;
+			}
+			float w = dot(local_light_unshadowed(i, world_pos, n), vec3(0.2126, 0.7152, 0.0722));
+			if (w <= 0.0) {
+				continue;
+			}
+			wsum += w;
+			float q = w / wsum;
+			for (uint j = 0u; j < spp; j++) {
+				if (u[j] < q) {
+					pick[j] = i;
+					u[j] = u[j] / q;
+				} else {
+					u[j] = (u[j] - q) / max(1.0 - q, 1e-7);
+				}
 			}
 		}
 		if (wsum > 0.0) {
-			uint spp = clamp(params.spp, 1u, 16u);
-			float fi = float(params.frame_index);
-			float u0 = ign(vec2(p) + 5.588238 * fi);
 			uint rng = (uint(p.x) * 73856093u) ^ (uint(p.y) * 19349663u) ^ (params.frame_index * 83492791u);
 			float vsum = 0.0;
 			float pen_sum = 0.0;
 			uint blocked = 0u;
 			uint k = 0u;
-			float target = (u0 + 0.0) / float(spp) * wsum;
-			float cdf = 0.0;
-			// One pass over the lights serves every pick: the targets are increasing.
-			for (uint i = 0u; i < params.local_count && k < spp; i++) {
-				if ((local_lights.data[i].flags & 4u) == 0u || local_lights.data[i].shadow_opacity <= 0.001) {
+			for (uint j = 0u; j < spp; j++) {
+				uint i = pick[j];
+				if (i == 0xFFFFFFFFu) {
 					continue;
 				}
-				float w = max(dot(local_light_unshadowed(i, world_pos, n), vec3(0.2126, 0.7152, 0.0722)), 0.0);
-				if (w <= 0.0) {
-					continue;
+				float radius;
+				vec3 target_pt = local_light_point(i, world_pos, rng, radius);
+				float t;
+				float v = local_visibility(origin, target_pt, t);
+				vsum += mix(1.0, v, local_lights.data[i].shadow_opacity);
+				if (v < 0.5) {
+					// Penumbra on the receiver ~ blocker distance x emitter size / (blocker -> emitter distance).
+					float D = distance(origin, target_pt);
+					pen_sum += t * 2.0 * radius / max(D - t, 0.01);
+					blocked++;
 				}
-				cdf += w;
-				while (k < spp && cdf >= target) {
-					float radius;
-					vec3 target_pt = local_light_point(i, world_pos, rng, radius);
-					float t;
-					float v = local_visibility(origin, target_pt, t);
-					vsum += mix(1.0, v, local_lights.data[i].shadow_opacity);
-					if (v < 0.5) {
-						// Penumbra on the receiver ~ blocker distance x emitter size / (blocker -> emitter distance).
-						float D = distance(origin, target_pt);
-						pen_sum += t * 2.0 * radius / max(D - t, 0.01);
-						blocked++;
-					}
-					k++;
-					target = (u0 + float(k)) / float(spp) * wsum;
-				}
+				k++;
 			}
 			if (k > 0u) {
 				vis = vsum / float(k);
