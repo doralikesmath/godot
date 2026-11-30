@@ -80,7 +80,12 @@ static const RealismPreset _presets[] = {
 			// noise at 1080p (architect 22.15 / 23.62 -> 21.6-21.8 / 23.3-23.5 ms); 20-launch gate clean (gate_spec).
 			// Re-measured with params reset per capture config (q3-engine4): test room 0.552 -> 0.340, S2 0.4177 -> 0.4144,
 			// architect 0.3500 -> 0.3508.
-			"ddgi_specular=1" },
+			"ddgi_specular=1,"
+			// Many-light shadows (q3-engine5): shadowed lamps share one denoised RT ratio instead of a shadow map each.
+			// v1.2 (235e9f1), interleaved FLIP vs Cycles: house night (105 shadowed lamps) 0.3252 -> 0.2984, test room night
+			// 0.1391 -> 0.1383, day identical; 1080p night living_sun 28.16 -> 19.32 ms, kitchen 22.91 -> 15.89, bed01
+			// 19.51 -> 15.91 (day unchanged). Gate: 20/20 clean launches of the night variant (godot_586f943_gate).
+			"rt_local_stochastic=1" },
 	// (engine_fixes, the clearcoat reflection-vector fix, is not in a preset: interleaved A/B on the architect, b28,
 	// ext_front 0.213 -> 0.220, bed02 / kitchen / living within 0.001.)
 };
