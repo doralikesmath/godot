@@ -568,8 +568,12 @@ void main() {
 		vec3 res = wsum > 1e-4 ? sum / wsum : prev.rgb;
 		if (!first) {
 			vec3 delta = res - prev.rgb;
-			if (max(abs(delta.x), max(abs(delta.y), abs(delta.z))) > ddgi.relocate.z) {
-				h = max(0.0, h - 0.75); // Large change: adapt faster.
+			// Large change: adapt faster. ddgi_change_rel > 0 (local.z): relative to the texel's brightness, so ray noise
+			// in a bright probe doesn't keep switching its history off (the absolute ddgi_change_threshold depends on
+			// the scene's light units); otherwise the absolute threshold.
+			float change_thr = ddgi.local.z > 0.0 ? ddgi.local.z * max(max(max(prev.r, max(prev.g, prev.b)), max(res.r, max(res.g, res.b))), 1e-4) : ddgi.relocate.z;
+			if (max(abs(delta.x), max(abs(delta.y), abs(delta.z))) > change_thr) {
+				h = max(0.0, h - 0.75);
 			}
 			if (length(delta) > ddgi.relocate.w) {
 				res = prev.rgb + delta * 0.25; // Clamp single-frame spikes.

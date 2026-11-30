@@ -682,6 +682,9 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 	// a shade or a recessed can, seen from its own lamp). Two-sided materials always block.
 	u.local[0] = MAX(_p("rt_local_near", 0.0f), 0.0f);
 	u.local[1] = _p("rt_local_cull", 0.0f) > 0.5f ? 1.0f : 0.0f;
+	// ddgi_change_rel > 0: the blend's fast adaptation triggers on a change larger than this fraction of the texel's
+	// brightness (unit-independent) instead of the absolute ddgi_change_threshold.
+	u.local[2] = MAX(_p("ddgi_change_rel", 0.0f), 0.0f);
 	u.misc[3] = (_p("ddgi_relocate", 1.0f) > 0.5f ? 1u : 0u) | (_p("ddgi_classify", 1.0f) > 0.5f ? 2u : 0u) | (_p("ddgi_shadows", 1.0f) > 0.5f ? 4u : 0u);
 	// ddgi_behind_outdoor = f > 0: the behind-plane fade (ddgi_behind_weight) only applies to "outdoor" probes, whose
 	// fixed rays escape to the sky more than fraction f (above a roof slab, outside a wall); bits 8-15 of misc.w.
