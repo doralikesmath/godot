@@ -889,12 +889,12 @@ RID RealismRT::_shadow_mask(bool p_local, const Ref<RenderSceneBuffersRD> &p_rb,
 		pc.local_pen_floor_px = realism ? realism->get_param("rt_local_denoise_px", 6.0f) : 6.0f;
 		pc.normal_bias = realism ? realism->get_param("rt_local_normal_bias", 0.01f) : 0.01f;
 	}
-	// rt_local_light_cull (v2, default on): per 16 px tile, the shadowed lights that the picks found blocked there (and
+	// rt_local_light_cull (v2; engine default off, on in realtime_high): per 16 px tile, the shadowed lights that the picks found blocked there (and
 	// never visible over the last CULL_RING frames) are dropped from the tile, and the Forward+ opaque pass skips them.
 	bool cull = false;
 	if (p_local) {
 		RD *rdl = RD::get_singleton();
-		cull = cull_have_map && light_map_buffer.is_valid() && (realism ? realism->get_param("rt_local_light_cull", 1.0f) : 1.0f) > 0.5f;
+		cull = cull_have_map && light_map_buffer.is_valid() && (realism ? realism->get_param("rt_local_light_cull", 0.0f) : 0.0f) > 0.5f;
 		const Size2i tiles((size.x + CULL_TILE - 1) / CULL_TILE, (size.y + CULL_TILE - 1) / CULL_TILE);
 		if (light_cull_buffer.is_null() || tiles != cull_tiles) {
 			for (RID *b : { &light_cull_buffer, &forward_mask_buffer }) {
