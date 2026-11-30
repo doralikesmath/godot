@@ -85,7 +85,13 @@ static const RealismPreset _presets[] = {
 			// v1.2 (235e9f1), interleaved FLIP vs Cycles: house night (105 shadowed lamps) 0.3252 -> 0.2984, test room night
 			// 0.1391 -> 0.1383, day identical; 1080p night living_sun 28.16 -> 19.32 ms, kitchen 22.91 -> 15.89, bed01
 			// 19.51 -> 15.91 (day unchanged). Gate: 20/20 clean launches of the night variant (godot_586f943_gate).
-			"rt_local_stochastic=1" },
+			"rt_local_stochastic=1,"
+			// Many-light shadows v2 (q3-engine6): per-tile light lists from the RT picks (lights found blocked over a 16 px
+			// tile are skipped by the forward pass) and MIS picks over the kept lights. Interleaved FLIP vs Cycles: house
+			// night 0.2984 -> 0.2966, test room night 0.1382 -> 0.1378, day unchanged, wall blotches mostly gone; 1080p
+			// night living_sun 19.4 -> 16.2 ms, kitchen 16.0 -> 12.9, bed01 14.6 -> 13.4 (day +0.08 ms). Gate: 20/20
+			// clean launches of the night variant (godot_77f51b7_gate).
+			"rt_local_light_cull=1" },
 	// (engine_fixes, the clearcoat reflection-vector fix, is not in a preset: interleaved A/B on the architect, b28,
 	// ext_front 0.213 -> 0.220, bed02 / kitchen / living within 0.001.)
 };
