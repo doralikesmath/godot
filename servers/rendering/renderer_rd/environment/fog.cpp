@@ -1205,7 +1205,8 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 	params.realism_sun[0] = realism_trace_sun ? 1.0f : 0.0f;
 	params.realism_sun[1] = p_settings.realism_occlusion ? 1.0f : 0.0f;
 	params.realism_sun[2] = p_settings.realism_max_distance;
-	params.realism_sun[3] = 0.0f;
+	// fog_ray_length (q3-engine7): integrate each froxel slice over its length along the view ray, not its planar depth.
+	params.realism_sun[3] = (Realism::get_singleton() && Realism::get_singleton()->get_param("fog_ray_length", 0.0f) > 0.5f) ? 1.0f : 0.0f;
 	params.realism_gi[0] = realism_fog_ray_query && p_settings.realism_ddgi_params.is_valid() ? p_settings.realism_gi_weight : 0.0f;
 	params.realism_gi[1] = p_settings.realism_gi_phase;
 	params.realism_gi[2] = 0.0f;

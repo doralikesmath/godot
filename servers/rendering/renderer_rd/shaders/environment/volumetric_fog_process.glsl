@@ -194,7 +194,7 @@ layout(set = 0, binding = 15, std140) uniform Params {
 	mat3 radiance_inverse_xform;
 
 	vec4 realism_cam_origin; // Realism fork: xyz = camera position (world); w unused.
-	vec4 realism_sun; // Realism fork (rt_fog_shadows): x > 0.5 = trace the first shadowed directional light; y > 0.5 = rt_fog_occlusion; z = max ray length; w unused.
+	vec4 realism_sun; // Realism fork (rt_fog_shadows): x > 0.5 = trace the first shadowed directional light; y > 0.5 = rt_fog_occlusion; z = max ray length; w > 0.5 = fog_ray_length.
 	vec4 realism_gi; // Realism fork (rt_fog_gi): x = weight of the DDGI volume as the ambient light; y = phase-aware weight (rt_fog_gi_phase); zw unused.
 }
 params;
@@ -986,6 +986,16 @@ void main() {
 		float z = get_depth_at_pos(fog_cell_size.z, i);
 		//get distance from previous pos
 		float d = abs(prev_z - z);
+		if (params.realism_sun.w > 0.5) {
+			// Realism fork (fog_ray_length): the slices are planes of constant view depth, so a view ray crosses a
+			// slice over its depth step divided by the cosine of the ray's angle to the view axis; stock Godot integrates
+			// the planar step, which thins the fog (in-scattering and extinction alike) toward the frame's edges (by
+			// 37 % in the corners at a 62 degree vertical fov, 16:9).
+			float zu = pow((float(i) + 0.5) * fog_cell_size.z, params.detail_spread);
+			vec2 half_xy = ((vec2(pos.xy) + 0.5) * fog_cell_size.xy * 2.0 - 1.0) * mix(params.fog_frustum_size_begin, params.fog_frustum_size_end, vec2(zu));
+			float vz = max(params.fog_frustum_end * zu, 1e-4);
+			d *= length(vec3(half_xy, vz)) / vz;
+		}
 		//compute transmittance using beer's law
 		float transmittance = exp(-d * fog.a);
 
