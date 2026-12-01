@@ -131,7 +131,10 @@ static const RealismPreset _presets[] = {
 			// q3-engine10: a cell-space filter in each cell's plane (wc_filter, the day "clouds" on sunlit walls) and a
 			// dithered LOD pick on screen (wc_lod_dither, no seam at LOD boundaries). FLIP, wall mottling and 1080p cost per
 			// scene in REALISM.md ("World radiance cache").
-			"wc_enable=1,wc_screen=1,wc_refl_hits=1,wc_cell_size=0.1,wc_hit_volume=0,wc_filter=2,wc_filter_sigma=3,wc_lod_dither=0.5" },
+			"wc_enable=1,wc_screen=1,wc_refl_hits=1,wc_cell_size=0.1,wc_hit_volume=0,wc_filter=2,wc_filter_sigma=3,wc_lod_dither=0.5,"
+			// q3-engine10: GI probe and world-cache hits on lightmapped surfaces read the lightmap (ddgi_lightmap_hits): in a
+			// lightmapped layout the unbaked furniture gets the bake's bounce light (REALISM.md "Lightmaps at GI hits").
+			"ddgi_lightmap_hits=1" },
 	// (engine_fixes, the clearcoat reflection-vector fix, is not in a preset: interleaved A/B on the architect, b28,
 	// ext_front 0.213 -> 0.220, bed02 / kitchen / living within 0.001.)
 };
