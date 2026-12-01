@@ -46,6 +46,8 @@ layout(location = 0) in vec2 uv_interp;
 
 layout(set = 0, binding = 0) uniform SAMPLER_FORMAT source_color;
 layout(set = 1, binding = 0) uniform sampler2D source_auto_exposure;
+// Realism fork (local_exposure): blurred log2 luminance of the frame before exposure, low resolution (black when off).
+layout(set = 1, binding = 1) uniform sampler2D realism_local_lum;
 layout(set = 2, binding = 0) uniform SAMPLER_FORMAT source_glow;
 layout(set = 2, binding = 1) uniform sampler2D glow_map; // TODO needs multiview support
 
@@ -873,6 +875,35 @@ void main() {
 	}
 
 	color.rgb *= exposure;
+
+	// Realism fork (local_exposure, Unreal-style local tone mapping): the pixel's local base luminance (the blurred log2
+	// luminance, upsampled edge-aware: each of the 4 nearest low-res texels weighted bilinearly and by its log-luminance
+	// distance to the pixel's, sigma realism_param2 stops) is pulled toward middle grey by the contrast scale above
+	// it (realism_param0, highlights) or below it (realism_param1, shadows): exposure x 2^((base - log2 0.18) x (scale - 1)).
+	if (params.realism_param0 >= 0.0) {
+		float l = log2(max(dot(color.rgb, vec3(0.2126, 0.7152, 0.0722)), 1e-8));
+		vec2 lsize = vec2(textureSize(realism_local_lum, 0));
+		vec2 f = uv_interp * lsize - 0.5;
+		vec2 fl = floor(f);
+		vec2 t = f - fl;
+		float le = log2(max(exposure, 1e-20));
+		float s = 0.0;
+		float w = 0.0;
+		for (int i = 0; i < 4; i++) {
+			ivec2 o = ivec2(i & 1, i >> 1);
+			ivec2 q = clamp(ivec2(fl) + o, ivec2(0), ivec2(lsize) - 1);
+			float lt = texelFetch(realism_local_lum, q, 0).r + le;
+			float wb = (o.x == 1 ? t.x : 1.0 - t.x) * (o.y == 1 ? t.y : 1.0 - t.y);
+			float dr = (l - lt) / max(params.realism_param2, 0.05);
+			float wt = wb * exp(-0.5 * dr * dr) + 1e-4 * wb;
+			s += lt * wt;
+			w += wt;
+		}
+		float base = s / max(w, 1e-8);
+		float d = base - log2(0.18);
+		float k = d > 0.0 ? params.realism_param0 : params.realism_param1;
+		color.rgb *= exp2(d * (k - 1.0));
+	}
 
 	// Single-pass FXAA and pre-tonemap glow.
 	if (bool(params.flags & FLAG_USE_FXAA)) {

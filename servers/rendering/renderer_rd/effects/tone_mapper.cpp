@@ -33,6 +33,7 @@
 #include "servers/rendering/realism.h"
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 
 using namespace RendererRD;
@@ -108,6 +109,9 @@ ToneMapper::ToneMapper(bool p_use_mobile_version) {
 }
 
 ToneMapper::~ToneMapper() {
+	if (realism_le.initialized) {
+		realism_le.shader.version_free(realism_le.shader_version);
+	}
 	if (using_mobile_version) {
 		tonemap_mobile.shader.version_free(tonemap_mobile.shader_version);
 	} else {
@@ -197,6 +201,20 @@ void ToneMapper::tonemapper(RID p_source_color, RID p_dst_framebuffer, const Ton
 	u_exposure_texture.append_id(default_sampler);
 	u_exposure_texture.append_id(p_settings.exposure_texture);
 
+	// Realism fork (local_exposure): the blurred log2 luminance (a black stand-in when off).
+	RD::Uniform u_local_exposure;
+	u_local_exposure.uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
+	u_local_exposure.binding = 1;
+	u_local_exposure.append_id(nearest_sampler);
+	u_local_exposure.append_id(p_settings.realism_local_exposure.is_valid() ? p_settings.realism_local_exposure : TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
+	if (p_settings.realism_local_exposure.is_valid()) {
+		tonemap.push_constant.realism_params[0] = p_settings.realism_local_exposure_params[0];
+		tonemap.push_constant.realism_params[1] = p_settings.realism_local_exposure_params[1];
+		tonemap.push_constant.realism_params[2] = p_settings.realism_local_exposure_params[2];
+	} else {
+		tonemap.push_constant.realism_params[0] = -1.0f;
+	}
+
 	RD::Uniform u_glow_texture;
 	u_glow_texture.uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
 	u_glow_texture.binding = 0;
@@ -221,13 +239,84 @@ void ToneMapper::tonemapper(RID p_source_color, RID p_dst_framebuffer, const Ton
 	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(p_dst_framebuffer);
 	RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, tonemap.pipelines[mode].get_render_pipeline(RD::INVALID_ID, RD::get_singleton()->framebuffer_get_format(p_dst_framebuffer), false, RD::get_singleton()->draw_list_get_current_pass()));
 	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 0, u_source_color), 0);
-	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 1, u_exposure_texture), 1);
+	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 1, u_exposure_texture, u_local_exposure), 1);
 	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 2, u_glow_texture, u_glow_map), 2);
 	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 3, u_color_correction_texture), 3);
 
 	RD::get_singleton()->draw_list_set_push_constant(draw_list, &tonemap.push_constant, sizeof(TonemapPushConstant));
 	RD::get_singleton()->draw_list_draw(draw_list, false, 1u, 3u);
 	RD::get_singleton()->draw_list_end();
+}
+
+RID ToneMapper::realism_local_exposure(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_source_color, Size2i p_source_size, float p_luminance_multiplier, int p_divisor, float p_sigma) {
+	// Realism fork (local_exposure): mean log2 luminance per block of the HDR frame (before exposure), then a separable
+	// Gaussian blur; the tonemap pass upsamples it edge-aware and moves each pixel's exposure toward middle grey by the
+	// contrast scales (see tonemap.glsl).
+	RD *rd = RD::get_singleton();
+	UniformSetCacheRD *cache = UniformSetCacheRD::get_singleton();
+	MaterialStorage *mst = MaterialStorage::get_singleton();
+	if (!realism_le.initialized) {
+		Vector<String> modes;
+		modes.push_back("\n#define MODE_DOWNSAMPLE\n");
+		modes.push_back("\n#define MODE_BLUR\n");
+		realism_le.shader.initialize(modes);
+		realism_le.shader_version = realism_le.shader.version_create();
+		for (int i = 0; i < 2; i++) {
+			realism_le.pipelines[i] = rd->compute_pipeline_create(realism_le.shader.version_get_shader(realism_le.shader_version, i));
+		}
+		realism_le.initialized = true;
+	}
+	const Size2i internal = p_source_size;
+	const int div = CLAMP(p_divisor, 2, 64);
+	const Size2i size(MAX(1, (internal.x + div - 1) / div), MAX(1, (internal.y + div - 1) / div));
+	const StringName ctx = SNAME("realism_local_exposure");
+	if (p_render_buffers->has_texture(ctx, SNAME("a"))) {
+		const RD::TextureFormat tf = rd->texture_get_format(p_render_buffers->get_texture(ctx, SNAME("a")));
+		if (int(tf.width) != size.x || int(tf.height) != size.y) {
+			p_render_buffers->clear_context(ctx);
+		}
+	}
+	if (!p_render_buffers->has_texture(ctx, SNAME("a"))) {
+		const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+		p_render_buffers->create_texture(ctx, SNAME("a"), RD::DATA_FORMAT_R16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size, 1, 1, true);
+		p_render_buffers->create_texture(ctx, SNAME("b"), RD::DATA_FORMAT_R16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size, 1, 1, true);
+	}
+	const RID ta = p_render_buffers->get_texture(ctx, SNAME("a"));
+	const RID tb = p_render_buffers->get_texture(ctx, SNAME("b"));
+	const RID linear = mst->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	const RID nearest = mst->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	struct {
+		int32_t dest_size[2];
+		int32_t dir[2];
+		float sigma;
+		float luminance_multiplier;
+		float pad[2];
+	} pc = {};
+	pc.dest_size[0] = size.x;
+	pc.dest_size[1] = size.y;
+	pc.sigma = MAX(p_sigma, 0.01f);
+	pc.luminance_multiplier = p_luminance_multiplier;
+	RD::ComputeListID cl = rd->compute_list_begin();
+	auto pass = [&](int p_mode, RID p_src, RID p_sampler, RID p_dst) {
+		RID sh = realism_le.shader.version_get_shader(realism_le.shader_version, p_mode);
+		RD::Uniform u_src(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ p_sampler, p_src }));
+		RD::Uniform u_dst(RD::UNIFORM_TYPE_IMAGE, 0, p_dst);
+		rd->compute_list_bind_compute_pipeline(cl, realism_le.pipelines[p_mode]);
+		rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 0, u_src), 0);
+		rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_dst), 1);
+		rd->compute_list_set_push_constant(cl, &pc, sizeof(pc));
+		rd->compute_list_dispatch_threads(cl, size.x, size.y, 1);
+		rd->compute_list_add_barrier(cl);
+	};
+	pass(0, p_source_color, linear, ta);
+	pc.dir[0] = 1;
+	pc.dir[1] = 0;
+	pass(1, ta, nearest, tb);
+	pc.dir[0] = 0;
+	pc.dir[1] = 1;
+	pass(1, tb, nearest, ta);
+	rd->compute_list_end();
+	return ta;
 }
 
 void ToneMapper::tonemapper_mobile(RID p_source_color, RID p_dst_framebuffer, const TonemapSettings &p_settings) {

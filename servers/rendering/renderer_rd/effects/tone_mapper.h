@@ -33,6 +33,8 @@
 #include "servers/rendering/renderer_rd/pipeline_cache_rd.h"
 #include "servers/rendering/renderer_rd/shaders/effects/tonemap.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/tonemap_mobile.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/effects/realism_local_exposure.glsl.gen.h"
+#include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
 
 namespace RendererRD {
 
@@ -166,7 +168,17 @@ public:
 	ToneMapper(bool p_use_mobile_version);
 	~ToneMapper();
 
+	// Realism fork (local_exposure): the low-res blurred log2 luminance for the tonemap pass (Forward+ path only).
+	struct RealismLocalExposure {
+		RealismLocalExposureShaderRD shader;
+		RID shader_version;
+		RID pipelines[2];
+		bool initialized = false;
+	} realism_le;
+
 	struct TonemapSettings {
+		RID realism_local_exposure; // Realism fork: blurred log2 luminance (realism_local_exposure()); invalid = off
+		float realism_local_exposure_params[3] = { -1.0f, 1.0f, 1.0f }; // highlight scale (< 0 = off), shadow scale, range sigma (stops)
 		bool use_glow = false;
 		RSE::EnvironmentGlowBlendMode glow_mode = RSE::ENV_GLOW_BLEND_MODE_SCREEN;
 		float glow_intensity = 0.3;
@@ -213,6 +225,9 @@ public:
 	};
 
 	void tonemapper(RID p_source_color, RID p_dst_framebuffer, const TonemapSettings &p_settings);
+	// Realism fork (local_exposure): builds the blurred log2-luminance image of p_source_color in p_render_buffers
+	// (1 / p_divisor of the internal size, Gaussian sigma p_sigma texels); returns it.
+	RID realism_local_exposure(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_source_color, Size2i p_source_size, float p_luminance_multiplier, int p_divisor, float p_sigma);
 	void tonemapper_mobile(RID p_source_color, RID p_dst_framebuffer, const TonemapSettings &p_settings);
 	void tonemapper_subpass(RD::DrawListID p_subpass_draw_list, RID p_source_color, RD::FramebufferFormatID p_dst_format_id, const TonemapSettings &p_settings);
 };
