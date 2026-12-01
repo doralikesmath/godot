@@ -165,6 +165,26 @@ void RealismGI::_update_grid(RealismRT *p_rt) {
 		}
 	}
 	float sp = MAX(_p("ddgi_spacing", 0.75f), 0.1f);
+	// ddgi_probe_budget = N > 0: the finest spacing between ddgi_spacing_min (0.5 m) and ddgi_spacing (now a maximum),
+	// in 5 cm steps, whose grid has at most N probes. A small scene (a room) gets a dense grid for the probe count a
+	// large one (a house) already pays at ddgi_spacing: coarse probes, half a cell away from thin walls, leak light
+	// through them and see the room from the wrong vantage point (the CC0 test room renders at 1.5x Cycles with 1 m
+	// probes and 0.2 m walls, 1.2x with 0.5 m).
+	const float probe_budget = _p("ddgi_probe_budget", 0.0f);
+	if (probe_budget > 0.0f && _p("ddgi_spacing_y", -1.0f) < 0.0f) {
+		const float sp_min = CLAMP(_p("ddgi_spacing_min", 0.5f), 0.1f, sp);
+		for (int k = 0; sp_min + 0.05f * k < sp - 1e-4f; k++) {
+			const float s = sp_min + 0.05f * k;
+			int64_t n = 1;
+			for (int a = 0; a < 3; a++) {
+				n *= CLAMP(int64_t(Math::ceil(MAX(mx[a] - mn[a], 0.0f) / s)) + 1, int64_t(2), int64_t(256));
+			}
+			if (n <= int64_t(probe_budget)) {
+				sp = s;
+				break;
+			}
+		}
+	}
 	Vector3 spacing(sp, MAX(_p("ddgi_spacing_y", sp), 0.1f), sp);
 	Vector3i counts;
 	for (int pass = 0; pass < 8; pass++) {
