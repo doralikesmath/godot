@@ -335,7 +335,7 @@ void main() {
 	vec3 origin = world_pos + n * (frame.misc.y * (1.0 + 0.02 * lin_depth));
 
 	rayQueryEXT rq;
-	rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0xFF, origin, 0.0005, dir, tmax);
+	rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0x01, origin, 0.0005, dir, tmax);
 	TRACE_QUERY(rq);
 	vec3 radiance;
 	if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
@@ -369,7 +369,7 @@ void main() {
 			float vis = 1.0;
 			if (directional_lights.data[i].shadow_opacity > 0.001) {
 				rayQueryEXT sq;
-				rayQueryInitializeEXT(sq, tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0xFF, hit + hn * 0.01, 0.0005, L, 2000.0);
+				rayQueryInitializeEXT(sq, tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0x01, hit + hn * 0.01, 0.0005, L, 2000.0);
 				TRACE_QUERY(sq);
 				vis = rayQueryGetIntersectionTypeEXT(sq, true) != gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 - directional_lights.data[i].shadow_opacity : 1.0;
 			}

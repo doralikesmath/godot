@@ -95,6 +95,7 @@ vec3 ddgi_ray_dir(uint p_ray) {
 #define MAX_MASK_TEXTURES 64
 #define ALPHA_PROGRAM_TEXTURE 1u
 #define ALPHA_PROGRAM_PERFORATED 2u
+#define ALPHA_PROGRAM_TRANSMIT 3u // rt_transmittance: never blocks, passes p0.rgb (p0.a = IOR for the Fresnel falloff)
 
 struct DirectionalLightData {
 	vec3 direction;
@@ -237,6 +238,27 @@ bool masked_hit_blocks(uint rec_i, uint prim, vec2 bary, bool front) {
 	return a >= r.p0.x;
 }
 
+// rt_transmittance: the light a transmissive candidate (TLAS mask 0x02) lets through along p_dir. With an IOR (p0.a > 1)
+// and the hit triangle's normal known (GI record), the declared normal-incidence transmittance falls with the Fresnel
+// reflectance (Schlick) at the ray's angle.
+vec3 transmit_factor(uint p_rec_i, uint p_inst, uint p_prim, vec3 p_dir) {
+	MaskedRecord r = mask_rec.data[p_rec_i];
+	vec3 t = r.p0.rgb;
+	if (r.p0.a > 1.0) {
+		GIRecord g = gi_records.data[p_inst];
+		if (g.tri_offset != NO_NORMALS) {
+			vec3 no = oct_to_vec3(unpackSnorm2x16(tri_normals.data[g.tri_offset + p_prim]));
+			vec3 n = normalize(vec3(dot(g.nx, no), dot(g.ny, no), dot(g.nz, no)));
+			float f0 = (r.p0.a - 1.0) / (r.p0.a + 1.0);
+			f0 *= f0;
+			float c = clamp(abs(dot(n, p_dir)), 0.0, 1.0);
+			float f = f0 + (1.0 - f0) * pow(1.0 - c, 5.0);
+			t *= (1.0 - f) / (1.0 - f0);
+		}
+	}
+	return t;
+}
+
 vec3 sky_radiance(vec3 p_dir) {
 	if (ddgi.sky.w < 0.5) {
 		return ddgi.ambient.rgb; // No sky: the environment's constant ambient.
@@ -251,19 +273,22 @@ vec3 sky_radiance(vec3 p_dir) {
 	return c * ddgi.sky.y;
 }
 
-float sun_visibility(vec3 p_origin, vec3 p_dir) {
+vec3 sun_visibility(vec3 p_origin, vec3 p_dir) {
 	rayQueryEXT rq;
+	vec3 tr = vec3(1.0); // rt_transmittance: the light transmissive surfaces on the way let through
 	rayQueryInitializeEXT(rq, tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0xFF, p_origin, 0.0005, p_dir, 2000.0);
 	for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(rq); rq_guard++) {
 		if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
 			uint rec_i = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
-			if (rec_i == OPAQUE_INSTANCE_ID ||
+			if (rec_i != OPAQUE_INSTANCE_ID && mask_rec.data[rec_i].program == ALPHA_PROGRAM_TRANSMIT) {
+				tr *= transmit_factor(rec_i, uint(rayQueryGetIntersectionInstanceIdEXT(rq, false)), uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false)), p_dir);
+			} else if (rec_i == OPAQUE_INSTANCE_ID ||
 					masked_hit_blocks(rec_i, uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false)), rayQueryGetIntersectionBarycentricsEXT(rq, false), rayQueryGetIntersectionFrontFaceEXT(rq, false))) {
 				rayQueryConfirmIntersectionEXT(rq);
 			}
 		}
 	}
-	return rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT ? 0.0 : 1.0;
+	return rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT ? vec3(0.0) : tr;
 }
 
 // Lambert irradiance factor of local light p_i at p_pos / p_n, unshadowed (the clustered renderer's falloffs: omni
@@ -352,7 +377,7 @@ float local_visibility(vec3 p_origin, vec3 p_target) {
 	}
 	bool cull = ddgi.local.y > 0.5; // rt_local_cull: every candidate goes through the loop (no opaque fast path)
 	rayQueryEXT rq;
-	rayQueryInitializeEXT(rq, tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT | (cull ? gl_RayFlagsNoOpaqueEXT : 0u), 0xFF, p_origin, 0.0005, d / len, tmax);
+	rayQueryInitializeEXT(rq, tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT | (cull ? gl_RayFlagsNoOpaqueEXT : 0u), 0x01, p_origin, 0.0005, d / len, tmax);
 	for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(rq); rq_guard++) {
 		if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
 			uint rec_i = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
@@ -468,18 +493,39 @@ void main() {
 	vec3 dir = ddgi_ray_dir(ray_i);
 
 	rayQueryEXT rq;
+	// rt_transmittance: transmissive surfaces (mask 0x02) never stop the ray; up to 4 of them are recorded (distance,
+	// transmittance; candidates arrive in no particular order) and those before the closest hit dim its radiance.
+	float tr_t[4];
+	vec3 tr_f[4];
+	uint tr_n = 0u;
 	rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0xFF, origin, 0.0, dir, ddgi.trace.w);
 	for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(rq); rq_guard++) {
 		if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
 			uint rec_i = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
-			if (rec_i == OPAQUE_INSTANCE_ID ||
+			if (rec_i != OPAQUE_INSTANCE_ID && mask_rec.data[rec_i].program == ALPHA_PROGRAM_TRANSMIT) {
+				if (tr_n < 4u) {
+					tr_t[tr_n] = rayQueryGetIntersectionTEXT(rq, false);
+					tr_f[tr_n] = transmit_factor(rec_i, uint(rayQueryGetIntersectionInstanceIdEXT(rq, false)), uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false)), dir);
+					tr_n++;
+				}
+			} else if (rec_i == OPAQUE_INSTANCE_ID ||
 					masked_hit_blocks(rec_i, uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false)), rayQueryGetIntersectionBarycentricsEXT(rq, false), rayQueryGetIntersectionFrontFaceEXT(rq, false))) {
 				rayQueryConfirmIntersectionEXT(rq);
 			}
 		}
 	}
-	if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
-		imageStore(ddgi_ray_image, out_texel, vec4(sky_radiance(dir), 1e4));
+	bool ray_hit = rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+	vec3 ray_tr = vec3(1.0);
+	{
+		float t_end = ray_hit ? rayQueryGetIntersectionTEXT(rq, true) : 1e30;
+		for (uint k = 0u; k < tr_n; k++) {
+			if (tr_t[k] < t_end) {
+				ray_tr *= tr_f[k];
+			}
+		}
+	}
+	if (!ray_hit) {
+		imageStore(ddgi_ray_image, out_texel, vec4(sky_radiance(dir) * ray_tr, 1e4));
 		return;
 	}
 	float t = rayQueryGetIntersectionTEXT(rq, true);
@@ -507,9 +553,9 @@ void main() {
 		if (ndl <= 0.0) {
 			continue;
 		}
-		float vis = 1.0;
+		vec3 vis = vec3(1.0);
 		if ((ddgi.misc.w & DDGI_FLAG_SHADOWS) != 0u && directional_lights.data[i].shadow_opacity > 0.001) {
-			vis = mix(1.0, sun_visibility(hit + n * ddgi.trace.z, L), directional_lights.data[i].shadow_opacity);
+			vis = mix(vec3(1.0), sun_visibility(hit + n * ddgi.trace.z, L), directional_lights.data[i].shadow_opacity);
 		}
 		// Lambert: buffer energy is pi * E (non-physical units), outgoing = albedo * E * NdotL.
 		radiance += directional_lights.data[i].color * directional_lights.data[i].energy * (ndl * vis / M_PI);
@@ -521,7 +567,7 @@ void main() {
 	if (ddgi.misc.z > 0u) {
 		radiance += ddgi_sample_irradiance(hit, n, -dir).rgb * ddgi.trace.y; // Multi-bounce (last frame's volume).
 	}
-	radiance *= rec.albedo;
+	radiance *= rec.albedo * ray_tr;
 	imageStore(ddgi_ray_image, out_texel, vec4(radiance, t));
 #endif // MODE_TRACE
 

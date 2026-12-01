@@ -119,6 +119,35 @@ RealismRT::SurfaceClass RealismRT::_classify_material(RID p_material, MaskedReco
 	}
 	const SceneShaderForwardClustered::ShaderData *sd = fmd->shader_data;
 	if (sd->uses_alpha_pass()) {
+		// rt_transmittance: a blended surface whose material declares realism_transmittance (Color or Vector3, linear,
+		// the light it passes at normal incidence; negative = not declared) and optionally realism_transmittance_ior
+		// (> 1: the transmittance falls with the Fresnel reflectance at grazing angles where the hit's normal is known)
+		// is traced as a transmissive surface: it never blocks, it scales the light passing it.
+		if (Realism::get_singleton()->get_param("rt_transmittance", 0.0f) > 0.5f) {
+			Variant tv = mst->material_get_param(p_material, StringName("realism_transmittance"));
+			if (tv.get_type() == Variant::NIL && sd->uniforms.has(StringName("realism_transmittance"))) {
+				tv = sd->get_default_parameter(StringName("realism_transmittance"));
+			}
+			Vector3 t(-1, -1, -1);
+			if (tv.get_type() == Variant::COLOR) {
+				const Color c = tv;
+				t = Vector3(c.r, c.g, c.b);
+			} else if (tv.get_type() == Variant::VECTOR3) {
+				t = tv;
+			}
+			if (t.x >= 0.0f && t.y >= 0.0f && t.z >= 0.0f) {
+				Variant iv = mst->material_get_param(p_material, StringName("realism_transmittance_ior"));
+				if (iv.get_type() == Variant::NIL && sd->uniforms.has(StringName("realism_transmittance_ior"))) {
+					iv = sd->get_default_parameter(StringName("realism_transmittance_ior"));
+				}
+				r_record.program = ALPHA_PROGRAM_TRANSMIT;
+				r_record.p0[0] = MIN(t.x, 1.0f);
+				r_record.p0[1] = MIN(t.y, 1.0f);
+				r_record.p0[2] = MIN(t.z, 1.0f);
+				r_record.p0[3] = (iv.get_type() == Variant::FLOAT || iv.get_type() == Variant::INT) ? MAX(float(iv), 0.0f) : 0.0f;
+				return SURFACE_TRANSMISSIVE;
+			}
+		}
 		return SURFACE_SKIP; // Glass and other blended surfaces let the sun through.
 	}
 	if (!sd->uses_alpha_clip && !sd->uses_discard) {
@@ -542,6 +571,7 @@ void RealismRT::_update_scene() {
 	stats.skipped_surfaces = 0;
 	stats.masked_surfaces = 0;
 	stats.masked_unknown = 0;
+	stats.transmissive_surfaces = 0;
 	stats.tlas_rebuilt = false;
 	stats.lod_instances = 0;
 	stats.blas_decoded = 0;
@@ -568,16 +598,33 @@ void RealismRT::_update_scene() {
 			MaskedRecord rec;
 			RID mask_tex;
 			SurfaceClass cls = _classify_material(mat, rec, mask_tex);
-			if (cls == SURFACE_SKIP) {
-				stats.skipped_surfaces++;
-				continue;
+			if (cls == SURFACE_SKIP || (!ri.cast_shadows && cls != SURFACE_TRANSMISSIVE)) {
+				stats.skipped_surfaces += ri.cast_shadows ? 1 : 0;
+				continue; // (Instances without shadows are only here for their transmissive surfaces.)
 			}
 			uint32_t id = OPAQUE_INSTANCE_ID;
 			Transform3D decode;
 			uint64_t gkey = 0;
 			uint32_t lod = 0;
 			RID blas;
-			if (cls == SURFACE_MASKED) {
+			if (cls == SURFACE_TRANSMISSIVE) {
+				// Never blocks: a non-opaque BLAS whose candidates the transmittance-aware queries scale by.
+				blas = _get_surface_blas(surface, ms->mesh_surface_get_format(surface), false, decode, gkey, lod);
+				if (blas.is_null()) {
+					continue;
+				}
+				uint64_t rkey = _fnv64(_fnv64(gkey, &mat, sizeof(RID)), rec.p0, sizeof(rec.p0));
+				uint32_t *ri_idx = masked_record_index.getptr(rkey);
+				if (ri_idx) {
+					id = *ri_idx;
+				} else {
+					id = masked_records.size();
+					masked_records.push_back(rec);
+					masked_record_index.insert(rkey, id);
+					masked_dirty = true;
+				}
+				stats.transmissive_surfaces++;
+			} else if (cls == SURFACE_MASKED) {
 				blas = _get_surface_blas(surface, ms->mesh_surface_get_format(surface), false, decode, gkey, lod);
 				MaskedGeometry mg;
 				if (blas.is_valid() && _get_masked_geometry(gkey, ri.mesh, s, mg)) {
@@ -629,7 +676,7 @@ void RealismRT::_update_scene() {
 			RD::AccelerationStructureInstance ai;
 			ai.transform = ri.transform * decode;
 			ai.id = id;
-			ai.mask = 0xFF;
+			ai.mask = cls == SURFACE_TRANSMISSIVE ? MASK_TRANSMIT : MASK_SOLID;
 			ai.blas = blas;
 			tlas_instances.push_back(ai);
 			TLASSource src;
@@ -779,6 +826,7 @@ void RealismRT::_update_scene() {
 		realism->set_stat("rt_skipped_surfaces", stats.skipped_surfaces);
 		realism->set_stat("rt_masked_surfaces", stats.masked_surfaces);
 		realism->set_stat("rt_masked_unknown", stats.masked_unknown);
+		realism->set_stat("rt_transmissive_surfaces", stats.transmissive_surfaces);
 		realism->set_stat("rt_masked_triangles", stats.masked_triangles);
 		realism->set_stat("rt_masked_textures", masked_textures.size());
 		realism->set_stat("rt_tlas_rebuilt", stats.tlas_rebuilt ? 1.0 : 0.0);

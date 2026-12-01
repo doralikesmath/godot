@@ -337,7 +337,7 @@ float realism_fog_sun_visibility(vec3 p_view_pos, vec3 p_light_dir_view, float p
 		float dc = length(to_cam);
 		if (dc > 0.01) {
 			rayQueryEXT cq;
-			rayQueryInitializeEXT(cq, realism_tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT | gl_RayFlagsOpaqueEXT, 0xFF, wp, 0.001, to_cam / dc, dc - 0.05);
+			rayQueryInitializeEXT(cq, realism_tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT | gl_RayFlagsOpaqueEXT, 0x01, wp, 0.001, to_cam / dc, dc - 0.05);
 			for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(cq); rq_guard++) {
 			}
 			if (rayQueryGetIntersectionTypeEXT(cq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
@@ -346,7 +346,7 @@ float realism_fog_sun_visibility(vec3 p_view_pos, vec3 p_light_dir_view, float p
 		}
 	}
 	rayQueryEXT rq;
-	rayQueryInitializeEXT(rq, realism_tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT | gl_RayFlagsOpaqueEXT, 0xFF, wp, 0.001, dir, params.realism_sun.z);
+	rayQueryInitializeEXT(rq, realism_tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT | gl_RayFlagsOpaqueEXT, 0x01, wp, 0.001, dir, params.realism_sun.z);
 	for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(rq); rq_guard++) {
 	}
 	return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;

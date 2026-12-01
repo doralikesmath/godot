@@ -185,6 +185,7 @@ layout(rgba16f, set = 1, binding = 1) uniform restrict writeonly image2D out_vis
 #define MAX_MASK_TEXTURES 64
 #define ALPHA_PROGRAM_TEXTURE 1u
 #define ALPHA_PROGRAM_PERFORATED 2u
+#define ALPHA_PROGRAM_TRANSMIT 3u // rt_transmittance: never blocks, passes p0.rgb
 
 struct MaskedRecord {
 	uint idx_offset;
@@ -427,7 +428,7 @@ float local_visibility(vec3 p_origin, vec3 p_target, out float r_t) {
 		return 1.0;
 	}
 	rayQueryEXT rq;
-	rayQueryInitializeEXT(rq, tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0xFF, p_origin, 0.0005, d / len, tmax);
+	rayQueryInitializeEXT(rq, tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0x01, p_origin, 0.0005, d / len, tmax);
 	for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(rq); rq_guard++) {
 		if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
 			uint rec_i = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
@@ -746,6 +747,7 @@ void main() {
 		vec3 origin = world_pos + n * (params.normal_bias * (1.0 + 0.02 * lin_depth)) + L * 0.002;
 		uint hits = 0u;
 		float hit_t = 0.0;
+		float vis_sum = 0.0; // rt_transmittance: unblocked samples count the light transmissive surfaces let through
 		uint spp = max(params.spp, 1u);
 		for (uint s = 0u; s < spp; s++) {
 			float g = float(params.frame_index * spp + s);
@@ -756,12 +758,16 @@ void main() {
 			float phi = 6.28318530718 * u2;
 			vec3 dir = normalize(L + (t * (r * cos(phi)) + b * (r * sin(phi))) * tan_half);
 			rayQueryEXT rq;
+			float tr = 1.0;
 			rayQueryInitializeEXT(rq, tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0xFF, origin, 0.0005, dir, 2000.0);
 			for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(rq); rq_guard++) {
-				// Only masked geometry is non-opaque, so every candidate runs its alpha program.
+				// Only masked and transmissive geometry is non-opaque: alpha programs, or the transmittance (luminance;
+				// no normal here, so the declared normal-incidence value).
 				if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
 					uint rec_i = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
-					if (rec_i == OPAQUE_INSTANCE_ID ||
+					if (rec_i != OPAQUE_INSTANCE_ID && mask_rec.data[rec_i].program == ALPHA_PROGRAM_TRANSMIT) {
+						tr *= dot(mask_rec.data[rec_i].p0.rgb, vec3(0.2126, 0.7152, 0.0722));
+					} else if (rec_i == OPAQUE_INSTANCE_ID ||
 							masked_hit_blocks(rec_i, uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false)), rayQueryGetIntersectionBarycentricsEXT(rq, false), rayQueryGetIntersectionFrontFaceEXT(rq, false))) {
 						rayQueryConfirmIntersectionEXT(rq);
 					}
@@ -771,6 +777,8 @@ void main() {
 			if (blocked) {
 				hits++;
 				hit_t += rayQueryGetIntersectionTEXT(rq, true);
+			} else {
+				vis_sum += tr;
 			}
 			if (s == 0u && p.x == params.probe_x && p.y == params.probe_y) {
 				probe.instance = blocked ? uint(rayQueryGetIntersectionInstanceIdEXT(rq, true)) : 0xFFFFFFFFu;
@@ -779,7 +787,7 @@ void main() {
 				probe.valid = 1u;
 			}
 		}
-		vis = 1.0 - float(hits) / float(spp);
+		vis = vis_sum / float(spp);
 		if (hits > 0u) {
 			// Penumbra width on the receiver ~ blocker distance * angular diameter (first hit found, so
 			// an over-estimate when several blockers overlap), in pixels at this depth.

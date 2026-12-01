@@ -31,6 +31,7 @@ public:
 		uint32_t skipped_surfaces = 0; // Blended / non-triangle / unsupported surfaces.
 		uint32_t masked_surfaces = 0; // Alpha-tested / discard surfaces traced with an alpha program.
 		uint32_t masked_unknown = 0; // Discard surfaces with no recognised alpha program (traced opaque).
+		uint32_t transmissive_surfaces = 0; // rt_transmittance: blended surfaces with a declared transmittance.
 		uint32_t masked_triangles = 0; // Triangles in the masked UV/index buffers.
 		bool tlas_rebuilt = false;
 		bool tlas_refit = false; // Q3 #15: this frame's TLAS update was an in-place refit (rt_tlas_refit).
@@ -103,11 +104,13 @@ private:
 	enum AlphaProgram {
 		ALPHA_PROGRAM_TEXTURE = 1, // texture alpha (or red) * multiplier >= threshold (StandardMaterial3D, foliage)
 		ALPHA_PROGRAM_PERFORATED = 2, // round/square holes on a UV grid (the app's perforated.gdshader)
+		ALPHA_PROGRAM_TRANSMIT = 3, // rt_transmittance: never blocks; passes p0.rgb of the light (p0.a = IOR for Fresnel, 0 = none)
 	};
 	enum SurfaceClass {
 		SURFACE_OPAQUE,
 		SURFACE_MASKED,
 		SURFACE_SKIP, // Blended (glass, sheers): lets the sun through.
+		SURFACE_TRANSMISSIVE, // rt_transmittance: a blended surface declaring realism_transmittance (TLAS mask 0x02).
 	};
 	struct MaskedRecord { // std430, 48 bytes; mirrors the shader.
 		uint32_t idx_offset = 0;
@@ -124,6 +127,10 @@ private:
 	};
 	static constexpr uint32_t MAX_MASK_TEXTURES = 64;
 	static constexpr uint32_t OPAQUE_INSTANCE_ID = 0x7FFFFF;
+	// TLAS instance masks: every opaque / masked surface has MASK_SOLID; transmissive ones (rt_transmittance) only
+	// MASK_TRANSMIT, so queries that don't handle transmittance (cull mask MASK_SOLID) never see them.
+	static constexpr uint32_t MASK_SOLID = 0x01;
+	static constexpr uint32_t MASK_TRANSMIT = 0x02;
 
 	struct BLASEntry {
 		RID blas;

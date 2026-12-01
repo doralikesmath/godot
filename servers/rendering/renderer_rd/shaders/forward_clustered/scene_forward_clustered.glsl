@@ -1146,7 +1146,7 @@ float realism_rt_local_visibility(vec3 p_vertex, vec3 p_normal, vec3 p_light_poi
 	}
 	bool cull = realism_ddgi_block.data.local.y > 0.5;
 	rayQueryEXT rq;
-	rayQueryInitializeEXT(rq, realism_tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT | (cull ? gl_RayFlagsNoOpaqueEXT : gl_RayFlagsOpaqueEXT), 0xFF, o, 0.0005, d / len, tmax);
+	rayQueryInitializeEXT(rq, realism_tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT | (cull ? gl_RayFlagsNoOpaqueEXT : gl_RayFlagsOpaqueEXT), 0x01, o, 0.0005, d / len, tmax);
 	for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(rq); rq_guard++) {
 		if (cull && rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
 			RealismGIRecord rec = realism_gi_records.data[uint(rayQueryGetIntersectionInstanceIdEXT(rq, false))];
@@ -1197,7 +1197,7 @@ float realism_rt_sun_visibility(vec3 p_world_pos, vec3 p_light_dir_world, float 
 	vec3 dir = normalize(L + (t * (r * cos(phi)) + b * (r * sin(phi))) * tan_half);
 	rayQueryEXT rq;
 	// Transparent receivers are not in the TLAS (blended surfaces are skipped), so no self-hits.
-	rayQueryInitializeEXT(rq, realism_tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT | gl_RayFlagsOpaqueEXT, 0xFF, p_world_pos + L * 0.002, 0.0005, dir, 2000.0);
+	rayQueryInitializeEXT(rq, realism_tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT | gl_RayFlagsOpaqueEXT, 0x01, p_world_pos + L * 0.002, 0.0005, dir, 2000.0);
 	for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(rq); rq_guard++) {
 	}
 	return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
@@ -1208,7 +1208,7 @@ float realism_rt_sun_visibility(vec3 p_world_pos, vec3 p_light_dir_world, float 
 // read the sky radiance. Opaque traversal (masked geometry blocks). World-space ray, view-space sky lookup.
 vec3 realism_rt_glass_reflection(vec3 p_world_pos, vec3 p_world_dir, vec3 p_view_dir, float p_roughness, mat3 p_view_to_world) {
 	rayQueryEXT rq;
-	rayQueryInitializeEXT(rq, realism_tlas, gl_RayFlagsOpaqueEXT, 0xFF, p_world_pos + p_world_dir * 0.002, 0.001, p_world_dir, 200.0);
+	rayQueryInitializeEXT(rq, realism_tlas, gl_RayFlagsOpaqueEXT, 0x01, p_world_pos + p_world_dir * 0.002, 0.001, p_world_dir, 200.0);
 	for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(rq); rq_guard++) {
 	}
 	if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
@@ -1243,7 +1243,7 @@ vec3 realism_rt_glass_reflection(vec3 p_world_pos, vec3 p_world_dir, vec3 p_view
 		float vis = 1.0;
 		if (directional_lights.data[i].shadow_opacity > 0.001) {
 			rayQueryEXT sq;
-			rayQueryInitializeEXT(sq, realism_tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT | gl_RayFlagsOpaqueEXT, 0xFF, hit + hn * 0.01, 0.0005, L, 2000.0);
+			rayQueryInitializeEXT(sq, realism_tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT | gl_RayFlagsOpaqueEXT, 0x01, hit + hn * 0.01, 0.0005, L, 2000.0);
 			for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(sq); rq_guard++) {
 			}
 			vis = rayQueryGetIntersectionTypeEXT(sq, true) != gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 - directional_lights.data[i].shadow_opacity : 1.0;

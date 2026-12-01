@@ -331,6 +331,7 @@ public:
 		RID material_override;
 		Vector<RID> materials; // Per-surface override materials (may be empty).
 		RID instance;
+		bool cast_shadows = true; // false: handed over only for rt_transmittance (its transmissive surfaces only).
 	};
 	virtual void realism_set_rt_instances(const LocalVector<RealismRTInstance> &p_instances) {}
 	// Realism fork (ddgi_local_lights): every visible omni / spot / area light of the scenario (on- and off-screen),
