@@ -124,7 +124,14 @@ static const RealismPreset _presets[] = {
 			// it off). Shipped look vs Cycles AgX (position-matched): test room 0.2324-0.2395 -> 0.2160 (the window views),
 			// architect 0.3731-0.3764 -> 0.3682-0.3688; against Cycles' Standard view it moves the test room away (0.188 ->
 			// 0.200) and the too-dark house closer (0.3085 -> 0.3035).
-			"local_exposure=1" },
+			"local_exposure=1,"
+			// q3-engine9/10: the world radiance cache (wc_*, plan #18 redesign): cells on screen (10 cm near the camera)
+			// trace their own cosine rays and replace the probe volume's per-pixel ambient (the screen pass; the opaque pass
+			// skips its volume sample), RT reflection hits read the cache's outgoing light (lamps included at night).
+			// q3-engine10: a cell-space filter in each cell's plane (wc_filter, the day "clouds" on sunlit walls) and a
+			// dithered LOD pick on screen (wc_lod_dither, no seam at LOD boundaries). FLIP, wall mottling and 1080p cost per
+			// scene in REALISM.md ("World radiance cache").
+			"wc_enable=1,wc_screen=1,wc_refl_hits=1,wc_cell_size=0.1,wc_hit_volume=0,wc_filter=2,wc_filter_sigma=3,wc_lod_dither=0.5" },
 	// (engine_fixes, the clearcoat reflection-vector fix, is not in a preset: interleaved A/B on the architect, b28,
 	// ext_front 0.213 -> 0.220, bed02 / kitchen / living within 0.001.)
 };
