@@ -16,6 +16,11 @@
 // traced pixel, `max_roughness` = the gather distance (m). A hit is lit like a reflection hit (albedo * (sun with an
 // RT shadow ray + the DDGI volume at the hit)); a miss reads the DDGI volume at the ray's end, facing along the ray
 // (the far field: the world cache). Output rgb = irradiance / pi (Godot's ambient_light units), a = 1.
+// WC_SCREEN (wc_screen, with GATHER): the world radiance cache's screen pass instead of rays: each traced pixel reads
+// the indirect irradiance of the cache cells around it (bilinear in its plane; realism_wc_inc.glsl), claims its own
+// cell and marks it on screen (MODE_WC_UPDATE then traces that cell's cosine rays), and mixes in the DDGI volume where
+// the cells haven't converged. The GATHER temporal / denoise passes follow.
+// Reflection and gather hits read the cache's outgoing radiance instead of their hit lighting with wc_refl_hits.
 
 #ifdef MODE_TRACE
 #extension GL_EXT_ray_query : require
@@ -203,6 +208,12 @@ ddgi_block;
 #define ddgi ddgi_block.data
 #define DDGI_SAMPLER linear_sampler
 #define DDGI_PROBE_DATA(m_texel) texelFetch(sampler2D(ddgi_probe_data, linear_sampler), m_texel, 0)
+
+// World radiance cache (wc_*).
+#define WC_SET 2
+#define WC_BINDING_KEYS 0
+#define WC_BINDING_CELLS 1
+#include "../realism_wc_inc.glsl"
 #endif // MODE_TRACE
 
 #ifdef MODE_TEMPORAL
@@ -310,6 +321,38 @@ void main() {
 	vec3 world_pos = (frame.cam_to_world * vec4(view_pos, 1.0)).xyz;
 	vec3 n = normalize(mat3(frame.cam_to_world) * nr.xyz);
 	vec3 v = normalize(frame.cam_to_world[3].xyz - world_pos);
+#ifdef WC_SCREEN
+	{
+		vec3 vol = frame.misc.w > 0.5 ? ddgi_sample_irradiance(world_pos, n, v).rgb : vec3(0.0);
+		// wc_screen_distance: beyond the range the volume alone (no cells claimed), faded over its last 20 %.
+		float range_w = 1.0 - smoothstep(0.8 * ddgi.wc_e.y, ddgi.wc_e.y, lin_depth);
+		if (range_w <= 0.0) {
+			imageStore(out_radiance, tp, vec4(vol * DDGI_VIEW_SCALE(ddgi), lin_depth));
+			return;
+		}
+		int own;
+		uvec2 own_key;
+		vec4 e = wc_bilinear(world_pos, n, true, float(ddgi.wc_d.z), 0u, own, own_key);
+		bool fresh = false;
+		if (own < 0) {
+			own = wc_find_or_insert(own_key, fresh);
+		}
+		if (own >= 0) {
+			// On screen: its update traces cosine rays; the anchor is a uniform pick among this frame's pixels of the cell
+			// (a new cell's record is found by the update).
+			wc_cells.data[own].meta.z = ddgi.wc_a.z;
+			if (fresh) {
+				wc_cells.data[own].anchor.w = uintBitsToFloat(WC_NO_RECORD);
+			}
+			wc_touch(own, world_pos, n, WC_NO_RECORD, uint(p.x) * 0x9e3779b9u + uint(p.y) * 0x85ebca6bu);
+		}
+		// Converged cells covering at least half of the bilinear footprint replace the volume.
+		vec3 cache = e.a > 1e-4 ? e.rgb / e.a : vol;
+		vec3 res = mix(vol, cache, clamp(e.a * 2.0, 0.0, 1.0) * range_w) * DDGI_VIEW_SCALE(ddgi);
+		imageStore(out_radiance, tp, vec4(res, lin_depth));
+		return;
+	}
+#endif
 	// Tangent frame around n.
 	vec3 tx = normalize(abs(n.y) < 0.99 ? cross(n, vec3(0.0, 1.0, 0.0)) : cross(n, vec3(1.0, 0.0, 0.0)));
 	vec3 ty = cross(n, tx);
@@ -348,7 +391,8 @@ void main() {
 #endif
 	} else {
 		float t = rayQueryGetIntersectionTEXT(rq, true);
-		GIRecord rec = gi_records.data[uint(rayQueryGetIntersectionInstanceIdEXT(rq, true))];
+		uint inst = uint(rayQueryGetIntersectionInstanceIdEXT(rq, true));
+		GIRecord rec = gi_records.data[inst];
 		uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
 		vec3 hn = -dir;
 		if (rec.tri_offset != NO_NORMALS) {
@@ -359,8 +403,30 @@ void main() {
 			hn = -hn; // Seen from behind (two-sided, or a backface): shade the facing side.
 		}
 		vec3 hit = origin + dir * t;
+		bool cached = false;
+		if ((ddgi.wc_a.x & WC_FLAG_REFL_HITS) != 0u && distance(hit, frame.cam_to_world[3].xyz) < ddgi.wc_e.y) {
+			// wc_refl_hits: the cache's outgoing radiance around the hit (bilinear in its plane; it includes the hit's local
+			// lights and emission) instead of a sun shadow ray + a volume sample, for hits within wc_screen_distance of the
+			// camera (farther cells are coarse, and a cell fresh after a camera jump, lit from a few anchors, could show a
+			// sunlit facade where it is shadowed: a bright patch reflected in a glossy wall of the house's exterior views)
+			// and from cells with wc_screen_min_samples samples. The hit's own cell is claimed and kept.
+			int own;
+			uvec2 own_key;
+			vec4 l = wc_bilinear(hit, hn, false, float(ddgi.wc_d.z), WC_REFL_LOD_BIAS, own, own_key);
+			bool fresh = false;
+			if (own < 0) {
+				own = wc_find_or_insert(own_key, fresh);
+			}
+			if (own >= 0) {
+				wc_touch(own, hit, hn, inst, uint(p.x) * 0x9e3779b9u + uint(p.y) * 0x85ebca6bu + 0x1234567u);
+			}
+			if (l.a > 1e-3) {
+				radiance = l.rgb / l.a / max(ddgi.local.w, 1e-20); // The volume's units -> this view's exposure.
+				cached = true;
+			}
+		}
 		vec3 light = vec3(0.0);
-		for (uint i = 0u; i < min(uint(frame.misc.x), uint(MAX_DIRECTIONAL_LIGHTS)); i++) {
+		for (uint i = 0u; !cached && i < min(uint(frame.misc.x), uint(MAX_DIRECTIONAL_LIGHTS)); i++) {
 			vec3 L = normalize(mat3(frame.cam_to_world) * directional_lights.data[i].direction);
 			float ndl = dot(hn, L);
 			if (ndl <= 0.0) {
@@ -375,14 +441,17 @@ void main() {
 			}
 			light += directional_lights.data[i].color * directional_lights.data[i].energy * (ndl * vis / M_PI);
 		}
-		if (frame.misc.w > 0.5) {
+		if (cached) {
+		} else if (frame.misc.w > 0.5) {
 			light += ddgi_sample_irradiance(hit, hn, -dir).rgb * DDGI_VIEW_SCALE(ddgi);
 		} else {
 			light += sky_radiance(hn, frame.sky.z); // No volume: the sky's (blurred) light from above the hit.
 		}
-		radiance = rec.albedo * light;
-		if (ddgi.extra.y > 0.0 && (rec.emission_rg | rec.emission_b) != 0u) { // ddgi_emissive: the hit's own glow
-			radiance += vec3(unpackHalf2x16(rec.emission_rg), unpackHalf2x16(rec.emission_b).x) * (ddgi.extra.y / max(ddgi.local.w, 1e-20));
+		if (!cached) {
+			radiance = rec.albedo * light;
+			if (ddgi.extra.y > 0.0 && (rec.emission_rg | rec.emission_b) != 0u) { // ddgi_emissive: the hit's own glow
+				radiance += vec3(unpackHalf2x16(rec.emission_rg), unpackHalf2x16(rec.emission_b).x) * (ddgi.extra.y / max(ddgi.local.w, 1e-20));
+			}
 		}
 	}
 	imageStore(out_radiance, tp, vec4(radiance, lin_depth));

@@ -19,7 +19,20 @@ struct DDGIParamsData {
 	vec4 ambient; // rgb: miss radiance when there is no sky (the environment's ambient colour x energy); w: ddgi_specular (scene shader)
 	vec4 local; // local-light shadow rays (DDGI hits and rt_local_shadows): x: rt_local_near (m), y: 1 = rt_local_cull; z: ddgi_change_rel (0 = absolute change threshold); w: light-input scale of the trace (1 / the camera exposure with ddgi_unexposed, else 1)
 	vec4 extra; // x: ddgi_change_noise (the blend's fast adaptation needs a change above x times the texel's running noise; 0 = off), y: emission scale of GI hits (ddgi_emissive: emission x this, 0 = off), zw: reserved
+	// World radiance cache (wc_*, realism_wc_inc.glsl):
+	uvec4 wc_a; // x: flags (WC_FLAG_*), y: slots (a multiple of the bucket size), z: cache frame, w: eviction age (frames)
+	uvec4 wc_b; // x: cosine rays per visible cell update, y: frames a cell counts as on screen, z: round-robin divisor of the other cells, w: GI record count
+	vec4 wc_c; // x: cell size at LOD 0 (m), y: LOD distance (m), z: minimum blend weight (1 / max samples), w: blend weight during a lighting event (0 = none)
+	uvec4 wc_d; // x: max visible-cell updates per frame, y: max other-cell updates per frame, z: min samples for the screen, w: LOD bias of ray hits (bits 0-7: probe / cell rays, 8-15: reflection / gather rays), bits 16-23: cosine rays per update of cells off screen (0: their indirect light from the volume), bits 24-31: round-robin divisor of the cells on screen
+	vec4 wc_e; // x: luminance clamp of a cell's cosine-ray samples (the volume's units; 0 = none), y: the screen pass's range (m; the volume beyond, faded over the last 20 %), zw: reserved
 };
+
+#define WC_FLAG_ON 1u // the cache exists and is updated
+#define WC_FLAG_PROBE_HITS 2u // wc_probe_hits: GI probe-ray hits read the cells' outgoing radiance
+#define WC_FLAG_REFL_HITS 4u // wc_refl_hits: RT reflection hits read it
+#define WC_FLAG_SCREEN 8u // wc_screen: the screen's near-field pass (cells on screen trace their own cosine rays)
+#define WC_FLAG_HIT_VOLUME 16u // wc_hit_volume: probe / cell ray hits take the cell's direct light and emission only and
+// sample the volume's multi-bounce at the hit itself (facing the ray's origin), as inline hit shading does
 
 #define DDGI_FLAG_RELOCATE 1u
 #define DDGI_FLAG_CLASSIFY 2u

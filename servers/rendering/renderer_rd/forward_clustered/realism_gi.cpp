@@ -7,6 +7,7 @@
 
 #include "realism_gi.h"
 
+#include "core/io/file_access.h"
 #include "core/io/image.h"
 #include "core/math/random_pcg.h"
 #include "core/os/os.h"
@@ -66,6 +67,9 @@ bool RealismGI::is_supported() {
 	modes.push_back("\n#define MODE_BLEND_IRRADIANCE\n");
 	modes.push_back("\n#define MODE_BLEND_DISTANCE\n");
 	modes.push_back("\n#define MODE_RELOCATE\n");
+	modes.push_back("\n#define MODE_WC_SCAN\n");
+	modes.push_back("\n#define MODE_WC_ARGS\n");
+	modes.push_back("\n#define MODE_WC_UPDATE\n");
 	shader.initialize(modes, octmap_array ? "\n#define USE_RADIANCE_OCTMAP_ARRAY\n" : "");
 	shader_version = shader.version_create();
 	for (int i = 0; i < MODE_MAX; i++) {
@@ -85,6 +89,7 @@ bool RealismGI::is_supported() {
 	normals_capacity = zero.size() / 4;
 	records_buffer = rd->storage_buffer_create(zero.size(), zero);
 	records_capacity = 1;
+	_wc_buffers(8, 1, 1); // World cache stand-ins (one bucket) until wc_enable.
 	print_line("Realism GI: DDGI probe volume ready (ray query).");
 	return true;
 }
@@ -92,7 +97,7 @@ bool RealismGI::is_supported() {
 RealismGI::~RealismGI() {
 	RD *rd = RD::get_singleton();
 	_free_volume();
-	for (RID b : { params_ubo, records_buffer, normals_buffer, local_lights_buffer }) {
+	for (RID b : { params_ubo, records_buffer, normals_buffer, local_lights_buffer, wc_keys, wc_cells, wc_list, wc_count }) {
 		if (b.is_valid()) {
 			rd->free_rid(b);
 		}
@@ -123,6 +128,38 @@ void RealismGI::_free_volume() {
 		}
 	}
 	ready = false;
+}
+
+// World radiance cache buffers: p_capacity slots (a multiple of the bucket size, 8), a relight list of p_visible + p_other
+// entries. Cleared on (re)allocation: every slot empty.
+void RealismGI::_wc_buffers(uint32_t p_capacity, uint32_t p_visible, uint32_t p_other) {
+	p_capacity = MAX((p_capacity + 7u) & ~7u, 8u);
+	const uint32_t list = MAX(p_visible + p_other, 1u);
+	if (wc_keys.is_valid() && p_capacity == wc_capacity && list == wc_list_capacity && p_visible == wc_list_visible) {
+		return;
+	}
+	RD *rd = RD::get_singleton();
+	for (RID *b : { &wc_keys, &wc_cells, &wc_list, &wc_count }) {
+		if (b->is_valid()) {
+			rd->free_rid(*b);
+			*b = RID();
+		}
+	}
+	wc_keys = rd->storage_buffer_create(p_capacity * 4u);
+	rd->buffer_clear(wc_keys, 0, p_capacity * 4u);
+	wc_cells = rd->storage_buffer_create(p_capacity * 64u);
+	rd->buffer_clear(wc_cells, 0, p_capacity * 64u);
+	wc_list = rd->storage_buffer_create(list * 4u);
+	Vector<uint8_t> zero;
+	zero.resize(64);
+	memset(zero.ptrw(), 0, zero.size());
+	wc_count = rd->storage_buffer_create(64, zero, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+	wc_capacity = p_capacity;
+	wc_list_capacity = list;
+	wc_list_visible = p_visible;
+	if (p_capacity > 8u) {
+		print_line(vformat("Realism GI: world radiance cache %d slots (%.1f MB), relight list %d + %d.", p_capacity, double(p_capacity) * 68.0 / 1048576.0, p_visible, p_other));
+	}
 }
 
 AABB RealismGI::_scene_bounds(RealismRT *p_rt) const {
@@ -878,6 +915,56 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 		u.relocate[3] *= inv;
 		u.misc[3] |= 8u; // DDGI_FLAG_UNEXPOSED
 	}
+	// World radiance cache (wc_enable; realism_wc_inc.glsl): surface cells hashed by position (cell wc_cell_size x 2^LOD,
+	// LOD = log2 of the distance to the camera over wc_lod_distance), normal axis and LOD. MODE_WC_UPDATE relights the
+	// listed cells at their anchors every frame (cells on screen, with wc_screen: wc_rays cosine rays each; the others
+	// round-robin every wc_update_div frames, wc_rays_other rays); consumers: the probe rays (wc_probe_hits, 0 by default:
+	// it costs FLIP on both scenes), RT reflection / gather hits (wc_refl_hits), the screen's near-field pass (wc_screen).
+	const bool wc_on = _p("wc_enable", 0.0f) > 0.5f;
+	if (wc_on) {
+		const uint32_t vis_max = uint32_t(CLAMP(int(_p("wc_max_visible", 16384.0f)), 64, 1 << 20));
+		const uint32_t other_max = uint32_t(CLAMP(int(_p("wc_max_other", 32768.0f)), 64, 1 << 20));
+		_wc_buffers(uint32_t(CLAMP(int(_p("wc_capacity", 262144.0f)), 1024, 1 << 24)), vis_max, other_max);
+		if (frames_since_reset == 0 || !wc_active) { // A new volume (scene, params, GPU error) or a fresh cache: start empty.
+			rd->buffer_clear(wc_keys, 0, wc_capacity * 4u);
+			rd->buffer_clear(wc_cells, 0, wc_capacity * 64u);
+		}
+	} else if (wc_active) {
+		_wc_buffers(8, 1, 1); // Off: free the table (stand-ins of one bucket stay bound).
+	}
+	wc_active = wc_on;
+	const bool wc_screen_on = wc_on && _p("wc_screen", 0.0f) > 0.5f;
+	u.wc_a[0] = wc_on ? (1u | (_p("wc_probe_hits", 0.0f) > 0.5f ? 2u : 0u) | (_p("wc_refl_hits", 0.0f) > 0.5f ? 4u : 0u) | (wc_screen_on ? 8u : 0u) | (_p("wc_hit_volume", 1.0f) > 0.5f ? 16u : 0u)) : 0u;
+	u.wc_a[1] = wc_capacity;
+	u.wc_a[2] = wc_frame;
+	u.wc_a[3] = uint32_t(CLAMP(int(_p("wc_evict_frames", 300.0f)), 2, 100000));
+	u.wc_b[0] = uint32_t(CLAMP(int(_p("wc_rays", 8.0f)), 0, 64));
+	u.wc_b[1] = uint32_t(CLAMP(int(_p("wc_visible_frames", 30.0f)), 1, 100000));
+	u.wc_b[2] = uint32_t(CLAMP(int(_p("wc_update_div", 4.0f)), 1, 64));
+	u.wc_b[3] = records.size();
+	u.wc_c[0] = MAX(_p("wc_cell_size", 0.05f), 0.005f);
+	u.wc_c[1] = MAX(_p("wc_lod_distance", 2.0f), 0.1f);
+	u.wc_c[2] = 1.0f / MAX(_p("wc_max_samples", 64.0f), 1.0f);
+	u.wc_c[3] = u.extra[2] > 0.0f ? 1.0f - u.extra[2] : 0.0f; // a lighting event (ddgi_adapt_frames): the volume's event weight
+	u.wc_d[0] = wc_list_visible;
+	u.wc_d[1] = wc_list_capacity - wc_list_visible;
+	u.wc_d[2] = uint32_t(CLAMP(int(_p("wc_screen_min_samples", 4.0f)), 1, 65000));
+	// Ray hits integrate many samples (a probe's 64 rays, a cell's cosine rays): coarser cells than the screen's
+	// (wc_hit_lod_bias LODs: 4x the cell size by default), so they share fewer, better-sampled cells; reflections 1.
+	u.wc_d[3] = uint32_t(CLAMP(int(_p("wc_hit_lod_bias", 2.0f)), 0, 15)) | (uint32_t(CLAMP(int(_p("wc_refl_lod_bias", 1.0f)), 0, 15)) << 8);
+	// wc_rays_other: cosine rays per update of the cells off screen (multi-bounce through the cache itself; 0 (default) = their
+	// indirect light from the probe volume).
+	u.wc_d[3] |= uint32_t(CLAMP(int(_p("wc_rays_other", 0.0f)), 0, 64)) << 16;
+	u.wc_d[3] |= uint32_t(CLAMP(int(_p("wc_visible_div", 1.0f)), 1, 16)) << 24; // cells on screen: relit every N frames
+	// wc_ray_clamp: luminance cap of a cell's cosine-ray samples (fireflies: the sky's sun disc, small bright surfaces), in
+	// the unexposed volume's units (scaled like ddgi_brightness_threshold); 0 = none.
+	u.wc_e[0] = MAX(_p("wc_ray_clamp", 0.0f), 0.0f) * u.local[3];
+	// wc_screen_distance: the range of the cache's screen consumers from the camera (m): beyond it (faded over its last
+	// 20 %) pixels keep the probe volume and reflection hits their own lighting. Far cells are coarse (LOD) and, fresh after
+	// a camera jump, lit from a few anchors: the house's exterior views showed a speckled bright patch on a glossy outdoor
+	// wall in 1-2 of 4 captures.
+	u.wc_e[1] = MAX(_p("wc_screen_distance", 10.0f), 0.1f);
+	u.wc_e[2] = u.wc_e[3] = 0.0f;
 	rd->buffer_update(params_ubo, 0, sizeof(ParamsUBO), &u);
 
 	// ddgi_local_lights (plan: local lights in the GI volume): 1 = every local light unshadowed (range falloff only),
@@ -925,31 +1012,75 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 	RID mask_sampler = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED);
 	RID radiance = p_in.radiance_valid && p_in.radiance_texture.is_valid() ? p_in.radiance_texture : ts->texture_rd_get_default(octmap_array ? TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK : TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
 
+	auto set_wc = [&](Mode p_mode) -> RID {
+		RD::Uniform u_keys(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, wc_keys);
+		RD::Uniform u_cells(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, wc_cells);
+		RD::Uniform u_wlist(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, wc_list);
+		RD::Uniform u_wcount(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, wc_count);
+		return cache->get_cache(shader.version_get_shader(shader_version, p_mode), 2, u_keys, u_cells, u_wlist, u_wcount);
+	};
+	auto set_trace = [&](Mode p_mode) -> RID {
+		RID sh = shader.version_get_shader(shader_version, p_mode);
+		RD::Uniform u_tlas(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, tlas);
+		RD::Uniform u_rec(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, records_buffer);
+		RD::Uniform u_nrm(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, normals_buffer);
+		RD::Uniform u_midx(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, p_rt->get_masked_index_buffer());
+		RD::Uniform u_muv(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, p_rt->get_masked_uv_buffer());
+		RD::Uniform u_mrec(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, p_rt->get_masked_record_buffer());
+		RD::Uniform u_mtex(RD::UNIFORM_TYPE_TEXTURE, 6, p_rt->get_masked_textures_rd());
+		RD::Uniform u_msamp(RD::UNIFORM_TYPE_SAMPLER, 7, mask_sampler);
+		RD::Uniform u_irr(RD::UNIFORM_TYPE_TEXTURE, 8, irradiance_atlas);
+		RD::Uniform u_dist(RD::UNIFORM_TYPE_TEXTURE, 9, distance_atlas);
+		RD::Uniform u_lin(RD::UNIFORM_TYPE_SAMPLER, 10, linear_mip);
+		RD::Uniform u_rad(RD::UNIFORM_TYPE_TEXTURE, 11, radiance);
+		RD::Uniform u_lights(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 12, LightStorage::get_singleton()->get_directional_light_buffer());
+		RD::Uniform u_local(RD::UNIFORM_TYPE_STORAGE_BUFFER, 13, local_lights_buffer);
+		const RID ies = p_rt->get_ies_atlas();
+		RD::Uniform u_ies(RD::UNIFORM_TYPE_TEXTURE, 14, ies.is_valid() ? ies : ts->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE));
+		return cache->get_cache(sh, 1, u_tlas, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_lin, u_rad, u_lights, u_local, u_ies);
+	};
+
+	if (wc_on) {
+		// 0. World radiance cache: evict / list (one thread per slot), size the update, relight the listed cells.
+		RENDER_TIMESTAMP("Realism RT WC Update");
+		const uint32_t zeros[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+		rd->buffer_update(wc_count, 0, sizeof(zeros), zeros);
+		RD::ComputeListID cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(cl, pipelines[MODE_WC_SCAN]);
+		rd->compute_list_bind_uniform_set(cl, set0(MODE_WC_SCAN), 0);
+		rd->compute_list_bind_uniform_set(cl, set_wc(MODE_WC_SCAN), 2);
+		rd->compute_list_set_push_constant(cl, &pc, sizeof(PushConstant));
+		rd->compute_list_dispatch_threads(cl, wc_capacity, 1, 1);
+		rd->compute_list_add_barrier(cl);
+		rd->compute_list_bind_compute_pipeline(cl, pipelines[MODE_WC_ARGS]);
+		rd->compute_list_bind_uniform_set(cl, set0(MODE_WC_ARGS), 0);
+		rd->compute_list_bind_uniform_set(cl, set_wc(MODE_WC_ARGS), 2);
+		rd->compute_list_set_push_constant(cl, &pc, sizeof(PushConstant));
+		rd->compute_list_dispatch(cl, 1, 1, 1);
+		rd->compute_list_add_barrier(cl);
+		rd->compute_list_end();
+		cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(cl, pipelines[MODE_WC_UPDATE]);
+		rd->compute_list_bind_uniform_set(cl, set0(MODE_WC_UPDATE), 0);
+		rd->compute_list_bind_uniform_set(cl, set_trace(MODE_WC_UPDATE), 1);
+		rd->compute_list_bind_uniform_set(cl, set_wc(MODE_WC_UPDATE), 2);
+		rd->compute_list_set_push_constant(cl, &pc, sizeof(PushConstant));
+		// A direct dispatch over the whole list (threads past this frame's count return at once): the indirect dispatch
+		// (wc_count[4..6]) never ran on Metal in wip1-3 (no cell was ever relit).
+		rd->compute_list_dispatch_threads(cl, wc_list_capacity, 1, 1);
+		rd->compute_list_end();
+	}
+	wc_frame++;
+
 	if (slots > 0) {
 		// 1. Trace. (Each pass in its own compute list after a profile marker: per-pass GPU times.)
 		RENDER_TIMESTAMP("Realism RT GI Trace");
 		RD::ComputeListID cl = rd->compute_list_begin();
 		{
-			RID sh = shader.version_get_shader(shader_version, MODE_TRACE);
-			RD::Uniform u_tlas(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, tlas);
-			RD::Uniform u_rec(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, records_buffer);
-			RD::Uniform u_nrm(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, normals_buffer);
-			RD::Uniform u_midx(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, p_rt->get_masked_index_buffer());
-			RD::Uniform u_muv(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, p_rt->get_masked_uv_buffer());
-			RD::Uniform u_mrec(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, p_rt->get_masked_record_buffer());
-			RD::Uniform u_mtex(RD::UNIFORM_TYPE_TEXTURE, 6, p_rt->get_masked_textures_rd());
-			RD::Uniform u_msamp(RD::UNIFORM_TYPE_SAMPLER, 7, mask_sampler);
-			RD::Uniform u_irr(RD::UNIFORM_TYPE_TEXTURE, 8, irradiance_atlas);
-			RD::Uniform u_dist(RD::UNIFORM_TYPE_TEXTURE, 9, distance_atlas);
-			RD::Uniform u_lin(RD::UNIFORM_TYPE_SAMPLER, 10, linear_mip);
-			RD::Uniform u_rad(RD::UNIFORM_TYPE_TEXTURE, 11, radiance);
-			RD::Uniform u_lights(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 12, LightStorage::get_singleton()->get_directional_light_buffer());
-			RD::Uniform u_local(RD::UNIFORM_TYPE_STORAGE_BUFFER, 13, local_lights_buffer);
-			const RID ies = p_rt->get_ies_atlas();
-			RD::Uniform u_ies(RD::UNIFORM_TYPE_TEXTURE, 14, ies.is_valid() ? ies : ts->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE));
 			rd->compute_list_bind_compute_pipeline(cl, pipelines[MODE_TRACE]);
 			rd->compute_list_bind_uniform_set(cl, set0(MODE_TRACE), 0);
-			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_lin, u_rad, u_lights, u_local, u_ies), 1);
+			rd->compute_list_bind_uniform_set(cl, set_trace(MODE_TRACE), 1);
+			rd->compute_list_bind_uniform_set(cl, set_wc(MODE_TRACE), 2);
 			rd->compute_list_set_push_constant(cl, &pc, sizeof(PushConstant));
 			rd->compute_list_dispatch_threads(cl, traced_rays, slots, 1);
 		}
@@ -1034,6 +1165,37 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 			}
 			rs->set_stat("gi_inactive", inactive);
 			rs->set_stat("gi_relocated", moved);
+			if (wc_active) { // World cache occupancy (the counters of this frame's scan).
+				Vector<uint8_t> c = rd->buffer_get_data(wc_count);
+				if (c.size() >= 32) {
+					const uint32_t *w = (const uint32_t *)c.ptr();
+					rs->set_stat("wc_live", w[7]);
+					rs->set_stat("wc_listed_visible", w[0]);
+					rs->set_stat("wc_listed_other", w[1]);
+					rs->set_stat("wc_slots", wc_capacity);
+					print_line(vformat("Realism WC: %d live cells of %d slots, relit %d on screen + %d others (frame %d).", w[7], wc_capacity, MIN(w[0], wc_list_visible), MIN(w[1], wc_list_capacity - wc_list_visible), wc_frame));
+				}
+				// REALISM_WC_DUMP=<path prefix>: the whole table (header, keys, cells) for offline analysis.
+				const String dump = OS::get_singleton()->get_environment("REALISM_WC_DUMP");
+				if (!dump.is_empty()) {
+					Ref<FileAccess> f = FileAccess::open(dump + itos(int64_t(wc_frame)) + ".bin", FileAccess::WRITE);
+					if (f.is_valid()) {
+						f->store_32(0x31435757); // "WWC1"
+						f->store_32(wc_capacity);
+						f->store_32(wc_frame);
+						const Vector3 cam = p_in.cam_transform.origin;
+						f->store_float(cam.x);
+						f->store_float(cam.y);
+						f->store_float(cam.z);
+						f->store_float(_p("wc_cell_size", 0.05f));
+						f->store_float(_p("wc_lod_distance", 2.0f));
+						Vector<uint8_t> k = rd->buffer_get_data(wc_keys);
+						Vector<uint8_t> cells = rd->buffer_get_data(wc_cells);
+						f->store_buffer(k.ptr(), k.size());
+						f->store_buffer(cells.ptr(), cells.size());
+					}
+				}
+			}
 		}
 	}
 	return ready;
@@ -1057,6 +1219,7 @@ bool RealismGI::reflections_supported() {
 	modes.push_back("\n#define MODE_TRACE\n#define GATHER\n");
 	modes.push_back("\n#define MODE_TEMPORAL\n#define GATHER\n");
 	modes.push_back("\n#define MODE_DENOISE\n#define GATHER\n");
+	modes.push_back("\n#define MODE_TRACE\n#define GATHER\n#define WC_SCREEN\n"); // 6: the world cache's screen pass
 	refl_shader.initialize(modes, octmap_array ? "\n#define USE_RADIANCE_OCTMAP_ARRAY\n" : "");
 	refl_version = refl_shader.version_create();
 	for (int i = 0; i < REFL_MAX; i++) {
@@ -1079,6 +1242,14 @@ bool RealismGI::reflections_supported() {
 		gather_pipelines[i] = rd->compute_pipeline_create(s);
 	}
 	gather_frame_ubo = rd->uniform_buffer_create(sizeof(ReflFrameUBO));
+	{
+		RID s = refl_shader.version_get_shader(refl_version, 2 * REFL_MAX);
+		if (s.is_null()) {
+			ERR_PRINT("Realism world cache: the screen pass failed to compile; wc_screen stays off.");
+		} else {
+			wc_screen_pipeline = rd->compute_pipeline_create(s);
+		}
+	}
 	refl_supported = true;
 	print_line("Realism RT reflections: ready (ray query, hit lighting).");
 	return true;
@@ -1167,6 +1338,10 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		pc.max_roughness = dist > 0.0f ? dist : MAX(_p("rt_gather_cells", 1.0f), 0.1f) * min_spacing;
 		pc.temporal_alpha = CLAMP(_p("rt_gather_temporal_alpha", 0.1f), 0.01f, 1.0f);
 		pc.denoise_scale = CLAMP(_p("rt_gather_denoise", 1.0f), 0.0f, 8.0f);
+		if (wc_screen_active() && _p("wc_screen", 0.0f) > 0.5f) {
+			// The cache's screen pass is smooth (cells blended bilinearly, no ray noise): a faster history.
+			pc.temporal_alpha = CLAMP(_p("wc_screen_temporal_alpha", 0.25f), 0.01f, 1.0f);
+		}
 	}
 
 	RID nearest = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
@@ -1189,14 +1364,19 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		return cache->get_cache(refl_shader.version_get_shader(refl_version, mode_base + p_mode), 0, u_depth, u_nr, u_frame);
 	};
 
-	if (p_gather) {
+	// wc_screen: the gather's trace becomes the world cache's screen pass (no rays: per-pixel cache lookups).
+	const bool wc_screen = p_gather && wc_screen_active() && _p("wc_screen", 0.0f) > 0.5f;
+	if (wc_screen) {
+		RENDER_TIMESTAMP("Realism RT WC Screen");
+	} else if (p_gather) {
 		RENDER_TIMESTAMP("Realism RT Gather Trace");
 	} else {
 		RENDER_TIMESTAMP("Realism RT Reflections Trace");
 	}
 	RD::ComputeListID cl = rd->compute_list_begin();
 	{
-		RID sh = refl_shader.version_get_shader(refl_version, mode_base + REFL_TRACE);
+		const int trace_mode = wc_screen ? 2 * int(REFL_MAX) : mode_base + REFL_TRACE;
+		RID sh = refl_shader.version_get_shader(refl_version, trace_mode);
 		RD::Uniform u_tlas(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, tlas);
 		RD::Uniform u_out(RD::UNIFORM_TYPE_IMAGE, 1, noisy);
 		RD::Uniform u_rec(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, records_buffer);
@@ -1213,9 +1393,17 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		RD::Uniform u_rad(RD::UNIFORM_TYPE_TEXTURE, 13, radiance);
 		RD::Uniform u_lights(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 14, LightStorage::get_singleton()->get_directional_light_buffer());
 		RD::Uniform u_ddgi(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 15, params_ubo);
-		rd->compute_list_bind_compute_pipeline(cl, pipelines[REFL_TRACE]);
-		rd->compute_list_bind_uniform_set(cl, set0(REFL_TRACE), 0);
+		RD::Uniform u_wkeys(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, wc_keys);
+		RD::Uniform u_wcells(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, wc_cells);
+		rd->compute_list_bind_compute_pipeline(cl, wc_screen ? wc_screen_pipeline : pipelines[REFL_TRACE]);
+		{
+			RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, p_depth }));
+			RD::Uniform u_nr(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest, p_normal_roughness }));
+			RD::Uniform u_frame(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 2, frame_ubo);
+			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 0, u_depth, u_nr, u_frame), 0);
+		}
 		rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi), 1);
+		rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 2, u_wkeys, u_wcells), 2);
 		rd->compute_list_set_push_constant(cl, &pc, sizeof(ReflPushConstant));
 		rd->compute_list_dispatch_threads(cl, tsize.x, tsize.y, 1);
 	}
@@ -1249,8 +1437,9 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	RID result = den_b;
 	{
 		RID sh = refl_shader.version_get_shader(refl_version, mode_base + REFL_DENOISE);
-		// Reflections: 2 steps (1, 2). The gather: 3 (1, 2, 4), ending in den_a.
-		const int nsteps = p_gather ? 3 : 2;
+		// Reflections: 2 steps (1, 2). The gather: 3 (1, 2, 4), ending in den_a; the cache's screen pass wc_screen_denoise
+		// (1; 1-3).
+		const int nsteps = p_gather ? (wc_screen_active() && _p("wc_screen", 0.0f) > 0.5f ? CLAMP(int(_p("wc_screen_denoise", 1.0f)), 1, 3) : 3) : 2;
 		const int steps[3] = { 1, 2, 4 };
 		RID src[3] = { hist_cur, den_a, den_b };
 		RID dst[3] = { den_a, den_b, den_a };

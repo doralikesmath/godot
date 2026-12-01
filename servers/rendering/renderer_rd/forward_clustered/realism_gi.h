@@ -42,6 +42,11 @@ public:
 		float ambient[4];
 		float local[4];
 		float extra[4]; // x: ddgi_change_noise, y: emission scale of GI hits (ddgi_emissive; 0 = off), zw: reserved
+		uint32_t wc_a[4]; // world cache: flags, slots, frame, eviction age
+		uint32_t wc_b[4]; // rays per visible cell, visible frames, round-robin divisor, GI record count
+		float wc_c[4]; // cell size, LOD distance, min blend weight, event blend weight
+		uint32_t wc_d[4]; // max visible updates, max other updates, screen min samples, LOD biases / rays / divisor
+		float wc_e[4]; // x: luminance clamp of cell ray samples (volume units), yzw: reserved
 	};
 
 	// ddgi_local_lights: one omni / spot / area light for the probe-ray hit shading. std430, 96 bytes; mirrors
@@ -102,6 +107,9 @@ private:
 		MODE_BLEND_IRRADIANCE,
 		MODE_BLEND_DISTANCE,
 		MODE_RELOCATE,
+		MODE_WC_SCAN, // world radiance cache (wc_*): eviction + the cells to relight
+		MODE_WC_ARGS,
+		MODE_WC_UPDATE,
 		MODE_MAX
 	};
 
@@ -163,6 +171,19 @@ private:
 	RID probe_list_buffer; // uint per updated probe (capacity: total probes)
 	RID local_lights_buffer; // LocalLight per scenario light (ddgi_local_lights)
 	uint32_t local_lights_capacity = 0;
+	// World radiance cache (wc_*; realism_wc_inc.glsl): a hash grid of surface cells shared by the probe trace, the RT
+	// reflections and the screen pass. Stand-in buffers of one bucket while it is off (the shaders always bind them).
+	RID wc_keys; // uint per slot: 0 = empty, else the cell's fingerprint
+	RID wc_cells; // 64-byte WCCell per slot
+	RID wc_list; // the cells to relight this frame (visible ones first)
+	RID wc_count; // counters + MODE_WC_UPDATE's indirect dispatch (8 uints)
+	uint32_t wc_capacity = 0; // slots
+	uint32_t wc_list_capacity = 0;
+	uint32_t wc_list_visible = 0; // list entries reserved for cells on screen
+	uint32_t wc_frame = 1000; // the cache's frame counter (cells' last-touched stamps)
+	bool wc_active = false; // the real buffers are bound (wc_enable)
+	RID wc_screen_pipeline; // the reflection shader's WC_SCREEN trace (wc_screen)
+	void _wc_buffers(uint32_t p_capacity, uint32_t p_visible, uint32_t p_other);
 	LocalVector<uint32_t> probe_list;
 
 	// Grid.
@@ -306,6 +327,8 @@ public:
 	RID get_params_ubo() const { return params_ubo; }
 	RID get_records_buffer() const { return records_buffer; } // per TLAS instance (valid once a GI or reflection pass ran)
 	RID get_normals_buffer() const { return normals_buffer; }
+	// wc_screen: the world cache's screen pass replaces the gather's rays (render_gather then reads the cache).
+	bool wc_screen_active() const { return wc_active && wc_screen_pipeline.is_valid(); }
 	bool has_records() const { return !records.is_empty(); }
 	const Stats &get_stats() const { return stats; }
 

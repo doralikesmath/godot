@@ -14,16 +14,32 @@
 //   MODE_BLEND_DISTANCE     same for mean / mean^2 hit distance (pow(cos, 50) weights), for Chebyshev tests.
 //   MODE_RELOCATE           one thread per probe: moves probes out of walls / away from surfaces (fixed rays)
 //                           and classifies them (inactive inside geometry or with no geometry around).
+//   MODE_WC_SCAN            world radiance cache (wc_*, realism_wc_inc.glsl), one thread per slot: evicts cells no
+//                           consumer touched for wc_a.w frames, lists the cells to relight this frame (the ones on
+//                           screen first, then a round-robin share of the others and every new cell).
+//   MODE_WC_ARGS            one thread: the indirect dispatch size of MODE_WC_UPDATE.
+//   MODE_WC_UPDATE          one thread per listed cell: relights it at its anchor (directional lights with an RT shadow
+//                           ray, local lights, emission; indirect light from wc_b.x cosine rays that read the cells they
+//                           hit for cells on screen, else from the volume) and blends it into the cell's L_o / E_ind.
 // The first `fixed rays` of every probe use a fixed spherical-Fibonacci pattern (relocation and
 // classification); the rest are rotated randomly every frame and feed the blending.
 
-#ifdef MODE_TRACE
+#if defined(MODE_TRACE) || defined(MODE_WC_UPDATE)
+#define GI_RT // ray queries and hit shading
+#endif
+#if defined(MODE_TRACE) || defined(MODE_WC_SCAN) || defined(MODE_WC_ARGS) || defined(MODE_WC_UPDATE)
+#define GI_WC // the world cache's buffers
+#endif
+
+#ifdef GI_RT
 #extension GL_EXT_ray_query : require
 #extension GL_EXT_nonuniform_qualifier : enable
 #endif
 
-#if defined(MODE_TRACE) || defined(MODE_RELOCATE)
+#if defined(MODE_TRACE) || defined(MODE_RELOCATE) || defined(MODE_WC_SCAN) || defined(MODE_WC_UPDATE)
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#elif defined(MODE_WC_ARGS)
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
 #elif defined(MODE_BLEND_IRRADIANCE)
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 #else
@@ -89,7 +105,27 @@ vec3 ddgi_ray_dir(uint p_ray) {
 	return normalize(mat3(ddgi.ray_rotation) * spherical_fibonacci(float(p_ray - fixed_rays), float(blended)));
 }
 
-#ifdef MODE_TRACE
+#ifdef GI_WC
+#define WC_SET 2
+#define WC_BINDING_KEYS 0
+#define WC_BINDING_CELLS 1
+#include "../realism_wc_inc.glsl"
+
+// MODE_WC_*: the cells to relight this frame (visible ones from 0, the others from wc_d.x) and the counters:
+// [0] visible listed, [1] others listed, [2] / [3] their clamped counts, [4..6] MODE_WC_UPDATE's indirect dispatch,
+// [7] live cells; [8] last frame's live cells (kept: the per-frame reset clears [0..7]).
+layout(set = 2, binding = 2, std430) restrict buffer WCList {
+	uint data[];
+}
+wc_list;
+
+layout(set = 2, binding = 3, std430) restrict buffer WCCount {
+	uint data[];
+}
+wc_count;
+#endif
+
+#ifdef GI_RT
 
 #define MAX_DIRECTIONAL_LIGHTS 8
 #define MAX_MASK_TEXTURES 64
@@ -444,11 +480,129 @@ vec3 local_lights_radiance(vec3 p_hit, vec3 p_n, uint p_seed) {
 	}
 	return sum;
 }
-#endif // MODE_TRACE
+#endif // GI_RT
 
 // Probe indexing helpers for every mode; the volume sampling too in MODE_TRACE (DDGI_SAMPLER defined).
 // Included once: Godot's shader builder drops repeated includes of a file within a stage.
 #include "../realism_ddgi_inc.glsl"
+
+#ifdef GI_RT
+// Closest hit of a probe-style ray: cull mask 0xFF (emissive-only surfaces are seen), masked surfaces run their alpha
+// programs, transmissive ones (rt_transmittance, mask 0x02) never stop it; up to 4 of those are recorded (distance,
+// transmittance; candidates arrive in no particular order) and the ones before the hit dim it (r_tr). false: a miss
+// (r_tr: the transmittance along the whole ray).
+bool gi_closest_hit(vec3 p_origin, vec3 p_dir, float p_tmin, float p_tmax, out float r_t, out uint r_inst, out uint r_prim, out vec3 r_tr) {
+	rayQueryEXT rq;
+	float tr_t[4];
+	vec3 tr_f[4];
+	uint tr_n = 0u;
+	rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0xFF, p_origin, p_tmin, p_dir, p_tmax);
+	for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(rq); rq_guard++) {
+		if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+			uint rec_i = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+			if (rec_i != OPAQUE_INSTANCE_ID && mask_rec.data[rec_i].program == ALPHA_PROGRAM_TRANSMIT) {
+				if (tr_n < 4u) {
+					tr_t[tr_n] = rayQueryGetIntersectionTEXT(rq, false);
+					tr_f[tr_n] = transmit_factor(rec_i, uint(rayQueryGetIntersectionInstanceIdEXT(rq, false)), uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false)), p_dir);
+					tr_n++;
+				}
+			} else if (rec_i == OPAQUE_INSTANCE_ID ||
+					masked_hit_blocks(rec_i, uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false)), rayQueryGetIntersectionBarycentricsEXT(rq, false), rayQueryGetIntersectionFrontFaceEXT(rq, false))) {
+				rayQueryConfirmIntersectionEXT(rq);
+			}
+		}
+	}
+	bool hit = rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+	r_t = 1e30;
+	r_inst = 0u;
+	r_prim = 0u;
+	if (hit) {
+		r_t = rayQueryGetIntersectionTEXT(rq, true);
+		r_inst = uint(rayQueryGetIntersectionInstanceIdEXT(rq, true));
+		r_prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+	}
+	r_tr = vec3(1.0);
+	for (uint k = 0u; k < tr_n; k++) {
+		if (tr_t[k] < r_t) {
+			r_tr *= tr_f[k];
+		}
+	}
+	return hit;
+}
+
+// The hit triangle's geometric normal (world), facing the ray for two-sided records; r_backface: a one-sided surface
+// seen from behind (the ray started inside geometry).
+vec3 gi_hit_normal(GIRecord p_rec, uint p_prim, vec3 p_dir, out bool r_backface) {
+	vec3 n = -p_dir;
+	if (p_rec.tri_offset != NO_NORMALS) {
+		vec3 no = oct_to_vec3(unpackSnorm2x16(tri_normals.data[p_rec.tri_offset + p_prim]));
+		n = normalize(vec3(dot(p_rec.nx, no), dot(p_rec.ny, no), dot(p_rec.nz, no)));
+	}
+	r_backface = false;
+	if (dot(n, p_dir) > 0.0) {
+		if ((p_rec.flags & RECORD_FLAG_TWO_SIDED) != 0u) {
+			n = -n;
+		} else {
+			r_backface = true;
+		}
+	}
+	return n;
+}
+
+// Direct light reaching a surface point (before its albedo), in the volume's units: directional lights with an RT
+// shadow ray, plus the local lights (ddgi_local_lights).
+vec3 gi_direct_light(vec3 p_hit, vec3 p_n, uint p_seed) {
+	vec3 radiance = vec3(0.0);
+	for (uint i = 0u; i < min(ddgi.misc.x, uint(MAX_DIRECTIONAL_LIGHTS)); i++) {
+		vec3 L = normalize(mat3(ddgi.cam_to_world) * directional_lights.data[i].direction);
+		float ndl = dot(p_n, L);
+		if (ndl <= 0.0) {
+			continue;
+		}
+		vec3 vis = vec3(1.0);
+		if ((ddgi.misc.w & DDGI_FLAG_SHADOWS) != 0u && directional_lights.data[i].shadow_opacity > 0.001) {
+			vis = mix(vec3(1.0), sun_visibility(p_hit + p_n * ddgi.trace.z, L), directional_lights.data[i].shadow_opacity);
+		}
+		// Lambert: buffer energy is pi * E (non-physical units), outgoing = albedo * E * NdotL.
+		radiance += directional_lights.data[i].color * directional_lights.data[i].energy * (ndl * vis / M_PI);
+	}
+	if (params.local_count > 0u) {
+		radiance += local_lights_radiance(p_hit, p_n, p_seed);
+	}
+	return radiance * ddgi.local.w; // ddgi_unexposed: the light buffers carry the camera exposure, the volume doesn't.
+}
+
+vec3 gi_emission(GIRecord p_rec) {
+	if (ddgi.extra.y > 0.0 && (p_rec.emission_rg | p_rec.emission_b) != 0u) {
+		return vec3(unpackHalf2x16(p_rec.emission_rg), unpackHalf2x16(p_rec.emission_b).x) * ddgi.extra.y; // ddgi_emissive
+	}
+	return vec3(0.0);
+}
+
+// Light leaving a hit, as the probe rays have always shaded it: albedo x (direct + last frame's volume irradiance x the
+// bounce gain, i.e. multi-bounce) + emission, in the volume's units.
+vec3 gi_shade_hit(vec3 p_hit, vec3 p_n, vec3 p_to_viewer, GIRecord p_rec, uint p_seed) {
+	vec3 radiance = gi_direct_light(p_hit, p_n, p_seed);
+	if (ddgi.misc.z > 0u) {
+		radiance += ddgi_sample_irradiance(p_hit, p_n, p_to_viewer).rgb * ddgi.trace.y; // Multi-bounce (last frame's volume).
+	}
+	return radiance * p_rec.albedo + gi_emission(p_rec);
+}
+
+// A ray hit's outgoing light from its world-cache cell (cell.lo). With wc_hit_volume, a cell whose indirect term comes
+// from the volume (albedo x E_ind at its anchor, sampled facing the surface) has it swapped for the volume sampled at the
+// hit facing the ray's origin, as inline shading does: the cache then only replaces the shadow rays and light loops.
+// Cells that trace their own cosine rays (E_ind count negative) keep their L_o: multi-bounce through the cache.
+vec3 gi_cell_hit_radiance(int p_slot, vec3 p_hit, vec3 p_n, vec3 p_to_origin, GIRecord p_rec) {
+	vec3 l = wc_cells.data[p_slot].lo.rgb;
+	vec4 e = wc_cells.data[p_slot].eind;
+	if ((ddgi.wc_a.x & WC_FLAG_HIT_VOLUME) != 0u && e.a > 0.0) {
+		vec3 vol = ddgi.misc.z > 0u ? ddgi_sample_irradiance(p_hit, p_n, p_to_origin).rgb * ddgi.trace.y : vec3(0.0);
+		l = max(l - p_rec.albedo * e.rgb, vec3(0.0)) + p_rec.albedo * vol;
+	}
+	return l;
+}
+#endif // GI_RT
 
 #if defined(MODE_BLEND_IRRADIANCE) || defined(MODE_BLEND_DISTANCE)
 #ifdef MODE_BLEND_IRRADIANCE
@@ -502,87 +656,38 @@ void main() {
 	vec3 origin = ddgi_probe_grid_position(ddgi_probe_coords(probe)) + pdata.xyz;
 	vec3 dir = ddgi_ray_dir(ray_i);
 
-	rayQueryEXT rq;
-	// rt_transmittance: transmissive surfaces (mask 0x02) never stop the ray; up to 4 of them are recorded (distance,
-	// transmittance; candidates arrive in no particular order) and those before the closest hit dim its radiance.
-	float tr_t[4];
-	vec3 tr_f[4];
-	uint tr_n = 0u;
-	rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0xFF, origin, 0.0, dir, ddgi.trace.w);
-	for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(rq); rq_guard++) {
-		if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
-			uint rec_i = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
-			if (rec_i != OPAQUE_INSTANCE_ID && mask_rec.data[rec_i].program == ALPHA_PROGRAM_TRANSMIT) {
-				if (tr_n < 4u) {
-					tr_t[tr_n] = rayQueryGetIntersectionTEXT(rq, false);
-					tr_f[tr_n] = transmit_factor(rec_i, uint(rayQueryGetIntersectionInstanceIdEXT(rq, false)), uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false)), dir);
-					tr_n++;
-				}
-			} else if (rec_i == OPAQUE_INSTANCE_ID ||
-					masked_hit_blocks(rec_i, uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false)), rayQueryGetIntersectionBarycentricsEXT(rq, false), rayQueryGetIntersectionFrontFaceEXT(rq, false))) {
-				rayQueryConfirmIntersectionEXT(rq);
-			}
-		}
-	}
-	bool ray_hit = rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
-	vec3 ray_tr = vec3(1.0);
-	{
-		float t_end = ray_hit ? rayQueryGetIntersectionTEXT(rq, true) : 1e30;
-		for (uint k = 0u; k < tr_n; k++) {
-			if (tr_t[k] < t_end) {
-				ray_tr *= tr_f[k];
-			}
-		}
-	}
-	if (!ray_hit) {
+	float t;
+	uint inst;
+	uint prim;
+	vec3 ray_tr;
+	if (!gi_closest_hit(origin, dir, 0.0, ddgi.trace.w, t, inst, prim, ray_tr)) {
 		imageStore(ddgi_ray_image, out_texel, vec4(sky_radiance(dir) * ray_tr, 1e4));
 		return;
 	}
-	float t = rayQueryGetIntersectionTEXT(rq, true);
-	uint inst = uint(rayQueryGetIntersectionInstanceIdEXT(rq, true));
-	uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
 	GIRecord rec = gi_records.data[inst];
-	vec3 n = -dir;
-	if (rec.tri_offset != NO_NORMALS) {
-		vec3 no = oct_to_vec3(unpackSnorm2x16(tri_normals.data[rec.tri_offset + prim]));
-		n = normalize(vec3(dot(rec.nx, no), dot(rec.ny, no), dot(rec.nz, no)));
-	}
-	if (dot(n, dir) > 0.0) {
-		if ((rec.flags & RECORD_FLAG_TWO_SIDED) != 0u) {
-			n = -n;
-		} else {
-			imageStore(ddgi_ray_image, out_texel, vec4(0.0, 0.0, 0.0, -t * 0.2)); // Backface: the probe may be inside geometry.
-			return;
-		}
+	bool backface;
+	vec3 n = gi_hit_normal(rec, prim, dir, backface);
+	if (backface) {
+		imageStore(ddgi_ray_image, out_texel, vec4(0.0, 0.0, 0.0, -t * 0.2)); // Backface: the probe may be inside geometry.
+		return;
 	}
 	vec3 hit = origin + dir * t;
-	vec3 radiance = vec3(0.0);
-	for (uint i = 0u; i < min(ddgi.misc.x, uint(MAX_DIRECTIONAL_LIGHTS)); i++) {
-		vec3 L = normalize(mat3(ddgi.cam_to_world) * directional_lights.data[i].direction);
-		float ndl = dot(n, L);
-		if (ndl <= 0.0) {
-			continue;
+	if ((ddgi.wc_a.x & WC_FLAG_PROBE_HITS) != 0u) {
+		// wc_probe_hits: the hit's cell holds its outgoing light (relit incrementally by MODE_WC_UPDATE): no shadow rays,
+		// light loop or volume sample per hit. A cell without samples yet is shaded inline below (and inserted, so the
+		// next update lights it).
+		bool fresh;
+		int sl = wc_find_or_insert(wc_point_key(hit, n, WC_HIT_LOD_BIAS), fresh);
+		if (sl >= 0) {
+			wc_touch(sl, hit, n, inst, ray_i * 0x9e3779b9u + uint(probe) * 0x85ebca6bu);
+			if (wc_cells.data[sl].lo.a >= 0.5) {
+				imageStore(ddgi_ray_image, out_texel, vec4(gi_cell_hit_radiance(sl, hit, n, -dir, rec) * ray_tr, t));
+				return;
+			}
 		}
-		vec3 vis = vec3(1.0);
-		if ((ddgi.misc.w & DDGI_FLAG_SHADOWS) != 0u && directional_lights.data[i].shadow_opacity > 0.001) {
-			vis = mix(vec3(1.0), sun_visibility(hit + n * ddgi.trace.z, L), directional_lights.data[i].shadow_opacity);
-		}
-		// Lambert: buffer energy is pi * E (non-physical units), outgoing = albedo * E * NdotL.
-		radiance += directional_lights.data[i].color * directional_lights.data[i].energy * (ndl * vis / M_PI);
 	}
-	if (params.local_count > 0u) {
-		radiance += local_lights_radiance(hit, n, (ray_i * 9781u + uint(probe) * 6271u) ^ (params.frame * 26699u));
-	}
-	radiance *= ddgi.local.w; // ddgi_unexposed: the light buffers carry the camera exposure, the volume doesn't.
-	if (ddgi.misc.z > 0u) {
-		radiance += ddgi_sample_irradiance(hit, n, -dir).rgb * ddgi.trace.y; // Multi-bounce (last frame's volume).
-	}
-	radiance *= rec.albedo;
-	if (ddgi.extra.y > 0.0 && (rec.emission_rg | rec.emission_b) != 0u) {
-		radiance += vec3(unpackHalf2x16(rec.emission_rg), unpackHalf2x16(rec.emission_b).x) * ddgi.extra.y; // ddgi_emissive
-	}
-	radiance *= ray_tr;
-	imageStore(ddgi_ray_image, out_texel, vec4(radiance, t));
+	vec3 radiance = gi_shade_hit(hit, n, -dir, rec, (ray_i * 9781u + uint(probe) * 6271u) ^ (params.frame * 26699u));
+	imageStore(ddgi_ray_image, out_texel, vec4(radiance * ray_tr, t));
 #endif // MODE_TRACE
 
 #if defined(MODE_BLEND_IRRADIANCE) || defined(MODE_BLEND_DISTANCE)
@@ -764,4 +869,166 @@ void main() {
 	}
 	imageStore(probe_data, ptexel, vec4(offset, state));
 #endif // MODE_RELOCATE
+
+#ifdef MODE_WC_SCAN
+	uint slot = gl_GlobalInvocationID.x;
+	if (slot >= ddgi.wc_a.y) {
+		return;
+	}
+	if (wc_keys.data[slot] == 0u) {
+		return;
+	}
+	uint wframe = ddgi.wc_a.z;
+	uvec4 meta = wc_cells.data[slot].meta;
+	if (wframe - meta.y > ddgi.wc_a.w) {
+		// No consumer for wc_a.w frames: evict (the slot reads as a new, empty cell when it is claimed again).
+		wc_cells.data[slot].lo = vec4(0.0);
+		wc_cells.data[slot].eind = vec4(0.0);
+		wc_cells.data[slot].meta = uvec4(0u, wframe, wframe - 0x40000000u, 0u);
+		wc_cells.data[slot].anchor.w = uintBitsToFloat(WC_NO_RECORD);
+		wc_keys.data[slot] = 0u;
+		return;
+	}
+	atomicAdd(wc_count.data[7], 1u); // live cells (stats)
+	wc_cells.data[slot].meta.w = 0u; // this frame's anchor candidates
+	bool on_screen = (ddgi.wc_a.x & WC_FLAG_SCREEN) != 0u && wframe - meta.z <= ddgi.wc_b.y;
+	if (on_screen) {
+		// wc_visible_div: cells on screen relit every N frames (round-robin), new ones at once.
+		if (abs(wc_cells.data[slot].eind.a) < 0.5 || ((slot + wframe) % max(ddgi.wc_d.w >> 24u, 1u)) == 0u) {
+			uint i = atomicAdd(wc_count.data[0], 1u);
+			if (i < ddgi.wc_d.x) {
+				wc_list.data[i] = slot;
+			}
+		}
+	} else if (wc_cells.data[slot].lo.a < 0.5 || ((slot + wframe) % max(ddgi.wc_b.z, (wc_count.data[8] + ddgi.wc_d.y - 1u) / ddgi.wc_d.y)) == 0u) {
+		// Round-robin: every wc_b.z frames, or slower when the live cells outnumber the per-frame budget (last frame's
+		// count), so every cell gets its turn instead of the slots the atomic counter reaches first.
+		uint i = atomicAdd(wc_count.data[1], 1u);
+		if (i < ddgi.wc_d.y) {
+			wc_list.data[ddgi.wc_d.x + i] = slot;
+		}
+	}
+#endif // MODE_WC_SCAN
+
+#ifdef MODE_WC_ARGS
+	uint nv = min(wc_count.data[0], ddgi.wc_d.x);
+	uint no = min(wc_count.data[1], ddgi.wc_d.y);
+	wc_count.data[2] = nv;
+	wc_count.data[3] = no;
+	wc_count.data[8] = wc_count.data[7];
+	wc_count.data[4] = max((nv + no + 63u) / 64u, 1u);
+	wc_count.data[5] = 1u;
+	wc_count.data[6] = 1u;
+#endif // MODE_WC_ARGS
+
+#ifdef MODE_WC_UPDATE
+	uint li = gl_GlobalInvocationID.x;
+	uint nv = wc_count.data[2];
+	uint no = wc_count.data[3];
+	if (li >= nv + no) {
+		return;
+	}
+	bool on_screen = li < nv;
+	uint slot = on_screen ? wc_list.data[li] : wc_list.data[ddgi.wc_d.x + (li - nv)];
+	WCCell c = wc_cells.data[slot];
+	vec3 p = c.anchor.xyz;
+	vec3 n = oct_to_vec3(unpackSnorm2x16(c.meta.x));
+	uint rec_i = floatBitsToUint(c.anchor.w);
+	uint seed = (slot * 9781u) ^ (ddgi.wc_a.z * 26699u);
+	// Cells on screen are read only for their E_ind when every ray consumer uses coarser cells (wc_hit_lod_bias and
+	// wc_refl_lod_bias > 0): no record, direct light or L_o for them (at night the light loop over every lamp).
+	bool need_lo = !on_screen || (ddgi.wc_d.w & 0xFFu) == 0u || ((ddgi.wc_d.w >> 8u) & 0xFFu) == 0u;
+	if (need_lo && rec_i >= ddgi.wc_b.w) {
+		// Anchored by the screen (no instance there; or a stale record): the surface just behind the point.
+		float t;
+		uint inst;
+		uint prim;
+		vec3 tr;
+		if (gi_closest_hit(p + n * 0.02, -n, 0.0, 0.06, t, inst, prim, tr)) {
+			rec_i = inst;
+			wc_cells.data[slot].anchor.w = uintBitsToFloat(rec_i);
+		}
+	}
+	// Indirect irradiance / pi at the anchor: cosine rays whose hits read the cells they hit (multi-bounce through the
+	// cache; a cell without samples is shaded inline and inserted): wc_b.x per update for cells on screen, wc_d.w bits
+	// 16-23 for the others (0: the others take the volume).
+	vec3 e = vec3(0.0);
+	uint nrays = on_screen ? ddgi.wc_b.x : ((ddgi.wc_d.w >> 16u) & 0xFFu);
+	uint source = nrays > 0u ? 1u : 0u;
+	if (source == 1u) {
+		vec3 tx = normalize(abs(n.y) < 0.99 ? cross(n, vec3(0.0, 1.0, 0.0)) : cross(n, vec3(1.0, 0.0, 0.0)));
+		vec3 ty = cross(n, tx);
+		uint rng = seed;
+		vec2 rot = vec2(local_rand(rng), local_rand(rng)); // Cranley-Patterson rotation per cell and frame
+		vec3 o = p + n * ddgi.trace.z;
+		for (uint r = 0u; r < nrays; r++) {
+			vec2 u = fract(vec2((float(r) + 0.5) / float(nrays), float(r) * 0.61803398875) + rot);
+			float cr = sqrt(u.x);
+			float cphi = 2.0 * M_PI * u.y;
+			vec3 d = normalize(tx * (cr * cos(cphi)) + ty * (cr * sin(cphi)) + n * sqrt(max(0.0, 1.0 - u.x)));
+			float t;
+			uint inst;
+			uint prim;
+			vec3 tr;
+			vec3 l;
+			if (!gi_closest_hit(o, d, 0.0, ddgi.trace.w, t, inst, prim, tr)) {
+				l = sky_radiance(d);
+			} else {
+				GIRecord hr = gi_records.data[inst];
+				bool back;
+				vec3 hn = gi_hit_normal(hr, prim, d, back);
+				if (back) {
+					continue; // Inside geometry: no light.
+				}
+				vec3 hp = o + d * t;
+				bool fresh;
+				int sl = wc_find_or_insert(wc_point_key(hp, hn, WC_HIT_LOD_BIAS), fresh);
+				if (sl >= 0) {
+					wc_touch(sl, hp, hn, inst, seed + r * 0x27d4eb2fu);
+				}
+				if (sl >= 0 && wc_cells.data[sl].lo.a >= 0.5) {
+					l = gi_cell_hit_radiance(sl, hp, hn, -d, hr);
+				} else {
+					l = gi_shade_hit(hp, hn, -d, hr, seed + r * 7919u);
+				}
+			}
+			l *= tr;
+			// Firefly clamp (wc_ray_clamp, the volume's units): a cosine ray that finds the sky's sun disc or a small,
+			// very bright surface is a rare, huge sample; with a few rays per update it left cells speckled for many frames
+			// (an outdoor wall in the house's exterior views). Like the probes' spike clamp, it trades a little energy
+			// from such sources for stable cells.
+			float lum = dot(l, vec3(0.2126, 0.7152, 0.0722));
+			if (ddgi.wc_e.x > 0.0 && lum > ddgi.wc_e.x) {
+				l *= ddgi.wc_e.x / lum;
+			}
+			e += l;
+		}
+		e /= float(nrays);
+	} else if (ddgi.misc.z > 0u) {
+		e = ddgi_sample_irradiance(p, n, n).rgb * ddgi.trace.y;
+	}
+	// Blend: running mean up to 1 / wc_c.z samples, faster during a lighting event (ddgi_adapt_frames). A cell that
+	// switches its indirect source (on / off screen) keeps at most 8 samples of history, so the new source takes over
+	// within a few updates without a jump.
+	float ne = abs(c.eind.a);
+	if ((source == 1u) != (c.eind.a < 0.0)) {
+		ne = min(ne, 8.0);
+	}
+	float ae = max(1.0 / (ne + 1.0), ddgi.wc_c.z);
+	if (ddgi.wc_c.w > 0.0) {
+		ae = max(ae, ddgi.wc_c.w);
+	}
+	vec3 eind = ne > 0.0 ? mix(c.eind.rgb, e, ae) : e;
+	wc_cells.data[slot].eind = vec4(eind, (source == 1u ? -1.0 : 1.0) * min(ne + 1.0, 65504.0));
+	if (need_lo && rec_i < ddgi.wc_b.w) {
+		GIRecord rec = gi_records.data[rec_i];
+		vec3 lo = (gi_direct_light(p, n, seed ^ 0x9e3779b9u) + eind) * rec.albedo + gi_emission(rec);
+		float nl = c.lo.a;
+		float al = max(1.0 / (nl + 1.0), ddgi.wc_c.z);
+		if (ddgi.wc_c.w > 0.0) {
+			al = max(al, ddgi.wc_c.w);
+		}
+		wc_cells.data[slot].lo = vec4(nl > 0.0 ? mix(c.lo.rgb, lo, al) : lo, min(nl + 1.0, 65504.0));
+	}
+#endif // MODE_WC_UPDATE
 }

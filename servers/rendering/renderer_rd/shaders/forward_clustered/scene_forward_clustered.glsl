@@ -2365,13 +2365,22 @@ void fragment_shader(in SceneData scene_data) {
 #endif
 		{
 			vec3 ddgi_pos = (inv_view_matrix * vec4(vertex, 1.0)).xyz;
-			vec3 ddgi_normal = normalize(mat3(inv_view_matrix) * indirect_normal);
-			vec3 ddgi_view = normalize(mat3(inv_view_matrix) * view);
-			vec4 ddgi_irr = ddgi_sample_irradiance(ddgi_pos, ddgi_normal, ddgi_view);
-			ambient_light = mix(ambient_light, ddgi_irr.rgb * realism_ddgi_scale(), ddgi_irr.a);
+			vec4 rtg = vec4(0.0);
 			if (bool(scene_data.flags & SCENE_DATA_FLAGS_REALISM_RT_GATHER)) {
-				// The final gather (opaque passes): near-field rays + the volume as the far field, per pixel.
-				vec4 rtg = texelFetch(sampler2D(realism_rt_gather, SAMPLER_NEAREST_CLAMP), ivec2(gl_FragCoord.xy), 0);
+				// The final gather or the world cache's screen pass (opaque passes): the pixel's whole indirect diffuse light
+				// (a = 1), already blended with the volume where needed.
+				rtg = texelFetch(sampler2D(realism_rt_gather, SAMPLER_NEAREST_CLAMP), ivec2(gl_FragCoord.xy), 0);
+			}
+			if (rtg.a >= 0.999) {
+				// No volume sample here (8 probes): only its coverage (fading to the original ambient outside the grid).
+				vec3 grid_max = ddgi.grid_origin.xyz + vec3(ddgi.grid_counts.xyz - 1) * ddgi.grid_spacing.xyz;
+				vec3 outside = max(max(ddgi.grid_origin.xyz - ddgi_pos, ddgi_pos - grid_max), vec3(0.0)) / ddgi.grid_spacing.xyz;
+				ambient_light = mix(ambient_light, rtg.rgb, 1.0 - clamp(max(outside.x, max(outside.y, outside.z)), 0.0, 1.0));
+			} else {
+				vec3 ddgi_normal = normalize(mat3(inv_view_matrix) * indirect_normal);
+				vec3 ddgi_view = normalize(mat3(inv_view_matrix) * view);
+				vec4 ddgi_irr = ddgi_sample_irradiance(ddgi_pos, ddgi_normal, ddgi_view);
+				ambient_light = mix(ambient_light, ddgi_irr.rgb * realism_ddgi_scale(), ddgi_irr.a);
 				ambient_light = mix(ambient_light, rtg.rgb, rtg.a * ddgi_irr.a);
 			}
 		}
