@@ -119,7 +119,12 @@ static const RealismPreset _presets[] = {
 			"rt_refl_trace_scale=0.5,rt_glass_premul_only=1,rt_refl_rough_skip=1,"
 			// q3-engine8: the GI volume's fast adaptation only after lighting / scene changes (no per-texel trigger on ray
 			// noise: test room 0.188 -> 0.162, house night 0.310 -> 0.305).
-			"ddgi_adapt_frames=30" },
+			"ddgi_adapt_frames=30,"
+			// q3-engine8: local exposure (Unreal-style local tone mapping; a look feature, so the kit's physical captures turn
+			// it off). Shipped look vs Cycles AgX (position-matched): test room 0.2324-0.2395 -> 0.2160 (the window views),
+			// architect 0.3731-0.3764 -> 0.3682-0.3688; against Cycles' Standard view it moves the test room away (0.188 ->
+			// 0.200) and the too-dark house closer (0.3085 -> 0.3035).
+			"local_exposure=1" },
 	// (engine_fixes, the clearcoat reflection-vector fix, is not in a preset: interleaved A/B on the architect, b28,
 	// ext_front 0.213 -> 0.220, bed02 / kitchen / living within 0.001.)
 };
