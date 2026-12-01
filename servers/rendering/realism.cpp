@@ -61,7 +61,7 @@ static const RealismPreset _presets[] = {
 	// scripts/realism_gi.gd, the viewport is the app's). FSR1 + TAA (upscaler=4): the most stable in the turn test
 	// (stage 0: 2F hall slats worst step 0.087 vs TAA 0.14-0.16) and the cheapest, Godot's own GPU code. Not
 	// FSR2 (2.5x TAA's slat shimmer), not MetalFX temporal (an intermittent GPU hang on the M5; stage 2).
-	{ "realtime_high", "rt_shadows,rt_gi",
+	{ "realtime_high", "rt_shadows,rt_gi,rt_reflections",
 			"rt_trace_scale=0.5,upscaler=4,upscale_scale=0.6,"
 			// GI 96 rays, half the probes per frame + the ones within 4 m of the camera, 1 m spacing: ~2 ms at 1080p on
 			// the M5 (stage 2 matrix) with FLIP vs Cycles S2 0.445 / S4 0.527 (vs 0.472 / 0.538 at 128 rays, all probes, 0.75 m).
@@ -109,7 +109,17 @@ static const RealismPreset _presets[] = {
 			// 0.4632 (rt_fog_gi; only with volumetric fog on). fog_ray_length integrates the froxel fog along the view
 			// ray (stock Godot used the planar depth step: thinner fog toward the frame's edges): test room fog 0.1636 ->
 			// 0.1564, house fog 0.4646 -> 0.4529.
-			"ddgi_unexposed=1,ddgi_probe_budget=4000,ddgi_spacing_min=0.5,rt_transmittance=1,rt_fog_gi=1,fog_ray_length=1" },
+			"ddgi_unexposed=1,ddgi_probe_budget=4000,ddgi_spacing_min=0.5,rt_transmittance=1,rt_fog_gi=1,fog_ray_length=1,"
+			// q3-engine8: IES profiles on (no effect on lights without one; the CC0 test room's IES night 0.835 -> 0.205
+			// against Cycles IES references).
+			"ies_profiles=1,"
+			// q3-engine8: ray-traced reflections at half resolution (SSR off through the addon), glass rays only on
+			// premultiplied-alpha materials, the temporal / denoise passes skip pixels too rough to be traced. Measured in
+			// q3-engine8's handoff (e8_refl3): FLIP and 1080p cost per scene.
+			"rt_refl_trace_scale=0.5,rt_glass_premul_only=1,rt_refl_rough_skip=1,"
+			// q3-engine8: the GI volume's fast adaptation only after lighting / scene changes (no per-texel trigger on ray
+			// noise: test room 0.188 -> 0.162, house night 0.310 -> 0.305).
+			"ddgi_adapt_frames=30" },
 	// (engine_fixes, the clearcoat reflection-vector fix, is not in a preset: interleaved A/B on the architect, b28,
 	// ext_front 0.213 -> 0.220, bed02 / kitchen / living within 0.001.)
 };
