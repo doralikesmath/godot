@@ -487,6 +487,11 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	vec3 light_rel_vec = omni_lights.data[idx].position - vertex;
 	float light_length = length(light_rel_vec);
 	half omni_attenuation = get_omni_attenuation(light_length, omni_lights.data[idx].inv_radius, omni_lights.data[idx].attenuation);
+#if defined(REALISM_IES) && !defined(MODE_RENDER_SDF)
+	if (omni_lights.data[idx].realism_ies[1] != 0u) { // ies_profiles: the light's intensity distribution
+		omni_attenuation *= half(realism_ies_factor(uvec2(omni_lights.data[idx].realism_ies[0], omni_lights.data[idx].realism_ies[1]), -light_rel_vec / max(light_length, 1e-6)));
+	}
+#endif
 
 	// Compute size.
 	half size = half(0.0);
@@ -816,6 +821,11 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	// This conversion to a highp float is crucial to prevent light leaking due to precision errors.
 	float spot_rim = max(1e-4, (1.0 - scos) / (1.0 - cone_angle));
 	spot_attenuation *= half(1.0 - pow(spot_rim, spot_lights.data[idx].cone_attenuation));
+#if defined(REALISM_IES) && !defined(MODE_RENDER_SDF)
+	if (spot_lights.data[idx].realism_ies[1] != 0u) { // ies_profiles: the light's intensity distribution
+		spot_attenuation *= half(realism_ies_factor(uvec2(spot_lights.data[idx].realism_ies[0], spot_lights.data[idx].realism_ies[1]), -vec3(light_rel_vec_norm)));
+	}
+#endif
 
 	// Compute size.
 	half size = half(0.0);

@@ -7,6 +7,7 @@
 #include "realism.h"
 
 #include "core/config/project_settings.h"
+#include "core/io/file_access.h"
 #include "core/os/os.h"
 #include "servers/rendering/rendering_server.h"
 
@@ -300,6 +301,253 @@ String Realism::get_status() const {
 	return s;
 }
 
+
+// ---------------------------------------------------------------------------------------------------------------
+// IES light profiles (ies_profiles). IESNA LM-63 (1986 / 1991 / 1995 / 2002): header lines up to "TILT=", then
+// numbers: #lamps, lumens per lamp, candela multiplier, #vertical angles, #horizontal angles, photometric type,
+// units, width, length, height, ballast factor, (future use / ballast-lamp factor), input watts, the vertical angles,
+// the horizontal angles, then #horizontal x #vertical candela values (one vertical set per horizontal angle). Type C
+// photometry (the common one): vertical 0 = nadir; horizontal sets 0 (symmetric), 0..90 (quadrants), 0..180
+// (bilateral) or 0..360. Types A / B are read as C (rare for interior luminaires).
+
+// Candela at (h, v) degrees from the file's grid, with the symmetries above; 0 outside the vertical range.
+static float _ies_lookup(const Vector<float> &p_v, const Vector<float> &p_h, const Vector<float> &p_cd, float p_hd, float p_vd) {
+	const int nv = p_v.size();
+	const int nh = p_h.size();
+	if (p_vd < p_v[0] - 1e-4f || p_vd > p_v[nv - 1] + 1e-4f) {
+		return 0.0f;
+	}
+	float h = p_hd;
+	if (nh > 1) {
+		const float last = p_h[nh - 1];
+		if (Math::abs(last - 90.0f) < 1e-3f) {
+			h = Math::fmod(h, 180.0f);
+			if (h > 90.0f) {
+				h = 180.0f - h;
+			}
+		} else if (Math::abs(last - 180.0f) < 1e-3f) {
+			if (h > 180.0f) {
+				h = 360.0f - h;
+			}
+		}
+	}
+	auto locate = [](const Vector<float> &p_a, float p_x, int &r_i, float &r_t, bool p_wrap360) {
+		const int n = p_a.size();
+		if (n == 1) {
+			r_i = 0;
+			r_t = 0.0f;
+			return;
+		}
+		if (p_x <= p_a[0]) {
+			r_i = 0;
+			r_t = 0.0f;
+			return;
+		}
+		if (p_x >= p_a[n - 1]) {
+			if (p_wrap360 && p_a[n - 1] < 360.0f - 1e-3f && Math::abs(p_a[0]) < 1e-3f) {
+				r_i = n - 1; // between the last angle and 360 (= the first)
+				r_t = (p_x - p_a[n - 1]) / (360.0f - p_a[n - 1]);
+				return;
+			}
+			r_i = n - 2;
+			r_t = 1.0f;
+			return;
+		}
+		int i = 0;
+		while (i < n - 2 && p_a[i + 1] < p_x) {
+			i++;
+		}
+		r_i = i;
+		r_t = (p_x - p_a[i]) / MAX(p_a[i + 1] - p_a[i], 1e-6f);
+	};
+	int vi, hi;
+	float vt, ht;
+	locate(p_v, p_vd, vi, vt, false);
+	locate(p_h, h, hi, ht, true);
+	auto cd = [&](int p_hi, int p_vi) -> float {
+		return p_cd[(p_hi % nh) * nv + CLAMP(p_vi, 0, nv - 1)];
+	};
+	const int vi1 = MIN(vi + 1, nv - 1);
+	const int hi1 = nh == 1 ? 0 : (hi + 1) % nh;
+	const float a = Math::lerp(cd(hi, vi), cd(hi, vi1), vt);
+	const float b = Math::lerp(cd(hi1, vi), cd(hi1, vi1), vt);
+	return MAX(0.0f, Math::lerp(a, b, ht));
+}
+
+int Realism::_ies_add_grid(const Vector<float> &p_v_deg, const Vector<float> &p_h_deg, const Vector<float> &p_candela, const String &p_name) {
+	ERR_FAIL_COND_V(p_v_deg.is_empty() || p_h_deg.is_empty() || p_candela.size() != p_v_deg.size() * p_h_deg.size(), -1);
+	Vector<float> grid;
+	grid.resize(IES_V_SAMPLES * IES_H_SAMPLES);
+	float peak = 0.0f;
+	for (int j = 0; j < IES_H_SAMPLES; j++) {
+		const float hd = 360.0f * float(j) / float(IES_H_SAMPLES - 1);
+		for (int i = 0; i < IES_V_SAMPLES; i++) {
+			const float vd = 180.0f * float(i) / float(IES_V_SAMPLES - 1);
+			const float c = _ies_lookup(p_v_deg, p_h_deg, p_candela, hd, vd);
+			grid.write[j * IES_V_SAMPLES + i] = c;
+			peak = MAX(peak, c);
+		}
+	}
+	ERR_FAIL_COND_V_MSG(peak <= 0.0f, -1, "Realism IES: the profile has no positive candela value.");
+	// Flux of the normalised profile over the sphere / 4 pi: the share of an isotropic emitter at the peak intensity.
+	double flux = 0.0;
+	const double dv = Math::PI / double(IES_V_SAMPLES - 1);
+	const double dh = Math::TAU / double(IES_H_SAMPLES - 1);
+	for (int j = 0; j < IES_H_SAMPLES - 1; j++) {
+		for (int i = 0; i < IES_V_SAMPLES; i++) {
+			const double v = dv * i;
+			const double wv = (i == 0 || i == IES_V_SAMPLES - 1) ? 0.5 : 1.0;
+			flux += double(grid[j * IES_V_SAMPLES + i] / peak) * Math::sin(v) * dv * wv * dh;
+		}
+	}
+	for (float &g : grid) {
+		g /= peak;
+	}
+	MutexLock lock(ies_mutex);
+	ERR_FAIL_COND_V_MSG(ies_info.size() >= IES_MAX_PROFILES, -1, "Realism IES: too many profiles.");
+	const int id = ies_info.size();
+	const int base = ies_table.size();
+	ies_table.resize(base + grid.size());
+	memcpy(ies_table.ptrw() + base, grid.ptr(), grid.size() * sizeof(float));
+	Dictionary info;
+	info["name"] = p_name;
+	info["peak_candela"] = peak;
+	info["flux_fraction"] = flux / (4.0 * Math::PI);
+	info["vertical_angles"] = p_v_deg.size();
+	info["horizontal_angles"] = p_h_deg.size();
+	info["vertical_range"] = Vector2(p_v_deg[0], p_v_deg[p_v_deg.size() - 1]);
+	info["horizontal_range"] = Vector2(p_h_deg[0], p_h_deg[p_h_deg.size() - 1]);
+	ies_info.push_back(info);
+	ies_serial.fetch_add(1, std::memory_order_acq_rel);
+	return id;
+}
+
+int Realism::ies_profile_add(const String &p_ies_text, const String &p_name) {
+	const Vector<String> lines = p_ies_text.replace("\r", "\n").split("\n");
+	int li = 0;
+	bool tilt = false;
+	String tilt_mode;
+	for (; li < lines.size(); li++) {
+		const String l = lines[li].strip_edges();
+		if (l.begins_with("TILT")) {
+			tilt = true;
+			tilt_mode = l.get_slice("=", 1).strip_edges();
+			li++;
+			break;
+		}
+	}
+	ERR_FAIL_COND_V_MSG(!tilt, -1, "Realism IES: no TILT= line (not an LM-63 file?).");
+	Vector<float> nums;
+	for (; li < lines.size(); li++) {
+		for (const String &t : lines[li].replace(",", " ").replace("\t", " ").split(" ", false)) {
+			if (t.is_valid_float()) {
+				nums.push_back(t.to_float());
+			}
+		}
+	}
+	int k = 0;
+	if (tilt_mode == "INCLUDE") {
+		ERR_FAIL_COND_V(nums.size() < 2, -1);
+		k = 1; // lamp-to-luminaire geometry
+		const int nt = int(nums[k++]);
+		k += 2 * nt; // tilt angles and multipliers (ignored: the lamp is assumed in its rated position)
+	}
+	ERR_FAIL_COND_V_MSG(nums.size() < k + 13, -1, "Realism IES: header numbers missing.");
+	const float lumens = nums[k + 0] * nums[k + 1]; // #lamps x lumens per lamp (negative: absolute photometry)
+	const float multiplier = nums[k + 2];
+	const int nv = int(nums[k + 3]);
+	const int nh = int(nums[k + 4]);
+	const int ptype = int(nums[k + 5]);
+	k += 13;
+	ERR_FAIL_COND_V_MSG(nv < 1 || nh < 1 || nums.size() < k + nv + nh + nv * nh, -1, "Realism IES: angle or candela values missing.");
+	Vector<float> v, h, cd;
+	for (int i = 0; i < nv; i++) {
+		v.push_back(nums[k++]);
+	}
+	for (int i = 0; i < nh; i++) {
+		h.push_back(nums[k++]);
+	}
+	for (int i = 0; i < nv * nh; i++) {
+		cd.push_back(nums[k++] * multiplier);
+	}
+	if (ptype != 1) {
+		WARN_PRINT(vformat("Realism IES: photometric type %d read as type C.", ptype));
+	}
+	const int id = _ies_add_grid(v, h, cd, p_name);
+	if (id >= 0) {
+		MutexLock lock(ies_mutex);
+		ies_info.write[id]["lumens"] = lumens;
+		ies_info.write[id]["photometric_type"] = ptype;
+	}
+	return id;
+}
+
+int Realism::ies_profile_add_file(const String &p_path) {
+	Error err = OK;
+	const String text = FileAccess::get_file_as_string(p_path, &err);
+	ERR_FAIL_COND_V_MSG(err != OK, -1, "Realism IES: can't read " + p_path);
+	return ies_profile_add(text, p_path.get_file());
+}
+
+int Realism::ies_profile_get_count() const {
+	MutexLock lock(ies_mutex);
+	return ies_info.size();
+}
+
+Dictionary Realism::ies_profile_get_info(int p_profile) const {
+	MutexLock lock(ies_mutex);
+	ERR_FAIL_INDEX_V(p_profile, ies_info.size(), Dictionary());
+	return ies_info[p_profile].duplicate();
+}
+
+void Realism::light_set_ies_profile(RID p_light, int p_profile) {
+	MutexLock lock(ies_mutex);
+	if (p_profile < 0) {
+		light_ies.erase(p_light);
+	} else {
+		ERR_FAIL_INDEX(p_profile, ies_info.size());
+		light_ies[p_light] = p_profile;
+	}
+}
+
+int Realism::light_get_ies_profile(RID p_light) const {
+	MutexLock lock(ies_mutex);
+	const int *p = light_ies.getptr(p_light);
+	return p ? *p : -1;
+}
+
+static Vector2 _ies_oct(Vector3 p_n) {
+	p_n /= MAX(Math::abs(p_n.x) + Math::abs(p_n.y) + Math::abs(p_n.z), 1e-12f);
+	if (p_n.z >= 0.0f) {
+		return Vector2(p_n.x, p_n.y);
+	}
+	return Vector2((1.0f - Math::abs(p_n.y)) * (p_n.x >= 0.0f ? 1.0f : -1.0f), (1.0f - Math::abs(p_n.x)) * (p_n.y >= 0.0f ? 1.0f : -1.0f));
+}
+
+void Realism::ies_encode_record(const Vector3 &p_z, const Vector3 &p_y, int p_profile, uint32_t r_rec[2]) {
+	if (p_profile < 0 || p_profile >= IES_MAX_PROFILES) {
+		r_rec[0] = 0;
+		r_rec[1] = 0;
+		return;
+	}
+	const Vector2 z = _ies_oct(p_z.normalized());
+	const Vector2 y = _ies_oct(p_y.normalized());
+	auto snorm16 = [](float p_v) -> uint32_t {
+		return uint32_t(int32_t(Math::round(CLAMP(p_v, -1.0f, 1.0f) * 32767.0f))) & 0xFFFFu;
+	};
+	auto unorm12 = [](float p_v) -> uint32_t {
+		return uint32_t(Math::round(CLAMP(p_v * 0.5f + 0.5f, 0.0f, 1.0f) * 4095.0f));
+	};
+	r_rec[0] = snorm16(z.x) | (snorm16(z.y) << 16);
+	r_rec[1] = uint32_t(p_profile + 1) | (unorm12(y.x) << 8) | (unorm12(y.y) << 20);
+}
+
+int Realism::get_ies_table(Vector<float> &r_table) const {
+	MutexLock lock(ies_mutex);
+	r_table = ies_table;
+	return ies_info.size();
+}
+
 void Realism::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_feature_enabled", "feature", "enabled"), &Realism::set_feature_enabled);
 	ClassDB::bind_method(D_METHOD("is_feature_enabled", "feature"), &Realism::is_feature_enabled);
@@ -314,6 +562,12 @@ void Realism::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_stats"), &Realism::get_stats);
 	ClassDB::bind_method(D_METHOD("set_frame_profiling", "enable"), &Realism::set_frame_profiling);
 	ClassDB::bind_method(D_METHOD("get_frame_profile"), &Realism::get_frame_profile);
+	ClassDB::bind_method(D_METHOD("ies_profile_add", "ies_text", "name"), &Realism::ies_profile_add, DEFVAL(String()));
+	ClassDB::bind_method(D_METHOD("ies_profile_add_file", "path"), &Realism::ies_profile_add_file);
+	ClassDB::bind_method(D_METHOD("ies_profile_get_count"), &Realism::ies_profile_get_count);
+	ClassDB::bind_method(D_METHOD("ies_profile_get_info", "profile"), &Realism::ies_profile_get_info);
+	ClassDB::bind_method(D_METHOD("light_set_ies_profile", "light", "profile"), &Realism::light_set_ies_profile);
+	ClassDB::bind_method(D_METHOD("light_get_ies_profile", "light"), &Realism::light_get_ies_profile);
 
 	BIND_ENUM_CONSTANT(FEATURE_PROOF_PASS);
 	BIND_ENUM_CONSTANT(FEATURE_RT_SHADOWS);

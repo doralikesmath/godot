@@ -32,6 +32,7 @@ public:
 		uint32_t masked_surfaces = 0; // Alpha-tested / discard surfaces traced with an alpha program.
 		uint32_t masked_unknown = 0; // Discard surfaces with no recognised alpha program (traced opaque).
 		uint32_t transmissive_surfaces = 0; // rt_transmittance: blended surfaces with a declared transmittance.
+		uint32_t emissive_surfaces = 0; // ddgi_emissive: emitters in the TLAS for GI rays only (no shadow; mask 0x04).
 		uint32_t masked_triangles = 0; // Triangles in the masked UV/index buffers.
 		bool tlas_rebuilt = false;
 		bool tlas_refit = false; // Q3 #15: this frame's TLAS update was an in-place refit (rt_tlas_refit).
@@ -111,6 +112,7 @@ private:
 		SURFACE_MASKED,
 		SURFACE_SKIP, // Blended (glass, sheers): lets the sun through.
 		SURFACE_TRANSMISSIVE, // rt_transmittance: a blended surface declaring realism_transmittance (TLAS mask 0x02).
+		SURFACE_EMISSIVE, // ddgi_emissive: an emissive surface that casts no shadow (or is blended): GI probe rays only (0x04).
 	};
 	struct MaskedRecord { // std430, 48 bytes; mirrors the shader.
 		uint32_t idx_offset = 0;
@@ -131,6 +133,12 @@ private:
 	// MASK_TRANSMIT, so queries that don't handle transmittance (cull mask MASK_SOLID) never see them.
 	static constexpr uint32_t MASK_SOLID = 0x01;
 	static constexpr uint32_t MASK_TRANSMIT = 0x02;
+	static constexpr uint32_t MASK_EMISSIVE = 0x04; // ddgi_emissive: seen by the GI probe rays (cull mask 0xFF) only
+public:
+	// ddgi_emissive: whether a material may emit light (an explicit realism_gi_emission, or an emission colour /
+	// energy above zero in the parameters RealismGI reads); RealismGI computes the radiance.
+	static bool material_may_emit(RID p_material);
+private:
 
 	struct BLASEntry {
 		RID blas;
@@ -170,6 +178,7 @@ private:
 	bool tlas_allow_update = false;
 	LocalVector<RD::AccelerationStructureInstance> tlas_instances;
 	RID probe_buffer; // Debug blocker probe (rt_probe_x / rt_probe_y).
+	RID ies_atlas; // ies_profiles: the renderer's IES profile atlas (update_ies_atlas), for the local-light trace
 	RID local_lights_buffer; // rt_local_stochastic: LocalLight records (set_local_lights)
 	uint32_t local_lights_capacity = 0;
 	uint32_t local_light_count = 0;
@@ -224,6 +233,7 @@ public:
 	bool update_scene();
 	RID get_tlas() const { return tlas_valid ? tlas : RID(); }
 	uint64_t get_tlas_hash() const { return tlas_hash; }
+	uint64_t get_tlas_topology_hash() const { return tlas_topology_hash; } // without the instance transforms
 	const LocalVector<TLASSource> &get_tlas_sources() const { return tlas_sources_storage; }
 	const LocalVector<RendererSceneRender::RealismRTInstance> &get_instances() const { return instances; }
 	// Masked-surface alpha programs, for other ray-query passes (set layout as in realism_rt_shadows.glsl).
@@ -231,6 +241,11 @@ public:
 	RID get_masked_uv_buffer() const { return masked_uv_buffer; }
 	RID get_masked_record_buffer() const { return masked_record_buffer; }
 	Vector<RID> get_masked_textures_rd() const; // MAX_MASK_TEXTURES RD textures (white for unused slots).
+	// ies_profiles: (re)builds an IES profile atlas from Realism's table when it changed (r_serial: the table version it
+	// holds); returns it, or a white texture when there is no profile. The renderer owns r_atlas.
+	static RID update_ies_atlas(RID &r_atlas, uint32_t &r_serial);
+	void set_ies_atlas(RID p_atlas) { ies_atlas = p_atlas; }
+	RID get_ies_atlas() const { return ies_atlas; }
 	static constexpr uint32_t get_max_mask_textures() { return MAX_MASK_TEXTURES; }
 
 	// One-time CPU read-back of a surface's positions (decoded to mesh space) and triangle indices.

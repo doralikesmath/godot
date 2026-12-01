@@ -63,6 +63,38 @@ bool RealismRT::is_supported() {
 	return true;
 }
 
+RID RealismRT::update_ies_atlas(RID &r_atlas, uint32_t &r_serial) {
+	Realism *r = Realism::get_singleton();
+	const uint32_t serial = r ? r->get_ies_serial() : 0;
+	if (r && serial != r_serial) {
+		r_serial = serial;
+		RD *rd = RD::get_singleton();
+		if (r_atlas.is_valid()) {
+			rd->free_rid(r_atlas);
+			r_atlas = RID();
+		}
+		Vector<float> table;
+		const int count = r->get_ies_table(table);
+		if (count > 0 && table.size() == count * Realism::IES_V_SAMPLES * Realism::IES_H_SAMPLES) {
+			RD::TextureFormat tf;
+			tf.texture_type = RD::TEXTURE_TYPE_2D;
+			tf.format = RD::DATA_FORMAT_R16_SFLOAT;
+			tf.width = Realism::IES_V_SAMPLES;
+			tf.height = Realism::IES_H_SAMPLES * count;
+			tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_UPDATE_BIT;
+			Vector<uint8_t> data;
+			data.resize(table.size() * sizeof(uint16_t));
+			uint16_t *w = reinterpret_cast<uint16_t *>(data.ptrw());
+			for (int i = 0; i < table.size(); i++) {
+				w[i] = Math::make_half_float(table[i]);
+			}
+			r_atlas = rd->texture_create(tf, RD::TextureView(), { data });
+		}
+		r->set_stat("ies_profiles", double(count));
+	}
+	return r_atlas.is_valid() ? r_atlas : TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
+}
+
 RealismRT::~RealismRT() {
 	RD *rd = RD::get_singleton();
 	for (KeyValue<uint64_t, BLASEntry> &E : blas_cache) {
@@ -101,6 +133,63 @@ RealismRT::~RealismRT() {
 
 void RealismRT::set_instances(const LocalVector<RendererSceneRender::RealismRTInstance> &p_instances) {
 	instances = p_instances;
+}
+
+bool RealismRT::material_may_emit(RID p_material) {
+	if (p_material.is_null()) {
+		return false;
+	}
+	MaterialStorage *mst = MaterialStorage::get_singleton();
+	MaterialStorage::MaterialData *md = mst->material_get_data(p_material, MaterialStorage::SHADER_TYPE_3D);
+	using RendererSceneRenderImplementation::SceneShaderForwardClustered;
+	const SceneShaderForwardClustered::ShaderData *sd = md ? static_cast<SceneShaderForwardClustered::MaterialData *>(md)->shader_data : nullptr;
+	if (sd == nullptr) {
+		return false;
+	}
+	auto param = [&](const char *p_name) -> Variant {
+		Variant v = mst->material_get_param(p_material, StringName(p_name));
+		return v.get_type() == Variant::NIL && sd->uniforms.has(StringName(p_name)) ? sd->get_default_parameter(StringName(p_name)) : v;
+	};
+	auto positive = [&](const char *p_name) -> int { // 1 = > 0, 0 = zero, -1 = not a colour / number
+		Variant v = param(p_name);
+		switch (v.get_type()) {
+			case Variant::COLOR: {
+				const Color c = v;
+				return (c.r > 0.0f || c.g > 0.0f || c.b > 0.0f) ? 1 : 0;
+			}
+			case Variant::VECTOR3: {
+				const Vector3 c = v;
+				return (c.x > 0.0f || c.y > 0.0f || c.z > 0.0f) ? 1 : 0;
+			}
+			case Variant::FLOAT:
+			case Variant::INT:
+				return float(v) > 0.0f ? 1 : 0;
+			default:
+				return -1;
+		}
+	};
+	const int explicit_e = positive("realism_gi_emission");
+	if (explicit_e >= 0) {
+		return explicit_e == 1 && positive("realism_gi_emission_energy") != 0;
+	}
+	for (const char *n : { "emission", "emission_color", "emissive", "emissive_color" }) {
+		const int c = positive(n);
+		if (c < 0) {
+			continue;
+		}
+		const bool tex = strcmp(n, "emission") == 0 && param("texture_emission").get_type() == Variant::RID && RID(param("texture_emission")).is_valid();
+		if (c == 0 && !tex) {
+			return false;
+		}
+		for (const char *en : { "emission_energy", "emission_strength", "emission_multiplier", "emissive_strength" }) {
+			const int k = positive(en);
+			if (k >= 0) {
+				return k == 1;
+			}
+		}
+		return true;
+	}
+	return false;
 }
 
 RealismRT::SurfaceClass RealismRT::_classify_material(RID p_material, MaskedRecord &r_record, RID &r_texture) const {
@@ -147,6 +236,9 @@ RealismRT::SurfaceClass RealismRT::_classify_material(RID p_material, MaskedReco
 				r_record.p0[3] = (iv.get_type() == Variant::FLOAT || iv.get_type() == Variant::INT) ? MAX(float(iv), 0.0f) : 0.0f;
 				return SURFACE_TRANSMISSIVE;
 			}
+		}
+		if (Realism::get_singleton()->get_param("ddgi_emissive", 0.0f) > 0.0f && material_may_emit(p_material)) {
+			return SURFACE_EMISSIVE; // A glowing translucent shade: GI rays see its light, the sun passes it.
 		}
 		return SURFACE_SKIP; // Glass and other blended surfaces let the sun through.
 	}
@@ -572,6 +664,8 @@ void RealismRT::_update_scene() {
 	stats.masked_surfaces = 0;
 	stats.masked_unknown = 0;
 	stats.transmissive_surfaces = 0;
+	stats.emissive_surfaces = 0;
+	const bool emissive_gi = Realism::get_singleton()->get_param("ddgi_emissive", 0.0f) > 0.0f;
 	stats.tlas_rebuilt = false;
 	stats.lod_instances = 0;
 	stats.blas_decoded = 0;
@@ -598,9 +692,15 @@ void RealismRT::_update_scene() {
 			MaskedRecord rec;
 			RID mask_tex;
 			SurfaceClass cls = _classify_material(mat, rec, mask_tex);
-			if (cls == SURFACE_SKIP || (!ri.cast_shadows && cls != SURFACE_TRANSMISSIVE)) {
+			if (!ri.cast_shadows && cls != SURFACE_TRANSMISSIVE && cls != SURFACE_SKIP && emissive_gi && material_may_emit(mat)) {
+				cls = SURFACE_EMISSIVE; // ddgi_emissive: a non-shadow-casting emitter (an LED strip, a bulb) for GI rays only
+			}
+			if (cls == SURFACE_SKIP || (!ri.cast_shadows && cls != SURFACE_TRANSMISSIVE && cls != SURFACE_EMISSIVE)) {
 				stats.skipped_surfaces += ri.cast_shadows ? 1 : 0;
-				continue; // (Instances without shadows are only here for their transmissive surfaces.)
+				continue; // (Instances without shadows are only here for their transmissive / emissive surfaces.)
+			}
+			if (cls == SURFACE_EMISSIVE) {
+				stats.emissive_surfaces++;
 			}
 			uint32_t id = OPAQUE_INSTANCE_ID;
 			Transform3D decode;
@@ -676,7 +776,7 @@ void RealismRT::_update_scene() {
 			RD::AccelerationStructureInstance ai;
 			ai.transform = ri.transform * decode;
 			ai.id = id;
-			ai.mask = cls == SURFACE_TRANSMISSIVE ? MASK_TRANSMIT : MASK_SOLID;
+			ai.mask = cls == SURFACE_TRANSMISSIVE ? MASK_TRANSMIT : (cls == SURFACE_EMISSIVE ? MASK_EMISSIVE : MASK_SOLID);
 			ai.blas = blas;
 			tlas_instances.push_back(ai);
 			TLASSource src;
@@ -827,6 +927,7 @@ void RealismRT::_update_scene() {
 		realism->set_stat("rt_masked_surfaces", stats.masked_surfaces);
 		realism->set_stat("rt_masked_unknown", stats.masked_unknown);
 		realism->set_stat("rt_transmissive_surfaces", stats.transmissive_surfaces);
+		realism->set_stat("rt_emissive_surfaces", stats.emissive_surfaces);
 		realism->set_stat("rt_masked_triangles", stats.masked_triangles);
 		realism->set_stat("rt_masked_textures", masked_textures.size());
 		realism->set_stat("rt_tlas_rebuilt", stats.tlas_rebuilt ? 1.0 : 0.0);
@@ -1070,7 +1171,8 @@ RID RealismRT::_shadow_mask(bool p_local, const Ref<RenderSceneBuffersRD> &p_rb,
 		if (p_local) {
 			RD::Uniform u_lights(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, local_lights_buffer);
 			RD::Uniform u_cull(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, light_cull_buffer);
-			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_out, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_probe, u_lights, u_cull), 1);
+			RD::Uniform u_ies(RD::UNIFORM_TYPE_TEXTURE, 10, ies_atlas.is_valid() ? ies_atlas : TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE));
+			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_out, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_probe, u_lights, u_cull, u_ies), 1);
 		} else {
 			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_out, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_probe), 1);
 		}

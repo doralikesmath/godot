@@ -893,9 +893,9 @@ struct RealismGIRecord {
 	vec3 nx;
 	uint flags;
 	vec3 ny;
-	float pad0;
+	uint emission_rg; // ddgi_emissive: emitted radiance, packHalf2x16 (r, g) and (b, 0)
 	vec3 nz;
-	float pad1;
+	uint emission_b;
 };
 layout(set = 1, binding = 45, std430) restrict readonly buffer RealismGIRecords {
 	RealismGIRecord data[];
@@ -1250,12 +1250,17 @@ vec3 realism_rt_glass_reflection(vec3 p_world_pos, vec3 p_world_dir, vec3 p_view
 		}
 		light += directional_lights.data[i].color * directional_lights.data[i].energy * (ndl * vis / M_PI);
 	}
+	vec3 glow = vec3(0.0);
 	if (bool(scene_data_block.data.flags & SCENE_DATA_FLAGS_REALISM_DDGI)) {
 		light += ddgi_sample_irradiance(hit, hn, -p_world_dir).rgb * realism_ddgi_scale();
+		if (realism_ddgi_block.data.extra.y > 0.0 && (rec.emission_rg | rec.emission_b) != 0u) { // ddgi_emissive
+			glow = vec3(unpackHalf2x16(rec.emission_rg), unpackHalf2x16(rec.emission_b).x) * realism_ddgi_block.data.extra.y *
+					(((realism_ddgi_block.data.misc.w & DDGI_FLAG_UNEXPOSED) != 0u) ? scene_data_block.data.emissive_exposure_normalization : 1.0);
+		}
 	} else {
 		light += scene_data_block.data.ambient_light_color_energy.rgb;
 	}
-	return rec.albedo * light;
+	return rec.albedo * light + glow;
 }
 #endif
 

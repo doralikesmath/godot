@@ -135,9 +135,9 @@ struct GIRecord {
 	vec3 nx;
 	uint flags;
 	vec3 ny;
-	float pad0;
+	uint emission_rg; // ddgi_emissive: emitted radiance, packHalf2x16 (r, g) and (b, 0)
 	vec3 nz;
-	float pad1;
+	uint emission_b;
 };
 
 struct MaskedRecord {
@@ -381,6 +381,9 @@ void main() {
 			light += sky_radiance(hn, frame.sky.z); // No volume: the sky's (blurred) light from above the hit.
 		}
 		radiance = rec.albedo * light;
+		if (ddgi.extra.y > 0.0 && (rec.emission_rg | rec.emission_b) != 0u) { // ddgi_emissive: the hit's own glow
+			radiance += vec3(unpackHalf2x16(rec.emission_rg), unpackHalf2x16(rec.emission_b).x) * (ddgi.extra.y / max(ddgi.local.w, 1e-20));
+		}
 	}
 	imageStore(out_radiance, tp, vec4(radiance, lin_depth));
 #endif // MODE_TRACE

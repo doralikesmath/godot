@@ -432,6 +432,81 @@ RealismGI::MaterialInfo RealismGI::_material_info(RID p_material) {
 		}
 	}
 	info.albedo = Color(CLAMP(info.albedo.r, 0.02f, 0.95f), CLAMP(info.albedo.g, 0.02f, 0.95f), CLAMP(info.albedo.b, 0.02f, 0.95f));
+	// ddgi_emissive: the radiance the surface emits (what GI rays add at a hit, on top of the reflected light), in the
+	// units of the shader's EMISSION (before the camera exposure). In order:
+	//  1. an explicit `realism_gi_emission` param (Color or vec3; linear unless source_color) x `realism_gi_emission_energy` (1);
+	//  2. StandardMaterial3D / ORMMaterial3D with emission enabled: (emission [x or +] mean(texture_emission)) x
+	//     emission_energy (the generated shader's uniforms; a texture with a black emission colour counts as "add");
+	//  3. other shaders: the first colour among emission / emission_color / emissive / emissive_color x the first
+	//     number among emission_energy / emission_strength / emission_multiplier / emissive_strength (1).
+	if (sd) {
+		MaterialStorage *mst2 = MaterialStorage::get_singleton();
+		auto param = [&](const char *p_name) -> Variant {
+			Variant v = mst2->material_get_param(p_material, StringName(p_name));
+			return v.get_type() == Variant::NIL && sd->uniforms.has(StringName(p_name)) ? sd->get_default_parameter(StringName(p_name)) : v;
+		};
+		auto colour = [&](const char *p_name, bool &r_found) -> Color {
+			Variant v = param(p_name);
+			Color c(0, 0, 0);
+			r_found = true;
+			if (v.get_type() == Variant::COLOR) {
+				c = v;
+			} else if (v.get_type() == Variant::VECTOR3) {
+				Vector3 x = v;
+				c = Color(x.x, x.y, x.z);
+			} else if (v.get_type() == Variant::VECTOR4) {
+				Vector4 x = v;
+				c = Color(x.x, x.y, x.z);
+			} else {
+				r_found = false;
+				return c;
+			}
+			const ShaderLanguage::ShaderNode::Uniform *u = sd->uniforms.getptr(StringName(p_name));
+			if (u && u->hint == ShaderLanguage::ShaderNode::Uniform::HINT_SOURCE_COLOR) {
+				c = c.srgb_to_linear();
+			}
+			return c;
+		};
+		auto number = [&](const char *p_name, float p_default, bool &r_found) -> float {
+			Variant v = param(p_name);
+			r_found = v.get_type() == Variant::FLOAT || v.get_type() == Variant::INT;
+			return r_found ? float(v) : p_default;
+		};
+		bool f = false, fe = false;
+		Color e = colour("realism_gi_emission", f);
+		if (f) {
+			const float k = number("realism_gi_emission_energy", 1.0f, fe);
+			info.emission = Color(e.r * k, e.g * k, e.b * k);
+		} else if (sd->uniforms.has(StringName("emission")) && sd->uniforms.has(StringName("emission_energy")) && sd->uniforms.has(StringName("texture_emission"))) {
+			e = colour("emission", f);
+			const float k = number("emission_energy", 1.0f, fe);
+			Variant tv = param("texture_emission");
+			if (tv.get_type() == Variant::RID && RID(tv).is_valid()) {
+				const Color t = _texture_mean(RID(tv));
+				const bool add = e.r + e.g + e.b < 1e-4f;
+				e = add ? t : Color(e.r * t.r, e.g * t.g, e.b * t.b);
+			}
+			info.emission = Color(e.r * k, e.g * k, e.b * k);
+		} else {
+			static const char *colour_names[] = { "emission", "emission_color", "emissive", "emissive_color" };
+			static const char *energy_names[] = { "emission_energy", "emission_strength", "emission_multiplier", "emissive_strength" };
+			for (const char *n : colour_names) {
+				e = colour(n, f);
+				if (f) {
+					float k = 1.0f;
+					for (const char *en : energy_names) {
+						k = number(en, 1.0f, fe);
+						if (fe) {
+							break;
+						}
+					}
+					info.emission = Color(e.r * k, e.g * k, e.b * k);
+					break;
+				}
+			}
+		}
+		info.emission = Color(MAX(info.emission.r, 0.0f), MAX(info.emission.g, 0.0f), MAX(info.emission.b, 0.0f));
+	}
 	material_info.insert(p_material, info);
 	stats.materials = material_info.size();
 	if (!info.known) {
@@ -526,6 +601,8 @@ void RealismGI::_update_records(RealismRT *p_rt) {
 		r.albedo[1] = mi.albedo.g;
 		r.albedo[2] = mi.albedo.b;
 		r.flags = mi.two_sided ? RECORD_FLAG_TWO_SIDED : 0;
+		r.emission_rg = uint32_t(Math::make_half_float(MIN(mi.emission.r, 65000.0f))) | (uint32_t(Math::make_half_float(MIN(mi.emission.g, 65000.0f))) << 16);
+		r.emission_b = uint32_t(Math::make_half_float(MIN(mi.emission.b, 65000.0f)));
 		GeometryNormals *g = geometry_normals.getptr(src.geometry_key);
 		if (g == nullptr && src.instance < insts.size()) {
 			if (stats.readbacks < budget) {
@@ -705,6 +782,79 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 	// ddgi_change_rel > 0: the blend's fast adaptation triggers on a change larger than this fraction of the texel's
 	// brightness (unit-independent) instead of the absolute ddgi_change_threshold.
 	u.local[2] = MAX(_p("ddgi_change_rel", 0.0f), 0.0f);
+	// ddgi_change_noise = k > 0: the fast adaptation also needs the change to exceed k times the texel's running noise
+	// level (a running mean of its per-frame |change|, kept in the irradiance atlas' alpha), so ray noise from small,
+	// bright sources (a sun patch) no longer switches the history off at random texels (slow blotches on flat walls).
+	u.extra[0] = MAX(_p("ddgi_change_noise", 0.0f), 0.0f);
+	// ddgi_emissive = g > 0: GI rays add the hit surface's emission (MaterialInfo::emission) x g. Emissive surfaces then
+	// light the room through the volume (cove LED strips, glowing shades, screens); non-shadow-casting emissive surfaces
+	// enter the TLAS for the probe rays only (RealismRT, instance mask 0x04). In the volume's units: unexposed, or
+	// exposed (x the camera exposure, as the light buffers) without ddgi_unexposed.
+	u.extra[1] = MAX(_p("ddgi_emissive", 0.0f), 0.0f) * (_p("ddgi_unexposed", 0.0f) > 0.5f ? 1.0f : p_in.exposure);
+	// ddgi_adapt_frames = N > 0: the blend's fast adaptation follows scene events instead of per-texel changes. The
+	// per-texel trigger (a single frame's estimate differing from the history by more than ddgi_change_threshold) fires
+	// on ray noise too, mostly upward when a few rays find a small bright source, so it kept the volume noisy (slow
+	// blotches on flat walls) and biased. Instead, when the lighting changes (directional lights, local lights, sky,
+	// quantised so a drift below ~1 % / 0.25 degrees doesn't count) or the RT scene's topology changes (objects added /
+	// removed, not moved), the next N frames blend with hysteresis ddgi_adapt_hysteresis (0.5); otherwise the plain
+	// ddgi_hysteresis, never the per-texel trigger. extra.z: this frame's event hysteresis (0 = none), extra.w: 1 =
+	// per-texel trigger off.
+	{
+		const int adapt_frames = int(_p("ddgi_adapt_frames", 0.0f));
+		u.extra[2] = 0.0f;
+		u.extra[3] = 0.0f;
+		if (adapt_frames > 0) {
+			uint64_t lh = 14695981039346656037ull;
+			auto mixq = [&](float p_v, float p_q) {
+				const int64_t q = int64_t(Math::round(p_v / p_q));
+				for (int b = 0; b < 8; b++) {
+					lh = (lh ^ ((uint64_t(q) >> (8 * b)) & 0xFF)) * 1099511628211ull;
+				}
+			};
+			auto mix64 = [&](uint64_t p_v) {
+				for (int b = 0; b < 8; b++) {
+					lh = (lh ^ ((p_v >> (8 * b)) & 0xFF)) * 1099511628211ull;
+				}
+			};
+			mix64(p_in.light_hash);
+			mix64(p_rt->get_tlas_topology_hash());
+			mix64(p_in.radiance_texture.get_id());
+			mixq(p_in.radiance_valid ? 1.0f : 0.0f, 1.0f);
+			// Light energies in the GI records carry the camera exposure (unexposed volume: divided out here), so an
+			// exposure change alone is not a lighting change. Log scale: 1/64 stop steps.
+			const float inv_exp = 1.0f / MAX(p_in.exposure, 1e-12f);
+			mixq(Math::log2(MAX(p_in.ibl_exposure * inv_exp, 1e-12f)), 1.0f / 64.0f);
+			for (int a = 0; a < 3; a++) {
+				mixq(p_in.sky_orientation.rows[a].x, 1.0f / 256.0f);
+				mixq(p_in.sky_orientation.rows[a].y, 1.0f / 256.0f);
+				mixq(p_in.sky_orientation.rows[a].z, 1.0f / 256.0f);
+			}
+			for (uint32_t i = 0; i < p_in.local_light_count; i++) {
+				const LocalLight &l = p_in.local_lights[i];
+				for (int a = 0; a < 3; a++) {
+					mixq(l.position[a], 0.005f);
+					mixq(l.direction[a], 1.0f / 256.0f);
+					mixq(Math::log2(MAX(Math::abs(l.color[a]) * inv_exp, 1e-12f)), 1.0f / 64.0f);
+				}
+				mixq(float(l.flags), 1.0f);
+				mixq(l.cos_spot, 1.0f / 256.0f);
+				mixq(l.inv_range, 1e-3f);
+				mixq(float(l.ies[1] & 0xFFu), 1.0f);
+			}
+			if (lh != lighting_hash) {
+				if (lighting_hash != 0) {
+					adapt_left = uint32_t(adapt_frames);
+				}
+				lighting_hash = lh;
+			}
+			u.extra[3] = 1.0f;
+			if (adapt_left > 0) {
+				u.extra[2] = CLAMP(_p("ddgi_adapt_hysteresis", 0.5f), 0.001f, 0.999f);
+				adapt_left--;
+			}
+			stats.adapting = adapt_left > 0 || u.extra[2] > 0.0f;
+		}
+	}
 	u.misc[3] = (_p("ddgi_relocate", 1.0f) > 0.5f ? 1u : 0u) | (_p("ddgi_classify", 1.0f) > 0.5f ? 2u : 0u) | (_p("ddgi_shadows", 1.0f) > 0.5f ? 4u : 0u);
 	// ddgi_behind_outdoor = f > 0: the behind-plane fade (ddgi_behind_weight) only applies to "outdoor" probes, whose
 	// fixed rays escape to the sky more than fraction f (above a roof slab, outside a wall); bits 8-15 of misc.w.
@@ -795,9 +945,11 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 			RD::Uniform u_rad(RD::UNIFORM_TYPE_TEXTURE, 11, radiance);
 			RD::Uniform u_lights(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 12, LightStorage::get_singleton()->get_directional_light_buffer());
 			RD::Uniform u_local(RD::UNIFORM_TYPE_STORAGE_BUFFER, 13, local_lights_buffer);
+			const RID ies = p_rt->get_ies_atlas();
+			RD::Uniform u_ies(RD::UNIFORM_TYPE_TEXTURE, 14, ies.is_valid() ? ies : ts->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE));
 			rd->compute_list_bind_compute_pipeline(cl, pipelines[MODE_TRACE]);
 			rd->compute_list_bind_uniform_set(cl, set0(MODE_TRACE), 0);
-			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_lin, u_rad, u_lights, u_local), 1);
+			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_lin, u_rad, u_lights, u_local, u_ies), 1);
 			rd->compute_list_set_push_constant(cl, &pc, sizeof(PushConstant));
 			rd->compute_list_dispatch_threads(cl, traced_rays, slots, 1);
 		}
@@ -864,6 +1016,7 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 		rs->set_stat("gi_pending", stats.pending);
 		rs->set_stat("gi_materials", stats.materials);
 		rs->set_stat("gi_materials_unknown", stats.materials_unknown);
+		rs->set_stat("gi_adapting", stats.adapting ? 1.0 : 0.0);
 		rs->set_stat("gi_textures", stats.textures);
 		rs->set_stat("gi_normal_agree", stats.normal_agree);
 		rs->set_stat("gi_update_cpu_ms", stats.update_usec / 1000.0);

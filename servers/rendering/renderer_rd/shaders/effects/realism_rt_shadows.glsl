@@ -166,7 +166,7 @@ struct LocalLight {
 	uint flags; // bits 0-1: 0 omni, 1 spot, 2 area; bit 2: casts shadows
 	float size;
 	float shadow_opacity;
-	vec2 pad;
+	uvec2 ies; // ies_profiles: IES record, world space (realism_ies_inc.glsl); 0 = none
 };
 
 // A shadowed light the tile masks may drop (partly opaque shadows never leave a light fully dark).
@@ -232,6 +232,12 @@ layout(set = 1, binding = 9, std430) restrict buffer LightCull {
 	uint data[];
 }
 cull_buf;
+
+// ies_profiles: the IES profile atlas (white placeholder when no light has a profile).
+layout(set = 1, binding = 10) uniform texture2D ies_atlas;
+#define REALISM_IES_ATLAS ies_atlas
+#define REALISM_IES_SAMPLER mask_sampler
+#include "../realism_ies_inc.glsl"
 #endif
 
 bool masked_hit_blocks(uint rec_i, uint prim, vec2 bary, bool front) {
@@ -386,6 +392,9 @@ vec3 local_light_unshadowed(uint p_i, vec3 p_pos, vec3 p_n) {
 		float scos = max(dot(-L, l.direction), l.cos_spot);
 		float rim = max(0.0001, (1.0 - scos) / (1.0 - l.cos_spot));
 		atten *= 1.0 - pow(rim, l.spot_exp);
+	}
+	if (l.ies.y != 0u) {
+		atten *= realism_ies_factor(l.ies, -L); // ies_profiles
 	}
 	return l.color * (atten * ndl);
 }
@@ -759,7 +768,7 @@ void main() {
 			vec3 dir = normalize(L + (t * (r * cos(phi)) + b * (r * sin(phi))) * tan_half);
 			rayQueryEXT rq;
 			float tr = 1.0;
-			rayQueryInitializeEXT(rq, tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0xFF, origin, 0.0005, dir, 2000.0);
+			rayQueryInitializeEXT(rq, tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0x03, origin, 0.0005, dir, 2000.0);
 			for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(rq); rq_guard++) {
 				// Only masked and transmissive geometry is non-opaque: alpha programs, or the transmittance (luminance;
 				// no normal here, so the declared normal-incidence value).

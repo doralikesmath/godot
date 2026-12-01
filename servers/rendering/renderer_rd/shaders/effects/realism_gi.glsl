@@ -136,9 +136,9 @@ struct GIRecord {
 	vec3 nx; // rows of the world normal matrix (inverse transpose of the instance basis)
 	uint flags;
 	vec3 ny;
-	float pad0;
+	uint emission_rg; // ddgi_emissive: emitted radiance, packHalf2x16 (r, g) and (b, 0)
 	vec3 nz;
-	float pad1;
+	uint emission_b;
 };
 
 struct MaskedRecord {
@@ -209,13 +209,19 @@ struct GILocalLight {
 	uint flags; // bits 0-1: 0 omni, 1 spot, 2 area; bit 2: casts shadows
 	float size;
 	float shadow_opacity;
-	vec2 pad;
+	uvec2 ies; // ies_profiles: IES record, world space (realism_ies_inc.glsl); 0 = none
 };
 
 layout(set = 1, binding = 13, std430) restrict readonly buffer LocalLights {
 	GILocalLight data[];
 }
 local_lights;
+
+// ies_profiles: the IES profile atlas (white placeholder when no light has a profile).
+layout(set = 1, binding = 14) uniform texture2D ies_atlas;
+#define REALISM_IES_ATLAS ies_atlas
+#define REALISM_IES_SAMPLER ddgi_linear_sampler
+#include "../realism_ies_inc.glsl"
 
 #define DDGI_SAMPLER ddgi_linear_sampler
 #define DDGI_PROBE_DATA(m_texel) imageLoad(probe_data, m_texel)
@@ -276,7 +282,8 @@ vec3 sky_radiance(vec3 p_dir) {
 vec3 sun_visibility(vec3 p_origin, vec3 p_dir) {
 	rayQueryEXT rq;
 	vec3 tr = vec3(1.0); // rt_transmittance: the light transmissive surfaces on the way let through
-	rayQueryInitializeEXT(rq, tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0xFF, p_origin, 0.0005, p_dir, 2000.0);
+	// Cull mask 0x03: solid and transmissive surfaces; emissive-only ones (0x04, ddgi_emissive) cast no shadow.
+	rayQueryInitializeEXT(rq, tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0x03, p_origin, 0.0005, p_dir, 2000.0);
 	for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(rq); rq_guard++) {
 		if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
 			uint rec_i = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
@@ -326,6 +333,9 @@ vec3 local_light_unshadowed(uint p_i, vec3 p_pos, vec3 p_n) {
 		float scos = max(dot(-L, l.direction), l.cos_spot);
 		float rim = max(0.0001, (1.0 - scos) / (1.0 - l.cos_spot));
 		atten *= 1.0 - pow(rim, l.spot_exp);
+	}
+	if (l.ies.y != 0u) {
+		atten *= realism_ies_factor(l.ies, -L); // ies_profiles
 	}
 	return l.color * (atten * ndl / M_PI);
 }
@@ -567,7 +577,11 @@ void main() {
 	if (ddgi.misc.z > 0u) {
 		radiance += ddgi_sample_irradiance(hit, n, -dir).rgb * ddgi.trace.y; // Multi-bounce (last frame's volume).
 	}
-	radiance *= rec.albedo * ray_tr;
+	radiance *= rec.albedo;
+	if (ddgi.extra.y > 0.0 && (rec.emission_rg | rec.emission_b) != 0u) {
+		radiance += vec3(unpackHalf2x16(rec.emission_rg), unpackHalf2x16(rec.emission_b).x) * ddgi.extra.y; // ddgi_emissive
+	}
+	radiance *= ray_tr;
 	imageStore(ddgi_ray_image, out_texel, vec4(radiance, t));
 #endif // MODE_TRACE
 
@@ -595,11 +609,12 @@ void main() {
 	ivec2 lt = ivec2(gl_LocalInvocationID.xy);
 	ivec2 tile = ptexel * (N + 2);
 	bool first = ddgi.misc.z == 0u; // The first frame after a reset updates every probe with no history.
+	bool texel_adapt = ddgi.extra.w < 0.5; // ddgi_adapt_frames: per-texel fast adaptation off
 	if (all(greaterThanEqual(lt, ivec2(1))) && all(lessThanEqual(lt, ivec2(N)))) {
 		vec2 oct = (vec2(lt - 1) + 0.5) / float(N) * 2.0 - 1.0;
 		vec3 tdir = oct_to_vec3(oct);
 		vec4 prev = imageLoad(atlas_image, tile + lt);
-		float h = first ? 0.0 : ddgi.trace.x;
+		float h = first ? 0.0 : (ddgi.extra.z > 0.0 ? min(ddgi.trace.x, ddgi.extra.z) : ddgi.trace.x); // extra.z: event adaptation
 #ifdef MODE_BLEND_IRRADIANCE
 		vec3 sum = vec3(0.0);
 		float wsum = 0.0;
@@ -613,20 +628,26 @@ void main() {
 			wsum += w;
 		}
 		vec3 res = wsum > 1e-4 ? sum / wsum : prev.rgb;
+		float noise = prev.a; // ddgi_change_noise: running mean of the texel's per-frame |change| (max component)
 		if (!first) {
 			vec3 delta = res - prev.rgb;
+			float dmax = max(abs(delta.x), max(abs(delta.y), abs(delta.z)));
 			// Large change: adapt faster. ddgi_change_rel > 0 (local.z): relative to the texel's brightness, so ray noise
 			// in a bright probe doesn't keep switching its history off (the absolute ddgi_change_threshold depends on
-			// the scene's light units); otherwise the absolute threshold.
+			// the scene's light units); otherwise the absolute threshold. ddgi_change_noise = k > 0 (extra.x): the change
+			// must also exceed k times the texel's running noise level.
 			float change_thr = ddgi.local.z > 0.0 ? ddgi.local.z * max(max(max(prev.r, max(prev.g, prev.b)), max(res.r, max(res.g, res.b))), 1e-4) : ddgi.relocate.z;
-			if (max(abs(delta.x), max(abs(delta.y), abs(delta.z))) > change_thr) {
+			if (texel_adapt && dmax > change_thr && (ddgi.extra.x <= 0.0 || dmax > ddgi.extra.x * noise)) {
 				h = max(0.0, h - 0.75);
 			}
 			if (length(delta) > ddgi.relocate.w) {
 				res = prev.rgb + delta * 0.25; // Clamp single-frame spikes.
 			}
+			noise = mix(dmax, noise, 0.95);
+		} else {
+			noise = 0.0;
 		}
-		s_result[(lt.y - 1) * N + (lt.x - 1)] = vec4(mix(res, prev.rgb, h), 1.0);
+		s_result[(lt.y - 1) * N + (lt.x - 1)] = vec4(mix(res, prev.rgb, h), noise);
 #else
 		vec2 sum = vec2(0.0);
 		float wsum = 0.0;

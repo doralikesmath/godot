@@ -41,6 +41,7 @@ public:
 		uint32_t misc[4];
 		float ambient[4];
 		float local[4];
+		float extra[4]; // x: ddgi_change_noise, y: emission scale of GI hits (ddgi_emissive; 0 = off), zw: reserved
 	};
 
 	// ddgi_local_lights: one omni / spot / area light for the probe-ray hit shading. std430, 96 bytes; mirrors
@@ -58,7 +59,7 @@ public:
 		uint32_t flags; // bits 0-1: type (0 omni, 1 spot, 2 area); bit 2: casts shadows
 		float size; // omni / spot: light_size (radius of the shadow-ray target)
 		float shadow_opacity;
-		float pad[2];
+		uint32_t ies[2]; // ies_profiles: IES record in world space (Realism::ies_encode_record); 0 = none
 	};
 	static_assert(sizeof(LocalLight) == 96);
 
@@ -74,6 +75,7 @@ public:
 		Color ambient_color; // Linear ambient colour x energy: the miss radiance when there is no sky.
 		const LocalLight *local_lights = nullptr; // ddgi_local_lights: every local light of the scenario
 		uint32_t local_light_count = 0;
+		uint64_t light_hash = 0; // ddgi_adapt_frames: the directional lights (direction, colour x energy), quantised
 	};
 
 	struct Stats {
@@ -88,6 +90,7 @@ public:
 		uint32_t pending = 0; // TLAS instances still waiting for their normals.
 		uint32_t materials = 0;
 		uint32_t materials_unknown = 0; // No recognised albedo source (0.5 grey).
+		bool adapting = false; // ddgi_adapt_frames: blending with the event hysteresis this frame
 		uint32_t textures = 0;
 		float normal_agree = -1.0; // Geometric vs vertex normals, first surfaces (winding check).
 		uint64_t update_usec = 0;
@@ -120,9 +123,9 @@ private:
 		float nx[3] = { 1, 0, 0 };
 		uint32_t flags = 0;
 		float ny[3] = { 0, 1, 0 };
-		float pad0 = 0;
+		uint32_t emission_rg = 0; // ddgi_emissive: the surface's emitted radiance (packHalf2x16 r, g; then b, 0)
 		float nz[3] = { 0, 0, 1 };
-		float pad1 = 0;
+		uint32_t emission_b = 0;
 	};
 	static constexpr uint32_t RECORD_FLAG_TWO_SIDED = 1;
 	static constexpr uint32_t NO_NORMALS = 0xFFFFFFFF;
@@ -136,6 +139,7 @@ private:
 	};
 	struct MaterialInfo {
 		Color albedo;
+		Color emission = Color(0, 0, 0); // ddgi_emissive: emitted radiance (linear, before exposure; black = none)
 		bool two_sided = false;
 		bool known = false;
 	};
@@ -174,6 +178,8 @@ private:
 	uint64_t bounds_tlas_hash = 0;
 	uint64_t frames_since_reset = 0;
 	uint64_t frame = 0;
+	uint64_t lighting_hash = 0; // ddgi_adapt_frames: lights, sky and RT scene topology of the last frame
+	uint32_t adapt_left = 0; // ddgi_adapt_frames: frames of fast adaptation left after a lighting / scene change
 	bool ready = false;
 
 	HashMap<uint64_t, GeometryNormals> geometry_normals;

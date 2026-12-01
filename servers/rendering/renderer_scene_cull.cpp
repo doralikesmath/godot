@@ -3727,7 +3727,8 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 		// rt_transmittance: instances that cast no shadow are handed over too; the renderer keeps only their surfaces
 		// whose material declares a light transmittance (window panes: no shadow-map shadow, a ray-traced one that
 		// passes a fraction of the light).
-		const bool rt_transmittance = Realism::get_singleton()->get_param("rt_transmittance", 0.0f) > 0.5f;
+		// ddgi_emissive: likewise for their emissive surfaces (GI rays only).
+		const bool rt_transmittance = Realism::get_singleton()->get_param("rt_transmittance", 0.0f) > 0.5f || Realism::get_singleton()->get_param("ddgi_emissive", 0.0f) > 0.0f;
 		for (SelfList<Instance> *E = scenario->instances.first(); E; E = E->next()) {
 			Instance *ins = E->self();
 			if (ins->base_type != RSE::INSTANCE_MESH || !ins->visible || (ins->cast_shadows == RSE::SHADOW_CASTING_SETTING_OFF && !rt_transmittance) || ins->mesh_instance.is_valid() || ins->transparency > 0.0f) {

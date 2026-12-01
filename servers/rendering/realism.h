@@ -10,6 +10,8 @@
 #include "core/object/object.h"
 #include "core/os/mutex.h"
 #include "core/templates/hash_map.h"
+#include "core/templates/rid.h"
+#include "core/variant/dictionary.h"
 
 #include <atomic>
 
@@ -60,6 +62,15 @@ private:
 
 	static uint32_t _parse_features(const String &p_value);
 
+	// IES light profiles (ies_profiles): LM-63 photometric files, resampled to a fixed angular grid and normalised to
+	// their peak; lights reference a profile by their RenderingServer light RID (Light3D.get_base()).
+	mutable Mutex ies_mutex;
+	Vector<float> ies_table; // per profile IES_H_SAMPLES rows (horizontal angle) x IES_V_SAMPLES columns (vertical)
+	Vector<Dictionary> ies_info;
+	HashMap<RID, int> light_ies;
+	std::atomic<uint32_t> ies_serial{ 1 }; // the table changed (the renderer re-uploads its atlas)
+	int _ies_add_grid(const Vector<float> &p_v_deg, const Vector<float> &p_h_deg, const Vector<float> &p_candela, const String &p_name);
+
 protected:
 	static void _bind_methods();
 
@@ -82,6 +93,24 @@ public:
 	float get_param(const StringName &p_name, float p_default = 0.0f) const;
 
 	String get_status() const; // One line, for logs.
+
+	// IES light profiles (Realism param ies_profiles = 1 turns them on; default 0 = ignored). The grid: vertical angle
+	// 0..180 degrees (0 = nadir = the light's local -Z, Blender / Cycles convention v = acos(-z)) x horizontal angle
+	// 0..360 degrees inclusive (h = atan2(x, y) + 180 in the light's local frame), intensity / peak intensity.
+	static constexpr int IES_V_SAMPLES = 128;
+	static constexpr int IES_H_SAMPLES = 32;
+	static constexpr int IES_MAX_PROFILES = 255;
+	int ies_profile_add(const String &p_ies_text, const String &p_name = String()); // -1 on a parse error
+	int ies_profile_add_file(const String &p_path); // reads the file (res://, user:// or absolute)
+	int ies_profile_get_count() const;
+	Dictionary ies_profile_get_info(int p_profile) const; // peak_candela, lumens, flux_fraction, angles, name
+	void light_set_ies_profile(RID p_light, int p_profile); // -1 removes it
+	int light_get_ies_profile(RID p_light) const;
+	uint32_t get_ies_serial() const { return ies_serial.load(std::memory_order_acquire); }
+	int get_ies_table(Vector<float> &r_table) const; // returns the profile count
+	// A light's IES record (two uints, decoded by shaders/realism_ies_inc.glsl): the light's local +Z and +Y axes in the
+	// shader's space (octahedral snorm16x2; 12-bit x2) and profile + 1 in the low 8 bits of the second word.
+	static void ies_encode_record(const Vector3 &p_z, const Vector3 &p_y, int p_profile, uint32_t r_rec[2]);
 
 	// Measurements: renderer-published stats, and the GPU/CPU frame profile (RENDER_TIMESTAMP areas).
 	void set_stat(const StringName &p_name, double p_value);

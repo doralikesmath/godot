@@ -971,6 +971,8 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 
 	bool using_forward_ids = forward_id_storage->uses_forward_ids();
 	realism_light_buffer_serial++;
+	const bool realism_ies_on = Realism::get_singleton() && Realism::get_singleton()->get_param("ies_profiles", 0.0f) > 0.5f && Realism::get_singleton()->ies_profile_get_count() > 0;
+	uint32_t realism_ies_lights = 0;
 
 	for (uint32_t i = 0; i < (omni_light_count + spot_light_count + area_light_count); i++) {
 		uint32_t index;
@@ -1251,10 +1253,27 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 		light_instance->cull_mask = light->cull_mask;
 		light_instance->realism_buffer_shadowed = light_data.shadow_opacity > 0.001f;
 
+		// Realism fork (ies_profiles): the light's IES profile with its local frame in view space (the scene shader's
+		// space); a zero record otherwise. Area lights take no profile.
+		light_data.realism_ies[0] = 0;
+		light_data.realism_ies[1] = 0;
+		if (realism_ies_on && type != RSE::LIGHT_AREA) {
+			const int prof = Realism::get_singleton()->light_get_ies_profile(light_instance->light);
+			if (prof >= 0) {
+				const Basis vb = inverse_transform.basis * light_transform.basis;
+				Realism::ies_encode_record(vb.get_column(2), vb.get_column(1), prof, light_data.realism_ies);
+				realism_ies_lights++;
+			}
+		}
+
 		// hook for subclass to do further processing.
 		RendererSceneRenderRD::get_singleton()->setup_added_light(type, light_transform, radius, spot_angle, area_size);
 
 		r_positional_light_count++;
+	}
+
+	if (Realism::get_singleton()) {
+		Realism::get_singleton()->set_stat("ies_lights", double(realism_ies_lights)); // ies_profiles: lights with a profile
 	}
 
 	//update without barriers

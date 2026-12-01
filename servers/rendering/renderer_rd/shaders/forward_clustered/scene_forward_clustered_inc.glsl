@@ -521,6 +521,12 @@ layout(set = 1, binding = 49, std430) restrict readonly buffer RealismLightMask 
 	uint data[];
 }
 realism_light_mask;
+// ies_profiles: the IES profile atlas (realism_ies_inc.glsl); a white placeholder when no light has a profile.
+layout(set = 1, binding = 50) uniform texture2D realism_ies_atlas;
+#define REALISM_IES
+#define REALISM_IES_ATLAS realism_ies_atlas
+#define REALISM_IES_SAMPLER SAMPLER_LINEAR_CLAMP
+#include "../realism_ies_inc.glsl"
 
 #endif
 

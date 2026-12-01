@@ -1775,6 +1775,7 @@ void RenderForwardClustered::_realism_build_local_lights(const RenderDataRD *p_r
 	RendererRD::LightStorage *ls = RendererRD::LightStorage::get_singleton();
 	const bool physical = is_using_physical_light_units();
 	const float exposure = p_render_data->camera_attributes.is_valid() ? RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes) : 1.0f;
+	const bool ies_on = Realism::get_singleton() && Realism::get_singleton()->get_param("ies_profiles", 0.0f) > 0.5f && Realism::get_singleton()->ies_profile_get_count() > 0;
 	for (const RealismGILight &gl : realism_gi_lights) {
 		if (!ls->owns_light(gl.light) || (p_for_gi && ls->light_get_bake_mode(gl.light) == RSE::LIGHT_BAKE_DISABLED)) {
 			continue;
@@ -1821,6 +1822,9 @@ void RenderForwardClustered::_realism_build_local_lights(const RenderDataRD *p_r
 		l.flags = (type == RSE::LIGHT_SPOT ? 1u : (type == RSE::LIGHT_AREA ? 2u : 0u)) | (ls->light_has_shadow(gl.light) ? 4u : 0u);
 		l.size = ls->light_get_param(gl.light, RSE::LIGHT_PARAM_SIZE);
 		l.shadow_opacity = ls->light_get_param(gl.light, RSE::LIGHT_PARAM_SHADOW_OPACITY);
+		if (ies_on && type != RSE::LIGHT_AREA) { // ies_profiles: the profile with the light's frame in world space
+			Realism::ies_encode_record(gl.transform.basis.get_column(2), gl.transform.basis.get_column(1), Realism::get_singleton()->light_get_ies_profile(gl.light), l.ies);
+		}
 		uint32_t map_entry = 0xFFFFFFFFu;
 		if (r_map) {
 			uint32_t idx = 0;
@@ -2465,9 +2469,44 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	}
 	_pre_opaque_render(p_render_data, using_ssao, using_ssil, using_ssr, using_sdfgi || using_voxelgi, normal_roughness_views, rb_data.is_valid() && rb_data->has_voxelgi() ? rb_data->get_voxelgi() : RID());
 
+	// Realism fork (ies_profiles): this frame's IES profile atlas for the scene shader, the GI trace and the local trace.
+	realism_ies_current = RendererRD::RealismRT::update_ies_atlas(realism_ies_atlas, realism_ies_serial);
+	if (realism_rt) {
+		realism_rt->set_ies_atlas(realism_ies_current);
+	}
+
 	RendererRD::RealismGI::FrameInputs gi_in; // Realism fork: sky, lights and camera for the RT GI / reflection passes.
 	if ((realism_rt_gi || realism_rt_refl) && !is_reflection_probe && rb_data.is_valid()) {
 		gi_in.directional_light_count = p_render_data->directional_light_count;
+		// ddgi_adapt_frames: a quantised hash of the directional lights (direction 1/256, colour x energy 1/64 stop), the
+		// GI volume's lighting-change trigger.
+		if (Realism::get_singleton()->get_param("ddgi_adapt_frames", 0.0f) > 0.0f && p_render_data->lights != nullptr) {
+			uint64_t lh = 14695981039346656037ull;
+			auto mixq = [&](float p_v, float p_q) {
+				const int64_t q = int64_t(Math::round(p_v / p_q));
+				for (int b = 0; b < 8; b++) {
+					lh = (lh ^ ((uint64_t(q) >> (8 * b)) & 0xFF)) * 1099511628211ull;
+				}
+			};
+			for (uint32_t i = 0; i < (uint32_t)p_render_data->lights->size(); i++) {
+				const RID li = (*p_render_data->lights)[i];
+				const RID base = light_storage->owns_light_instance(li) ? light_storage->light_instance_get_base_light(li) : RID();
+				if (base.is_null() || light_storage->light_get_type(base) != RSE::LIGHT_DIRECTIONAL) {
+					continue;
+				}
+				const Vector3 d = light_storage->light_instance_get_base_transform(li).basis.get_column(2).normalized();
+				const Color c = light_storage->light_get_color(base);
+				const float e = light_storage->light_get_param(base, RSE::LIGHT_PARAM_ENERGY) * light_storage->light_get_param(base, RSE::LIGHT_PARAM_INTENSITY);
+				mixq(d.x, 1.0f / 256.0f);
+				mixq(d.y, 1.0f / 256.0f);
+				mixq(d.z, 1.0f / 256.0f);
+				mixq(Math::log2(MAX(c.r * e, 1e-12f)), 1.0f / 64.0f);
+				mixq(Math::log2(MAX(c.g * e, 1e-12f)), 1.0f / 64.0f);
+				mixq(Math::log2(MAX(c.b * e, 1e-12f)), 1.0f / 64.0f);
+				mixq(light_storage->light_has_shadow(base) ? 1.0f : 0.0f, 1.0f);
+			}
+			gi_in.light_hash = lh;
+		}
 		gi_in.cam_transform = p_render_data->scene_data->cam_transform;
 		if (p_render_data->camera_attributes.is_valid()) {
 			gi_in.exposure = RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes);
@@ -4297,6 +4336,14 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		u.append_id(use_mask ? fwd_mask : realism_zero_ssbo);
 		uniforms.push_back(u);
 	}
+	{
+		// Realism fork (ies_profiles): the IES profile atlas (white when there is none).
+		RD::Uniform u;
+		u.binding = 50;
+		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		u.append_id(realism_ies_current.is_valid() ? realism_ies_current : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE));
+		uniforms.push_back(u);
+	}
 	if (realism_scene_rq) {
 		// Realism fork: the RT scene for fragment-stage ray queries (REALISM_RAY_QUERY variants only).
 		RD::Uniform u;
@@ -5832,7 +5879,7 @@ RenderForwardClustered::~RenderForwardClustered() {
 	if (realism_gi_dummy_ubo.is_valid()) {
 		RD::get_singleton()->free_rid(realism_gi_dummy_ubo);
 	}
-	for (RID r : { realism_dummy_tlas, realism_dummy_blas, realism_dummy_vb, realism_dummy_ssbo, realism_zero_ssbo }) {
+	for (RID r : { realism_dummy_tlas, realism_dummy_blas, realism_dummy_vb, realism_dummy_ssbo, realism_zero_ssbo, realism_ies_atlas }) {
 		if (r.is_valid()) {
 			RD::get_singleton()->free_rid(r);
 		}

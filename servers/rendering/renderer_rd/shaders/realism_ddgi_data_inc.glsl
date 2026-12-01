@@ -18,6 +18,7 @@ struct DDGIParamsData {
 	uvec4 misc; // x: directional light count, y: fixed rays, z: frames since reset, w: flags
 	vec4 ambient; // rgb: miss radiance when there is no sky (the environment's ambient colour x energy); w: ddgi_specular (scene shader)
 	vec4 local; // local-light shadow rays (DDGI hits and rt_local_shadows): x: rt_local_near (m), y: 1 = rt_local_cull; z: ddgi_change_rel (0 = absolute change threshold); w: light-input scale of the trace (1 / the camera exposure with ddgi_unexposed, else 1)
+	vec4 extra; // x: ddgi_change_noise (the blend's fast adaptation needs a change above x times the texel's running noise; 0 = off), y: emission scale of GI hits (ddgi_emissive: emission x this, 0 = off), zw: reserved
 };
 
 #define DDGI_FLAG_RELOCATE 1u
