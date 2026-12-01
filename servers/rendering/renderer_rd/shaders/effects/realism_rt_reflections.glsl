@@ -52,8 +52,8 @@ layout(push_constant, std430) uniform Params {
 	float temporal_alpha;
 	int step_size;
 	float denoise_scale;
-	uint pad0;
-	uint pad1;
+	uint pad0; // DENOISE: 1 = the last step (writes the blend weight)
+	uint rough_skip; // rt_refl_rough_skip: temporal / denoise skip pixels too rough to be composited
 }
 params;
 
@@ -394,6 +394,12 @@ void main() {
 		return;
 	}
 	vec4 nr = normal_roughness_at(p);
+#ifndef GATHER
+	if (params.rough_skip != 0u && blend_weight(nr.w) <= 0.0) {
+		imageStore(history_out, p, vec4(0.0)); // rt_refl_rough_skip: too rough to be traced or composited
+		return;
+	}
+#endif
 	// Current: depth-aware weights over the nearest traced texels.
 	vec3 cur = vec3(0.0);
 	vec3 mn = vec3(1e9);
@@ -468,7 +474,7 @@ void main() {
 #ifdef GATHER
 	if (sky || params.denoise_scale <= 0.0) {
 #else
-	if (sky || params.denoise_scale <= 0.0 || nr.w < 0.05 || float(params.step_size) > radius_px * 1.5) {
+	if (sky || params.denoise_scale <= 0.0 || nr.w < 0.05 || float(params.step_size) > radius_px * 1.5 || (params.rough_skip != 0u && wgt <= 0.0)) {
 #endif
 		imageStore(denoise_out, p, vec4(c.rgb, out_a));
 		return;

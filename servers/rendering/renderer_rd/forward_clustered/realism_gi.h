@@ -213,7 +213,7 @@ private:
 		int32_t step_size;
 		float denoise_scale;
 		uint32_t last_step;
-		uint32_t pad;
+		uint32_t rough_skip; // rt_refl_rough_skip
 	};
 	struct ReflFrameUBO {
 		float inv_projection[16];

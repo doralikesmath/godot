@@ -420,6 +420,12 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 		RID xforms_uniform_set = surf->owner->transforms_uniform_set;
 
 		SceneShaderForwardClustered::ShaderSpecialization pipeline_specialization = p_params->base_specialization;
+		// Realism fork (rt_glass_premul_only): glass reflection rays only for premultiplied-alpha materials (whose
+		// reflection is added in full, as on physical glass); an alpha-mixed surface scales its reflection by its alpha,
+		// so its ray would hardly show, yet its pipeline would carry the ray-query code.
+		if (pipeline_specialization.realism_rq_glass && realism_glass_premul_only && shader->blend_mode != SceneShaderForwardClustered::ShaderData::BLEND_MODE_PREMULTIPLIED_ALPHA) {
+			pipeline_specialization.realism_rq_glass = false;
+		}
 		pipeline_specialization.multimesh = bool(surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH);
 		pipeline_specialization.multimesh_format_2d = bool(surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_FORMAT_2D);
 		pipeline_specialization.multimesh_has_color = bool(surf->owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_HAS_COLOR);
@@ -2903,6 +2909,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	base_specialization.realism_rq_sun = realism_scene_rq && (!realism_rq_spec || (p_render_data->scene_data->realism_flags & RenderSceneDataRD::REALISM_FLAG_RT_ALPHA_SHADOW));
 	base_specialization.realism_rq_local = realism_scene_rq && (!realism_rq_spec || realism_local_rq);
 	base_specialization.realism_rq_glass = realism_scene_rq && (!realism_rq_spec || realism_glass_refl);
+	realism_glass_premul_only = realism_glass_refl && realism_rq_spec && realism_params != nullptr && realism_params->get_param("rt_glass_premul_only", 0.0f) > 0.5f;
 	uint32_t transparent_pass_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, false);
 	p_render_data->scene_data->realism_flags = 0;
 

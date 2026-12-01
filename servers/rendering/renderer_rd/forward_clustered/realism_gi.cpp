@@ -1155,6 +1155,10 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	pc.max_roughness = CLAMP(_p("rt_refl_max_roughness", 0.5f), 0.05f, 1.0f);
 	pc.temporal_alpha = CLAMP(_p("rt_refl_temporal_alpha", 0.12f), 0.01f, 1.0f);
 	pc.denoise_scale = CLAMP(_p("rt_refl_denoise_scale", 1.0f), 0.0f, 8.0f);
+	// rt_refl_rough_skip = 1: the temporal and denoise passes write zero for pixels too rough to be traced or composited
+	// (roughness above rt_refl_max_roughness: walls, ceilings) instead of filtering their empty history; the composite
+	// gives them weight 0 either way.
+	pc.rough_skip = (!p_gather && _p("rt_refl_rough_skip", 0.0f) > 0.5f) ? 1u : 0u;
 	if (p_gather) {
 		// Gather distance: rt_gather_distance m, or by default rt_gather_cells x the probe spacing (beyond that the
 		// volume is the cache). Carried in max_roughness.

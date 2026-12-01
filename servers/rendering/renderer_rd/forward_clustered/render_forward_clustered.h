@@ -841,6 +841,7 @@ protected:
 	RID realism_dummy_tlas;
 	RID realism_dummy_ssbo; // Stand-in for the GI record / triangle-normal buffers before they exist.
 	RID realism_zero_ssbo; // Stand-in for the many-light tile mask (header 0 = no culling).
+	bool realism_glass_premul_only = false; // rt_glass_premul_only, this frame's transparent pass
 	RID realism_ies_atlas; // ies_profiles: Realism's IES profile table (RealismRT::update_ies_atlas); owned here
 	uint32_t realism_ies_serial = 0;
 	RID realism_ies_current; // this frame's atlas, or the white stand-in
