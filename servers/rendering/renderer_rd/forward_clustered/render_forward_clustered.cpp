@@ -1825,7 +1825,7 @@ void RenderForwardClustered::_realism_build_local_lights(const RenderDataRD *p_r
 		l.attenuation = ls->light_get_param(gl.light, RSE::LIGHT_PARAM_ATTENUATION);
 		l.cos_spot = type == RSE::LIGHT_SPOT ? Math::cos(Math::deg_to_rad(ls->light_get_param(gl.light, RSE::LIGHT_PARAM_SPOT_ANGLE))) : -2.0f;
 		l.spot_exp = 1.0f / MAX(0.0001f, ls->light_get_param(gl.light, RSE::LIGHT_PARAM_SPOT_ATTENUATION));
-		l.flags = (type == RSE::LIGHT_SPOT ? 1u : (type == RSE::LIGHT_AREA ? 2u : 0u)) | (ls->light_has_shadow(gl.light) ? 4u : 0u);
+		l.flags = (type == RSE::LIGHT_SPOT ? 1u : (type == RSE::LIGHT_AREA ? 2u : 0u)) | (ls->light_has_shadow(gl.light) ? 4u : 0u) | (ls->light_get_bake_mode(gl.light) == RSE::LIGHT_BAKE_STATIC ? 8u : 0u); // bit 3: baked into lightmaps (ddgi_lightmap_hits)
 		l.size = ls->light_get_param(gl.light, RSE::LIGHT_PARAM_SIZE);
 		l.shadow_opacity = ls->light_get_param(gl.light, RSE::LIGHT_PARAM_SHADOW_OPACITY);
 		if (ies_on && type != RSE::LIGHT_AREA) { // ies_profiles: the profile with the light's frame in world space

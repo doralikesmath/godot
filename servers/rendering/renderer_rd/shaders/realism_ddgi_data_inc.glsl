@@ -25,7 +25,7 @@ struct DDGIParamsData {
 	vec4 wc_c; // x: cell size at LOD 0 (m), y: LOD distance (m), z: minimum blend weight (1 / max samples), w: blend weight during a lighting event (0 = none)
 	uvec4 wc_d; // x: max visible-cell updates per frame, y: max other-cell updates per frame, z: min samples for the screen, w: LOD bias of ray hits (bits 0-7: probe / cell rays, 8-15: reflection / gather rays), bits 16-23: cosine rays per update of cells off screen (0: their indirect light from the volume), bits 24-31: round-robin divisor of the cells on screen
 	vec4 wc_e; // x: luminance clamp of a cell's cosine-ray samples (the volume's units; 0 = none), y: the screen pass's range (m; the volume beyond, faded over the last 20 %), z: wc_filter radius (cells), w: wc_filter_sigma (the range test in noise standard deviations; 0 = none)
-	vec4 wc_f; // x: the screen pass's LOD dither (octaves, wc_lod_dither; 0 = none), yzw: reserved
+	vec4 wc_f; // x: the screen pass's LOD dither (octaves, wc_lod_dither; 0 = none), y: a lightmap sample's scale into the volume's units (ddgi_lightmap_hits), zw: reserved
 };
 
 #define WC_FLAG_ON 1u // the cache exists and is updated
@@ -40,6 +40,7 @@ struct DDGIParamsData {
 #define DDGI_FLAG_CLASSIFY 2u
 #define DDGI_FLAG_SHADOWS 4u
 #define DDGI_FLAG_UNEXPOSED 8u // ddgi_unexposed: the volume holds radiance without the camera exposure
+#define DDGI_FLAG_LIGHTMAP_HITS 32u // ddgi_lightmap_hits: GI hits on lightmapped surfaces read the lightmap (realism_gi.glsl)
 #define DDGI_FLAG_SPEC_FILL 16u // ddgi_specular_fill: the occluded sky's fill without counting the volume's light twice
 
 // A volume sample's scale in a compute pass of the main view (lit with the main camera's exposure): the ambient gain,

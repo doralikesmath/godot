@@ -93,6 +93,7 @@ public:
 		uint32_t triangles = 0;
 		uint32_t geometries = 0;
 		uint32_t readbacks = 0; // Surfaces read back this frame (triangle normals).
+		uint32_t lightmapped = 0; // ddgi_lightmap_hits: TLAS instances whose hits read their lightmap
 		uint32_t pending = 0; // TLAS instances still waiting for their normals.
 		uint32_t materials = 0;
 		uint32_t materials_unknown = 0; // No recognised albedo source (0.5 grey).
@@ -137,6 +138,19 @@ private:
 		float nz[3] = { 0, 0, 1 };
 		uint32_t emission_b = 0;
 	};
+	// ddgi_lightmap_hits: one per TLAS instance (std430, 32 bytes; mirrors LMRecord in realism_gi.glsl).
+	struct LMRecord {
+		uint32_t tri_offset = 0xFFFFFFFF; // first triangle's UV2 triplet in lm_tris; 0xFFFFFFFF = no lightmap
+		uint32_t tex = 0; // bits 0-7: lightmap texture index, 8-30: slice, 31: spherical harmonics (4 layers per slice)
+		float inv_baked = 1.0f; // 1 / the lightmap's baked exposure normalization
+		uint32_t pad = 0;
+		float uv_scale[4] = { 0, 0, 1, 1 }; // xy: offset, zw: scale of UV2 into the atlas (as the scene shader)
+	};
+	static constexpr uint32_t MAX_LIGHTMAP_TEXTURES = 8;
+	struct LMGeometry {
+		uint32_t offset = 0xFFFFFFFF; // first triangle in lm_tris (3 uints each: the vertices' UV2, unorm16x2)
+		bool valid = false;
+	};
 	static constexpr uint32_t RECORD_FLAG_TWO_SIDED = 1;
 	static constexpr uint32_t NO_NORMALS = 0xFFFFFFFF;
 	static constexpr int IRRADIANCE_INTERIOR = 6;
@@ -164,6 +178,18 @@ private:
 	RID params_ubo;
 	RID records_buffer;
 	uint32_t records_capacity = 0;
+	// ddgi_lightmap_hits: per-record lightmap data, the lightmapped geometries' per-triangle UV2 and the lightmap textures.
+	LocalVector<LMRecord> lm_records;
+	LocalVector<uint32_t> lm_tris;
+	HashMap<uint64_t, LMGeometry> lm_geometry;
+	LocalVector<RID> lm_textures; // light-storage lightmap RIDs, in texture-index order
+	RID lm_records_buffer;
+	uint32_t lm_records_capacity = 0;
+	RID lm_tris_buffer;
+	uint32_t lm_tris_capacity = 0;
+	bool lm_tris_dirty = false;
+	uint64_t lm_hash = 0; // the instances' lightmaps (and the switch) at the last records build
+	bool _build_lm_geometry(const RealismRT::TLASSource &p_src, const RendererSceneRender::RealismRTInstance &p_inst, LMGeometry &r_geometry);
 	RID normals_buffer;
 	uint32_t normals_capacity = 0;
 	RID irradiance_atlas;

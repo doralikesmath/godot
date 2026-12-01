@@ -257,6 +257,29 @@ layout(set = 1, binding = 13, std430) restrict readonly buffer LocalLights {
 }
 local_lights;
 
+// ddgi_lightmap_hits: per TLAS instance, its lightmap (RealismGI::LMRecord); per lightmapped triangle, its vertices' UV2.
+#define LM_NONE 0xFFFFFFFFu
+#define MAX_LIGHTMAP_TEXTURES 8
+struct LMRecord {
+	uint tri_offset; // first triangle in lm_tris (LM_NONE: no lightmap)
+	uint tex; // bits 0-7: texture, 8-30: slice, 31: spherical harmonics (4 layers per slice)
+	float inv_baked; // 1 / the lightmap's baked exposure normalization
+	uint pad;
+	vec4 uv_scale; // xy: offset, zw: scale into the atlas
+};
+
+layout(set = 1, binding = 15, std430) restrict readonly buffer LMRecords {
+	LMRecord data[];
+}
+lm_records;
+
+layout(set = 1, binding = 16, std430) restrict readonly buffer LMTris {
+	uint data[]; // 3 per triangle: the vertices' UV2, unorm16x2
+}
+lm_tris;
+
+layout(set = 1, binding = 17) uniform texture2DArray lm_textures[MAX_LIGHTMAP_TEXTURES];
+
 // ies_profiles: the IES profile atlas (white placeholder when no light has a profile).
 layout(set = 1, binding = 14) uniform texture2D ies_atlas;
 #define REALISM_IES_ATLAS ies_atlas
@@ -445,7 +468,8 @@ float local_visibility(vec3 p_origin, vec3 p_target) {
 // summed; among the shadowed ones, N lights are picked with probability proportional to their unshadowed
 // contribution w_i (reservoir sampling) and each traces one shadow ray: estimate = sum(w) x mean(visibility x
 // c_j / w_j), unbiased, one ray per pick.
-vec3 local_lights_radiance(vec3 p_hit, vec3 p_n, uint p_seed) {
+// p_skip_static: a lightmapped surface (ddgi_lightmap_hits): lights baked into the lightmap (flags bit 3) are left out.
+vec3 local_lights_radiance(vec3 p_hit, vec3 p_n, uint p_seed, bool p_skip_static) {
 	uint mode = params.local_mode & 15u;
 	vec3 sum = vec3(0.0);
 	vec3 origin = p_hit + p_n * ddgi.trace.z;
@@ -457,6 +481,9 @@ vec3 local_lights_radiance(vec3 p_hit, vec3 p_n, uint p_seed) {
 		vec3 chosen_c = vec3(0.0);
 		float chosen_w = 0.0;
 		for (uint i = 0u; i < params.local_count; i++) {
+			if (p_skip_static && (local_lights.data[i].flags & 8u) != 0u) {
+				continue;
+			}
 			vec3 c = local_light_unshadowed(i, p_hit, p_n);
 			float w = dot(abs(c), vec3(0.2126, 0.7152, 0.0722));
 			if (w <= 0.0) {
@@ -495,7 +522,7 @@ vec3 local_lights_radiance(vec3 p_hit, vec3 p_n, uint p_seed) {
 // programs, transmissive ones (rt_transmittance, mask 0x02) never stop it; up to 4 of those are recorded (distance,
 // transmittance; candidates arrive in no particular order) and the ones before the hit dim it (r_tr). false: a miss
 // (r_tr: the transmittance along the whole ray).
-bool gi_closest_hit(vec3 p_origin, vec3 p_dir, float p_tmin, float p_tmax, out float r_t, out uint r_inst, out uint r_prim, out vec3 r_tr) {
+bool gi_closest_hit(vec3 p_origin, vec3 p_dir, float p_tmin, float p_tmax, out float r_t, out uint r_inst, out uint r_prim, out vec2 r_bary, out vec3 r_tr) {
 	rayQueryEXT rq;
 	float tr_t[4];
 	vec3 tr_f[4];
@@ -520,10 +547,12 @@ bool gi_closest_hit(vec3 p_origin, vec3 p_dir, float p_tmin, float p_tmax, out f
 	r_t = 1e30;
 	r_inst = 0u;
 	r_prim = 0u;
+	r_bary = vec2(0.0);
 	if (hit) {
 		r_t = rayQueryGetIntersectionTEXT(rq, true);
 		r_inst = uint(rayQueryGetIntersectionInstanceIdEXT(rq, true));
 		r_prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+		r_bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
 	}
 	r_tr = vec3(1.0);
 	for (uint k = 0u; k < tr_n; k++) {
@@ -555,9 +584,13 @@ vec3 gi_hit_normal(GIRecord p_rec, uint p_prim, vec3 p_dir, out bool r_backface)
 
 // Direct light reaching a surface point (before its albedo), in the volume's units: directional lights with an RT
 // shadow ray, plus the local lights (ddgi_local_lights).
-vec3 gi_direct_light(vec3 p_hit, vec3 p_n, uint p_seed) {
+// p_skip_static: a lightmapped surface (ddgi_lightmap_hits): lights baked into the lightmap (BAKE_STATIC) are left out.
+vec3 gi_direct_light(vec3 p_hit, vec3 p_n, uint p_seed, bool p_skip_static) {
 	vec3 radiance = vec3(0.0);
 	for (uint i = 0u; i < min(ddgi.misc.x, uint(MAX_DIRECTIONAL_LIGHTS)); i++) {
+		if (p_skip_static && directional_lights.data[i].bake_mode == 1u) {
+			continue; // RSE::LIGHT_BAKE_STATIC
+		}
 		vec3 L = normalize(mat3(ddgi.cam_to_world) * directional_lights.data[i].direction);
 		float ndl = dot(p_n, L);
 		if (ndl <= 0.0) {
@@ -571,7 +604,7 @@ vec3 gi_direct_light(vec3 p_hit, vec3 p_n, uint p_seed) {
 		radiance += directional_lights.data[i].color * directional_lights.data[i].energy * (ndl * vis / M_PI);
 	}
 	if (params.local_count > 0u) {
-		radiance += local_lights_radiance(p_hit, p_n, p_seed);
+		radiance += local_lights_radiance(p_hit, p_n, p_seed, p_skip_static);
 	}
 	return radiance * ddgi.local.w; // ddgi_unexposed: the light buffers carry the camera exposure, the volume doesn't.
 }
@@ -583,11 +616,33 @@ vec3 gi_emission(GIRecord p_rec) {
 	return vec3(0.0);
 }
 
+// ddgi_lightmap_hits: whether record p_rec_i has a lightmap (and the switch is on).
+bool gi_lightmapped(uint p_rec_i) {
+	return (ddgi.misc.w & DDGI_FLAG_LIGHTMAP_HITS) != 0u && lm_records.data[p_rec_i].tri_offset != LM_NONE;
+}
+
+// The lightmap's light at a hit (triangle p_prim, barycentrics p_bary) as the scene shader samples it (UV2 x scale +
+// offset, its slice; directional lightmaps: the L0 band), in the volume's units: what the camera sees as that surface's
+// indirect light.
+vec3 gi_lightmap(uint p_rec_i, uint p_prim, vec2 p_bary) {
+	LMRecord r = lm_records.data[p_rec_i];
+	uint b = (r.tri_offset + p_prim) * 3u;
+	vec2 uv = unpackUnorm2x16(lm_tris.data[b]) * (1.0 - p_bary.x - p_bary.y) + unpackUnorm2x16(lm_tris.data[b + 1u]) * p_bary.x + unpackUnorm2x16(lm_tris.data[b + 2u]) * p_bary.y;
+	float slice = float((r.tex >> 8u) & 0x7FFFFFu) * ((r.tex & 0x80000000u) != 0u ? 4.0 : 1.0);
+	vec3 uvw = vec3(uv * r.uv_scale.zw + r.uv_scale.xy, slice);
+	vec3 e = textureLod(sampler2DArray(lm_textures[nonuniformEXT(r.tex & 0xFFu)], ddgi_linear_sampler), uvw, 0.0).rgb;
+	return e * (r.inv_baked * ddgi.wc_f.y);
+}
+
 // Light leaving a hit, as the probe rays have always shaded it: albedo x (direct + last frame's volume irradiance x the
-// bounce gain, i.e. multi-bounce) + emission, in the volume's units.
-vec3 gi_shade_hit(vec3 p_hit, vec3 p_n, vec3 p_to_viewer, GIRecord p_rec, uint p_seed) {
-	vec3 radiance = gi_direct_light(p_hit, p_n, p_seed);
-	if (ddgi.misc.z > 0u) {
+// bounce gain, i.e. multi-bounce) + emission, in the volume's units. ddgi_lightmap_hits: a lightmapped hit takes its
+// lightmap instead of the volume (and no light baked into it).
+vec3 gi_shade_hit(vec3 p_hit, vec3 p_n, vec3 p_to_viewer, GIRecord p_rec, uint p_rec_i, uint p_prim, vec2 p_bary, uint p_seed) {
+	bool lm = gi_lightmapped(p_rec_i);
+	vec3 radiance = gi_direct_light(p_hit, p_n, p_seed, lm);
+	if (lm) {
+		radiance += gi_lightmap(p_rec_i, p_prim, p_bary);
+	} else if (ddgi.misc.z > 0u) {
 		radiance += ddgi_sample_irradiance(p_hit, p_n, p_to_viewer).rgb * ddgi.trace.y; // Multi-bounce (last frame's volume).
 	}
 	return radiance * p_rec.albedo + gi_emission(p_rec);
@@ -597,9 +652,13 @@ vec3 gi_shade_hit(vec3 p_hit, vec3 p_n, vec3 p_to_viewer, GIRecord p_rec, uint p
 // from the volume (albedo x E_ind at its anchor, sampled facing the surface) has it swapped for the volume sampled at the
 // hit facing the ray's origin, as inline shading does: the cache then only replaces the shadow rays and light loops.
 // Cells that trace their own cosine rays (E_ind count negative) keep their L_o: multi-bounce through the cache.
-vec3 gi_cell_hit_radiance(int p_slot, vec3 p_hit, vec3 p_n, vec3 p_to_origin, GIRecord p_rec) {
+// ddgi_lightmap_hits: a lightmapped hit swaps the cell's E_ind for its own lightmap sample.
+vec3 gi_cell_hit_radiance(int p_slot, vec3 p_hit, vec3 p_n, vec3 p_to_origin, GIRecord p_rec, uint p_rec_i, uint p_prim, vec2 p_bary) {
 	vec3 l = wc_cells.data[p_slot].lo.rgb;
 	vec4 e = wc_cells.data[p_slot].eind;
+	if (e.a > 0.0 && gi_lightmapped(p_rec_i)) {
+		return max(l - p_rec.albedo * e.rgb, vec3(0.0)) + p_rec.albedo * gi_lightmap(p_rec_i, p_prim, p_bary);
+	}
 	if ((ddgi.wc_a.x & WC_FLAG_HIT_VOLUME) != 0u && e.a > 0.0) {
 		vec3 vol = ddgi.misc.z > 0u ? ddgi_sample_irradiance(p_hit, p_n, p_to_origin).rgb * ddgi.trace.y : vec3(0.0);
 		l = max(l - p_rec.albedo * e.rgb, vec3(0.0)) + p_rec.albedo * vol;
@@ -663,8 +722,9 @@ void main() {
 	float t;
 	uint inst;
 	uint prim;
+	vec2 bary;
 	vec3 ray_tr;
-	if (!gi_closest_hit(origin, dir, 0.0, ddgi.trace.w, t, inst, prim, ray_tr)) {
+	if (!gi_closest_hit(origin, dir, 0.0, ddgi.trace.w, t, inst, prim, bary, ray_tr)) {
 		imageStore(ddgi_ray_image, out_texel, vec4(sky_radiance(dir) * ray_tr, 1e4));
 		return;
 	}
@@ -685,12 +745,12 @@ void main() {
 		if (sl >= 0) {
 			wc_touch(sl, hit, n, inst, ray_i * 0x9e3779b9u + uint(probe) * 0x85ebca6bu);
 			if (wc_cells.data[sl].lo.a >= 0.5) {
-				imageStore(ddgi_ray_image, out_texel, vec4(gi_cell_hit_radiance(sl, hit, n, -dir, rec) * ray_tr, t));
+				imageStore(ddgi_ray_image, out_texel, vec4(gi_cell_hit_radiance(sl, hit, n, -dir, rec, inst, prim, bary) * ray_tr, t));
 				return;
 			}
 		}
 	}
-	vec3 radiance = gi_shade_hit(hit, n, -dir, rec, (ray_i * 9781u + uint(probe) * 6271u) ^ (params.frame * 26699u));
+	vec3 radiance = gi_shade_hit(hit, n, -dir, rec, inst, prim, bary, (ray_i * 9781u + uint(probe) * 6271u) ^ (params.frame * 26699u));
 	imageStore(ddgi_ray_image, out_texel, vec4(radiance * ray_tr, t));
 #endif // MODE_TRACE
 
@@ -948,8 +1008,9 @@ void main() {
 		float t;
 		uint inst;
 		uint prim;
+		vec2 bary;
 		vec3 tr;
-		if (gi_closest_hit(p + n * 0.02, -n, 0.0, 0.06, t, inst, prim, tr)) {
+		if (gi_closest_hit(p + n * 0.02, -n, 0.0, 0.06, t, inst, prim, bary, tr)) {
 			rec_i = inst;
 			wc_cells.data[slot].anchor.w = uintBitsToFloat(rec_i);
 		}
@@ -974,9 +1035,10 @@ void main() {
 			float t;
 			uint inst;
 			uint prim;
+			vec2 bary;
 			vec3 tr;
 			vec3 l;
-			if (!gi_closest_hit(o, d, 0.0, ddgi.trace.w, t, inst, prim, tr)) {
+			if (!gi_closest_hit(o, d, 0.0, ddgi.trace.w, t, inst, prim, bary, tr)) {
 				l = sky_radiance(d);
 			} else {
 				GIRecord hr = gi_records.data[inst];
@@ -992,9 +1054,9 @@ void main() {
 					wc_touch(sl, hp, hn, inst, seed + r * 0x27d4eb2fu);
 				}
 				if (sl >= 0 && wc_cells.data[sl].lo.a >= 0.5) {
-					l = gi_cell_hit_radiance(sl, hp, hn, -d, hr);
+					l = gi_cell_hit_radiance(sl, hp, hn, -d, hr, inst, prim, bary);
 				} else {
-					l = gi_shade_hit(hp, hn, -d, hr, seed + r * 7919u);
+					l = gi_shade_hit(hp, hn, -d, hr, inst, prim, bary, seed + r * 7919u);
 				}
 			}
 			l *= tr;
@@ -1036,7 +1098,7 @@ void main() {
 	}
 	if (need_lo && rec_i < ddgi.wc_b.w) {
 		GIRecord rec = gi_records.data[rec_i];
-		vec3 lo = (gi_direct_light(p, n, seed ^ 0x9e3779b9u) + eind) * rec.albedo + gi_emission(rec);
+		vec3 lo = (gi_direct_light(p, n, seed ^ 0x9e3779b9u, gi_lightmapped(rec_i)) + eind) * rec.albedo + gi_emission(rec);
 		float nl = c.lo.a;
 		float al = max(1.0 / (nl + 1.0), ddgi.wc_c.z);
 		if (ddgi.wc_c.w > 0.0) {

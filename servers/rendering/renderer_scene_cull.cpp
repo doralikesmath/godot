@@ -3741,6 +3741,11 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 			ri.material_override = ins->material_override;
 			ri.materials = ins->materials;
 			ri.instance = ins->self;
+			if (ins->lightmap && ins->lightmap->visible && ins->lightmap->base.is_valid()) {
+				ri.lightmap = ins->lightmap->base;
+				ri.lightmap_uv_scale = ins->lightmap_uv_scale;
+				ri.lightmap_slice = ins->lightmap_slice_index;
+			}
 			rt_instances.push_back(ri);
 		}
 		scene_render->realism_set_rt_instances(rt_instances);

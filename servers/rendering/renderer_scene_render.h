@@ -332,6 +332,11 @@ public:
 		Vector<RID> materials; // Per-surface override materials (may be empty).
 		RID instance;
 		bool cast_shadows = true; // false: handed over only for rt_transmittance (its transmissive surfaces only).
+		// ddgi_lightmap_hits: the instance's baked lightmap (the LightmapGI's light-storage RID; empty without one or while
+		// the LightmapGI is hidden), its UV2 scale / offset into the atlas and its slice.
+		RID lightmap;
+		Rect2 lightmap_uv_scale;
+		int lightmap_slice = -1;
 	};
 	virtual void realism_set_rt_instances(const LocalVector<RealismRTInstance> &p_instances) {}
 	// Realism fork (ddgi_local_lights): every visible omni / spot / area light of the scenario (on- and off-screen),

@@ -90,6 +90,19 @@ bool RealismGI::is_supported() {
 	normals_capacity = zero.size() / 4;
 	records_buffer = rd->storage_buffer_create(zero.size(), zero);
 	records_capacity = 1;
+	{ // ddgi_lightmap_hits stand-ins: one "no lightmap" record, one triangle.
+		LMRecord none;
+		Vector<uint8_t> lr;
+		lr.resize(sizeof(LMRecord));
+		memcpy(lr.ptrw(), &none, sizeof(LMRecord));
+		lm_records_buffer = rd->storage_buffer_create(lr.size(), lr);
+		lm_records_capacity = 1;
+		Vector<uint8_t> lt;
+		lt.resize(16);
+		memset(lt.ptrw(), 0, lt.size());
+		lm_tris_buffer = rd->storage_buffer_create(lt.size(), lt);
+		lm_tris_capacity = 4;
+	}
 	_wc_buffers(8, 1, 1); // World cache stand-ins (one bucket) until wc_enable.
 	print_line("Realism GI: DDGI probe volume ready (ray query).");
 	return true;
@@ -98,7 +111,7 @@ bool RealismGI::is_supported() {
 RealismGI::~RealismGI() {
 	RD *rd = RD::get_singleton();
 	_free_volume();
-	for (RID b : { params_ubo, records_buffer, normals_buffer, local_lights_buffer, wc_keys, wc_cells, wc_list, wc_count }) {
+	for (RID b : { params_ubo, records_buffer, normals_buffer, local_lights_buffer, wc_keys, wc_cells, wc_list, wc_count, lm_records_buffer, lm_tris_buffer }) {
 		if (b.is_valid()) {
 			rd->free_rid(b);
 		}
@@ -611,6 +624,43 @@ bool RealismGI::_build_normals(const RealismRT::TLASSource &p_src, const Rendere
 	return true;
 }
 
+// ddgi_lightmap_hits: the lightmapped geometry's UV2 per triangle (in the BLAS's triangle order: the same index buffer and
+// LOD as read_surface_geometry), 3 x unorm16x2 per triangle. One synchronous read-back per geometry.
+bool RealismGI::_build_lm_geometry(const RealismRT::TLASSource &p_src, const RendererSceneRender::RealismRTInstance &p_inst, LMGeometry &r_geometry) {
+	r_geometry = LMGeometry();
+	LocalVector<Vector3> pos;
+	LocalVector<uint32_t> idx;
+	if (!p_inst.mesh.is_valid() || !RealismRT::read_surface_geometry(p_src.surface_ptr, pos, idx, p_src.lod)) {
+		return false;
+	}
+	const MeshStorage *cms = MeshStorage::get_singleton();
+	RenderingServerTypes::SurfaceData sd = cms->mesh_get_surface(p_inst.mesh, int(p_src.surface));
+	Array arrays = RenderingServer::get_singleton()->mesh_create_arrays_from_surface_data(sd);
+	if (arrays.size() != RSE::ARRAY_MAX || arrays[RSE::ARRAY_TEX_UV2].get_type() != Variant::PACKED_VECTOR2_ARRAY) {
+		return false;
+	}
+	PackedVector2Array uv2 = arrays[RSE::ARRAY_TEX_UV2];
+	if (uint32_t(uv2.size()) != pos.size()) {
+		return false;
+	}
+	auto pack = [](const Vector2 &p_uv) -> uint32_t {
+		const uint32_t u = uint32_t(Math::round(CLAMP(p_uv.x, 0.0f, 1.0f) * 65535.0f));
+		const uint32_t v = uint32_t(Math::round(CLAMP(p_uv.y, 0.0f, 1.0f) * 65535.0f));
+		return u | (v << 16);
+	};
+	const uint32_t tris = idx.size() / 3;
+	r_geometry.offset = lm_tris.size() / 3;
+	for (uint32_t t = 0; t < tris; t++) {
+		for (uint32_t k = 0; k < 3; k++) {
+			const uint32_t i = idx[t * 3 + k];
+			lm_tris.push_back(i < uint32_t(uv2.size()) ? pack(uv2[i]) : 0u);
+		}
+	}
+	r_geometry.valid = true;
+	lm_tris_dirty = true;
+	return true;
+}
+
 void RealismGI::_update_records(RealismRT *p_rt) {
 	const uint64_t h = p_rt->get_tlas_hash();
 	stats.readbacks = 0;
@@ -622,13 +672,30 @@ void RealismGI::_update_records(RealismRT *p_rt) {
 		stats.materials_unknown = 0;
 		records_pending = true;
 	}
+	const LocalVector<RealismRT::TLASSource> &sources = p_rt->get_tlas_sources();
+	const LocalVector<RendererSceneRender::RealismRTInstance> &insts = p_rt->get_instances();
+	// ddgi_lightmap_hits: rebuild when it is switched or the instances' lightmaps change (a LightmapGI shown / hidden).
+	const bool lm_on = _p("ddgi_lightmap_hits", 0.0f) > 0.5f;
+	uint64_t lmh = lm_on ? 1469598103934665603ull : 0;
+	if (lm_on) {
+		for (const RendererSceneRender::RealismRTInstance &ri : insts) {
+			lmh = (lmh ^ ri.lightmap.get_id()) * 1099511628211ull;
+			lmh = (lmh ^ uint64_t(uint32_t(ri.lightmap_slice))) * 1099511628211ull;
+		}
+	}
+	if (lmh != lm_hash) {
+		lm_hash = lmh;
+		records_pending = true;
+	}
 	if (h == records_hash && !records_pending && !records.is_empty()) {
 		return;
 	}
-	const LocalVector<RealismRT::TLASSource> &sources = p_rt->get_tlas_sources();
-	const LocalVector<RendererSceneRender::RealismRTInstance> &insts = p_rt->get_instances();
 	const uint32_t budget = uint32_t(MAX(_p("ddgi_readbacks_per_frame", 256.0f), 1.0f));
 	records.resize(sources.size());
+	lm_records.resize(sources.size());
+	lm_textures.clear();
+	const LightStorage *lst = LightStorage::get_singleton();
+	stats.lightmapped = 0;
 	records_pending = false;
 	stats.pending = 0;
 	for (uint32_t i = 0; i < sources.size(); i++) {
@@ -665,6 +732,41 @@ void RealismGI::_update_records(RealismRT *p_rt) {
 			}
 		}
 		records[i] = r;
+		// ddgi_lightmap_hits: the instance's lightmap, as the scene shader samples it (UV2 x scale + offset, slice).
+		LMRecord lr;
+		if (lm_on && src.instance < insts.size() && insts[src.instance].lightmap.is_valid() && insts[src.instance].lightmap_slice >= 0) {
+			const RendererSceneRender::RealismRTInstance &ri = insts[src.instance];
+			int64_t ti = lm_textures.find(ri.lightmap);
+			if (ti < 0 && lm_textures.size() < MAX_LIGHTMAP_TEXTURES) {
+				lm_textures.push_back(ri.lightmap);
+				ti = lm_textures.size() - 1;
+			}
+			LMGeometry *lg = ti >= 0 ? lm_geometry.getptr(src.geometry_key) : nullptr;
+			if (ti >= 0 && lg == nullptr) {
+				if (stats.readbacks < budget) {
+					stats.readbacks++;
+					LMGeometry ng;
+					_build_lm_geometry(src, ri, ng);
+					lm_geometry.insert(src.geometry_key, ng);
+					lg = lm_geometry.getptr(src.geometry_key);
+				} else {
+					records_pending = true;
+					stats.pending++;
+				}
+			}
+			if (lg && lg->valid) {
+				const bool sh = lst->lightmap_uses_spherical_harmonics(ri.lightmap);
+				lr.tri_offset = lg->offset;
+				lr.tex = uint32_t(ti) | (uint32_t(ri.lightmap_slice) << 8) | (sh ? 0x80000000u : 0u);
+				lr.inv_baked = 1.0f / MAX(lst->lightmap_get_baked_exposure_normalization(ri.lightmap), 1e-6f);
+				lr.uv_scale[0] = ri.lightmap_uv_scale.position.x;
+				lr.uv_scale[1] = ri.lightmap_uv_scale.position.y;
+				lr.uv_scale[2] = ri.lightmap_uv_scale.size.x;
+				lr.uv_scale[3] = ri.lightmap_uv_scale.size.y;
+				stats.lightmapped++;
+			}
+		}
+		lm_records[i] = lr;
 	}
 	records_hash = h;
 	stats.records = records.size();
@@ -679,6 +781,21 @@ void RealismGI::_update_records(RealismRT *p_rt) {
 			records_buffer = rd->storage_buffer_create(records_capacity * sizeof(GIRecord));
 		}
 		rd->buffer_update(records_buffer, 0, records.size() * sizeof(GIRecord), records.ptr());
+		if (lm_records.size() > lm_records_capacity) {
+			rd->free_rid(lm_records_buffer);
+			lm_records_capacity = Math::next_power_of_2(lm_records.size());
+			lm_records_buffer = rd->storage_buffer_create(lm_records_capacity * sizeof(LMRecord));
+		}
+		rd->buffer_update(lm_records_buffer, 0, lm_records.size() * sizeof(LMRecord), lm_records.ptr());
+	}
+	if (lm_tris_dirty && !lm_tris.is_empty()) {
+		if (lm_tris.size() > lm_tris_capacity) {
+			rd->free_rid(lm_tris_buffer);
+			lm_tris_capacity = Math::next_power_of_2(lm_tris.size());
+			lm_tris_buffer = rd->storage_buffer_create(lm_tris_capacity * 4);
+		}
+		rd->buffer_update(lm_tris_buffer, 0, lm_tris.size() * 4, lm_tris.ptr());
+		lm_tris_dirty = false;
 	}
 	if (normals_dirty && !tri_normals.is_empty()) {
 		if (tri_normals.size() > normals_capacity) {
@@ -975,7 +1092,15 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 	// wc_lod_dither: the screen pass picks each pixel's cell LOD with a random offset of +-wc_lod_dither / 2 octaves (per
 	// pixel and frame), so a LOD boundary (cells twice as large beyond it) is not a hard seam on a wall; 0 = none.
 	u.wc_f[0] = CLAMP(_p("wc_lod_dither", 0.0f), 0.0f, 1.0f);
-	u.wc_f[1] = u.wc_f[2] = u.wc_f[3] = 0.0f;
+	// ddgi_lightmap_hits: probe, cache and cell-ray hits on a lightmapped surface take its lightmap as their indirect light
+	// (instead of the volume) and skip the lights baked into it (BAKE_STATIC): the volume and the cache then see the baked
+	// bounce light a lightmapped room shows on screen. wc_f.y: a lightmap sample (x 1 / its baked exposure) in the
+	// volume's units, as the scene shader scales both (lightmap x exposure / baked; volume x ddgi_gain [x exposure]).
+	u.wc_f[1] = p_in.exposure * u.local[3] / MAX(u.bias[3], 1e-6f);
+	u.wc_f[2] = u.wc_f[3] = 0.0f;
+	if (_p("ddgi_lightmap_hits", 0.0f) > 0.5f && stats.lightmapped > 0) {
+		u.misc[3] |= 32u; // DDGI_FLAG_LIGHTMAP_HITS
+	}
 	rd->buffer_update(params_ubo, 0, sizeof(ParamsUBO), &u);
 
 	// ddgi_local_lights (plan: local lights in the GI volume): 1 = every local light unshadowed (range falloff only),
@@ -1048,7 +1173,18 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 		RD::Uniform u_local(RD::UNIFORM_TYPE_STORAGE_BUFFER, 13, local_lights_buffer);
 		const RID ies = p_rt->get_ies_atlas();
 		RD::Uniform u_ies(RD::UNIFORM_TYPE_TEXTURE, 14, ies.is_valid() ? ies : ts->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE));
-		return cache->get_cache(sh, 1, u_tlas, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_lin, u_rad, u_lights, u_local, u_ies);
+		// ddgi_lightmap_hits: per-record lightmap data, per-triangle UV2, the lightmap textures (2D arrays).
+		RD::Uniform u_lmrec(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, lm_records_buffer);
+		RD::Uniform u_lmtri(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, lm_tris_buffer);
+		Vector<RID> lmtex;
+		const RID black_array = ts->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK);
+		for (uint32_t i = 0; i < MAX_LIGHTMAP_TEXTURES; i++) {
+			RID t = i < lm_textures.size() ? LightStorage::get_singleton()->lightmap_get_texture(lm_textures[i]) : RID();
+			RID rt = t.is_valid() ? ts->texture_get_rd_texture(t) : RID();
+			lmtex.push_back(rt.is_valid() ? rt : black_array);
+		}
+		RD::Uniform u_lmtex(RD::UNIFORM_TYPE_TEXTURE, 17, lmtex);
+		return cache->get_cache(sh, 1, u_tlas, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_lin, u_rad, u_lights, u_local, u_ies, u_lmrec, u_lmtri, u_lmtex);
 	};
 
 	if (wc_on) {
@@ -1161,6 +1297,7 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 		rs->set_stat("gi_probes_near", stats.probes_near);
 		rs->set_stat("gi_rays", stats.rays);
 		rs->set_stat("gi_records", stats.records);
+		rs->set_stat("gi_lightmapped", stats.lightmapped); // ddgi_lightmap_hits: instances whose hits read their lightmap
 		rs->set_stat("gi_geometries", stats.geometries);
 		rs->set_stat("gi_triangles", stats.triangles);
 		rs->set_stat("gi_readbacks", stats.readbacks);
