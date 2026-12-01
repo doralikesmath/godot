@@ -97,7 +97,18 @@ static const RealismPreset _presets[] = {
 			// native TAA (mean |dY| 0.0020 vs 0.0010 by day). Softer RCAS (FSR sharpness 1.2 instead of Godot's 0.2):
 			// -25 / -29 % noise (day / night), FLIP architect 0.3146 -> 0.3141, test room 0.3531 -> 0.3539, house night
 			// 0.2983 -> 0.2974; no cost. Applied by the addon's apply_viewport.
-			"upscale_sharpness=1.2" },
+			"upscale_sharpness=1.2,"
+			// q3-engine7 (the CC0 test room rendered at 1.5x the Cycles luminance): ddgi_unexposed, the GI volume without the
+			// camera exposure (it was stale by the exposure ratio after every exposure change; by capture position: test
+			// room 0.3662 -> 0.3528, S2 0.4293 -> 0.4156, night 0.2981 -> 0.2983, architect 0.3144 -> 0.3169); a probe
+			// budget (small scenes get finer probes: the test room 0.5 m, the house keeps 1 m) and glass transmittance in
+			// the RT sun / GI for materials that declare it (the house's glass doesn't): test room 0.3437 -> 0.1860,
+			// luminance 1.55 -> 1.00x Cycles; house unchanged, no cost there. With those, the DDGI light in volumetric
+			// fog wins on both scenes against one-bounce fog references: test room 0.2550 -> 0.1630, house 0.5551 ->
+			// 0.4632 (rt_fog_gi; only with volumetric fog on). fog_ray_length integrates the froxel fog along the view
+			// ray (stock Godot used the planar depth step: thinner fog toward the frame's edges): test room fog 0.1636 ->
+			// 0.1564, house fog 0.4646 -> 0.4529.
+			"ddgi_unexposed=1,ddgi_probe_budget=4000,ddgi_spacing_min=0.5,rt_transmittance=1,rt_fog_gi=1,fog_ray_length=1" },
 	// (engine_fixes, the clearcoat reflection-vector fix, is not in a preset: interleaved A/B on the architect, b28,
 	// ext_front 0.213 -> 0.220, bed02 / kitchen / living within 0.001.)
 };
