@@ -24,6 +24,7 @@ struct WCCell {
 	uvec4 meta; // x: the point's normal (octahedral snorm16x2), y: last frame a consumer touched the cell, z: last frame it was on screen, w: this frame's anchor candidates (reservoir counter, reset by MODE_WC_SCAN)
 	vec4 lo; // rgb: outgoing radiance (the GI volume's units), a: samples blended
 	vec4 eind; // rgb: indirect irradiance / pi (the volume's units), a: samples blended (negative: from the cell's own cosine rays, positive: from the volume)
+	vec4 filt; // rgb: E_ind / pi filtered over the cell's neighbours in its plane (wc_filter, MODE_WC_FILTER), a: the variance of one cosine ray's luminance (running, from the cell's updates)
 };
 
 layout(set = WC_SET, binding = WC_BINDING_KEYS, std430) restrict buffer WCKeys {
@@ -53,11 +54,16 @@ uvec4 wc_pcg4d(uvec4 v) {
 
 // Cell size (m) at p_pos, p_bias LODs coarser than the screen's; r_lod: its LOD. (Ray hits that integrate many samples,
 // probe and cell rays, use coarser cells than the screen: wc_hit_lod_bias.)
-float wc_cell_size(vec3 p_pos, uint p_bias, out uint r_lod) {
+// p_jitter: an offset of the LOD (octaves) before rounding down (the screen pass's dither across LOD boundaries).
+float wc_cell_size_j(vec3 p_pos, uint p_bias, float p_jitter, out uint r_lod) {
 	float d = distance(p_pos, ddgi.cam_to_world[3].xyz);
-	float l = floor(log2(max(d, ddgi.wc_c.y) / ddgi.wc_c.y)) + float(p_bias);
+	float l = floor(log2(max(d, ddgi.wc_c.y) / ddgi.wc_c.y) + p_jitter) + float(p_bias);
 	r_lod = uint(clamp(l, 0.0, 15.0));
 	return ddgi.wc_c.x * exp2(float(r_lod));
+}
+
+float wc_cell_size(vec3 p_pos, uint p_bias, out uint r_lod) {
+	return wc_cell_size_j(p_pos, p_bias, 0.0, r_lod);
 }
 
 // 0..5: the normal's dominant axis x 2 + (1 if negative).
@@ -93,11 +99,12 @@ int wc_find(uvec2 p_key) {
 }
 
 // Bilinear over the 4 cells nearest to p_pos in the plane of its normal's dominant axis (cells missing or with fewer
-// than p_min_samples samples get no weight). rgb: weighted sum of E_ind / pi (p_eind) or L_o, a: weight sum.
-// r_own: the slot of the cell holding p_pos (-1: none), r_own_key: its key.
-vec4 wc_bilinear(vec3 p_pos, vec3 p_n, bool p_eind, float p_min_samples, uint p_bias, out int r_own, out uvec2 r_own_key) {
+// than p_min_samples samples get no weight). rgb: weighted sum of L_o (p_field 0), E_ind / pi (1) or the filtered E_ind / pi
+// (2, wc_filter), a: weight sum. r_own: the slot of the cell holding p_pos (-1: none), r_own_key: its key.
+// p_jitter: see wc_cell_size_j.
+vec4 wc_bilinear(vec3 p_pos, vec3 p_n, uint p_field, float p_min_samples, uint p_bias, float p_jitter, out int r_own, out uvec2 r_own_key) {
 	uint lod;
-	float s = wc_cell_size(p_pos, p_bias, lod);
+	float s = wc_cell_size_j(p_pos, p_bias, p_jitter, lod);
 	uint axis = wc_axis(p_n);
 	uint a = axis >> 1u;
 	vec3 c = (p_pos + p_n * (0.5 * s)) / s;
@@ -119,9 +126,12 @@ vec4 wc_bilinear(vec3 p_pos, vec3 p_n, bool p_eind, float p_min_samples, uint p_
 		if (sl < 0) {
 			continue;
 		}
-		vec4 v = p_eind ? wc_cells.data[sl].eind : wc_cells.data[sl].lo;
+		vec4 v = p_field != 0u ? wc_cells.data[sl].eind : wc_cells.data[sl].lo;
 		if (abs(v.a) < p_min_samples) {
 			continue;
+		}
+		if (p_field == 2u) {
+			v.rgb = wc_cells.data[sl].filt.rgb;
 		}
 		float wt = (o.x == 1 ? w.x : 1.0 - w.x) * (o.y == 1 ? w.y : 1.0 - w.y);
 		sum += vec4(v.rgb * wt, wt);

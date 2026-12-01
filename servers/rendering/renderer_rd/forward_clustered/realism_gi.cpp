@@ -70,6 +70,7 @@ bool RealismGI::is_supported() {
 	modes.push_back("\n#define MODE_WC_SCAN\n");
 	modes.push_back("\n#define MODE_WC_ARGS\n");
 	modes.push_back("\n#define MODE_WC_UPDATE\n");
+	modes.push_back("\n#define MODE_WC_FILTER\n");
 	shader.initialize(modes, octmap_array ? "\n#define USE_RADIANCE_OCTMAP_ARRAY\n" : "");
 	shader_version = shader.version_create();
 	for (int i = 0; i < MODE_MAX; i++) {
@@ -147,8 +148,8 @@ void RealismGI::_wc_buffers(uint32_t p_capacity, uint32_t p_visible, uint32_t p_
 	}
 	wc_keys = rd->storage_buffer_create(p_capacity * 4u);
 	rd->buffer_clear(wc_keys, 0, p_capacity * 4u);
-	wc_cells = rd->storage_buffer_create(p_capacity * 64u);
-	rd->buffer_clear(wc_cells, 0, p_capacity * 64u);
+	wc_cells = rd->storage_buffer_create(p_capacity * WC_CELL_BYTES);
+	rd->buffer_clear(wc_cells, 0, p_capacity * WC_CELL_BYTES);
 	wc_list = rd->storage_buffer_create(list * 4u);
 	Vector<uint8_t> zero;
 	zero.resize(64);
@@ -158,7 +159,7 @@ void RealismGI::_wc_buffers(uint32_t p_capacity, uint32_t p_visible, uint32_t p_
 	wc_list_capacity = list;
 	wc_list_visible = p_visible;
 	if (p_capacity > 8u) {
-		print_line(vformat("Realism GI: world radiance cache %d slots (%.1f MB), relight list %d + %d.", p_capacity, double(p_capacity) * 68.0 / 1048576.0, p_visible, p_other));
+		print_line(vformat("Realism GI: world radiance cache %d slots (%.1f MB), relight list %d + %d.", p_capacity, double(p_capacity) * (WC_CELL_BYTES + 4.0) / 1048576.0, p_visible, p_other));
 	}
 }
 
@@ -927,14 +928,17 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 		_wc_buffers(uint32_t(CLAMP(int(_p("wc_capacity", 262144.0f)), 1024, 1 << 24)), vis_max, other_max);
 		if (frames_since_reset == 0 || !wc_active) { // A new volume (scene, params, GPU error) or a fresh cache: start empty.
 			rd->buffer_clear(wc_keys, 0, wc_capacity * 4u);
-			rd->buffer_clear(wc_cells, 0, wc_capacity * 64u);
+			rd->buffer_clear(wc_cells, 0, wc_capacity * WC_CELL_BYTES);
 		}
 	} else if (wc_active) {
 		_wc_buffers(8, 1, 1); // Off: free the table (stand-ins of one bucket stay bound).
 	}
 	wc_active = wc_on;
 	const bool wc_screen_on = wc_on && _p("wc_screen", 0.0f) > 0.5f;
-	u.wc_a[0] = wc_on ? (1u | (_p("wc_probe_hits", 0.0f) > 0.5f ? 2u : 0u) | (_p("wc_refl_hits", 0.0f) > 0.5f ? 4u : 0u) | (wc_screen_on ? 8u : 0u) | (_p("wc_hit_volume", 1.0f) > 0.5f ? 16u : 0u)) : 0u;
+	// wc_filter: cell-space denoising of the cells on screen (MODE_WC_FILTER) over a (2 r + 1)^2 neighbourhood in each cell's
+	// plane; the screen pass reads the filtered E_ind (0 = off).
+	const int wc_filter = wc_screen_on ? CLAMP(int(_p("wc_filter", 0.0f)), 0, 3) : 0;
+	u.wc_a[0] = wc_on ? (1u | (_p("wc_probe_hits", 0.0f) > 0.5f ? 2u : 0u) | (_p("wc_refl_hits", 0.0f) > 0.5f ? 4u : 0u) | (wc_screen_on ? 8u : 0u) | (_p("wc_hit_volume", 1.0f) > 0.5f ? 16u : 0u) | (wc_filter > 0 ? 32u : 0u)) : 0u;
 	u.wc_a[1] = wc_capacity;
 	u.wc_a[2] = wc_frame;
 	u.wc_a[3] = uint32_t(CLAMP(int(_p("wc_evict_frames", 300.0f)), 2, 100000));
@@ -964,7 +968,14 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 	// a camera jump, lit from a few anchors: the house's exterior views showed a speckled bright patch on a glossy outdoor
 	// wall in 1-2 of 4 captures.
 	u.wc_e[1] = MAX(_p("wc_screen_distance", 10.0f), 0.1f);
-	u.wc_e[2] = u.wc_e[3] = 0.0f;
+	u.wc_e[2] = float(wc_filter);
+	// wc_filter_sigma: the filter's range test, in standard deviations of the two cells' noise (each cell tracks the variance
+	// of its cosine rays): larger differences are real edges (contact shadows, a corner's falloff); 0 = no range test.
+	u.wc_e[3] = MAX(_p("wc_filter_sigma", 3.0f), 0.0f);
+	// wc_lod_dither: the screen pass picks each pixel's cell LOD with a random offset of +-wc_lod_dither / 2 octaves (per
+	// pixel and frame), so a LOD boundary (cells twice as large beyond it) is not a hard seam on a wall; 0 = none.
+	u.wc_f[0] = CLAMP(_p("wc_lod_dither", 0.0f), 0.0f, 1.0f);
+	u.wc_f[1] = u.wc_f[2] = u.wc_f[3] = 0.0f;
 	rd->buffer_update(params_ubo, 0, sizeof(ParamsUBO), &u);
 
 	// ddgi_local_lights (plan: local lights in the GI volume): 1 = every local light unshadowed (range falloff only),
@@ -1068,6 +1079,15 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 		// A direct dispatch over the whole list (threads past this frame's count return at once): the indirect dispatch
 		// (wc_count[4..6]) never ran on Metal in wip1-3 (no cell was ever relit).
 		rd->compute_list_dispatch_threads(cl, wc_list_capacity, 1, 1);
+		if (wc_filter > 0) {
+			// wc_filter: the cells on screen, denoised over their neighbours (after every update of this frame).
+			rd->compute_list_add_barrier(cl);
+			rd->compute_list_bind_compute_pipeline(cl, pipelines[MODE_WC_FILTER]);
+			rd->compute_list_bind_uniform_set(cl, set0(MODE_WC_FILTER), 0);
+			rd->compute_list_bind_uniform_set(cl, set_wc(MODE_WC_FILTER), 2);
+			rd->compute_list_set_push_constant(cl, &pc, sizeof(PushConstant));
+			rd->compute_list_dispatch_threads(cl, wc_list_visible, 1, 1);
+		}
 		rd->compute_list_end();
 	}
 	wc_frame++;
@@ -1180,7 +1200,7 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 				if (!dump.is_empty()) {
 					Ref<FileAccess> f = FileAccess::open(dump + itos(int64_t(wc_frame)) + ".bin", FileAccess::WRITE);
 					if (f.is_valid()) {
-						f->store_32(0x31435757); // "WWC1"
+						f->store_32(0x32435757); // "WWC2" (80-byte cells since q3-engine10; "WWC1": 64)
 						f->store_32(wc_capacity);
 						f->store_32(wc_frame);
 						const Vector3 cam = p_in.cam_transform.origin;

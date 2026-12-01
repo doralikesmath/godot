@@ -46,7 +46,8 @@ public:
 		uint32_t wc_b[4]; // rays per visible cell, visible frames, round-robin divisor, GI record count
 		float wc_c[4]; // cell size, LOD distance, min blend weight, event blend weight
 		uint32_t wc_d[4]; // max visible updates, max other updates, screen min samples, LOD biases / rays / divisor
-		float wc_e[4]; // x: luminance clamp of cell ray samples (volume units), yzw: reserved
+		float wc_e[4]; // x: luminance clamp of cell ray samples (volume units), y: screen range, z: filter radius, w: filter sigma
+		float wc_f[4]; // x: the screen pass's LOD dither (octaves), yzw: reserved
 	};
 
 	// ddgi_local_lights: one omni / spot / area light for the probe-ray hit shading. std430, 96 bytes; mirrors
@@ -110,6 +111,7 @@ private:
 		MODE_WC_SCAN, // world radiance cache (wc_*): eviction + the cells to relight
 		MODE_WC_ARGS,
 		MODE_WC_UPDATE,
+		MODE_WC_FILTER, // wc_filter: cell-space denoising of the cells on screen
 		MODE_MAX
 	};
 
@@ -174,7 +176,8 @@ private:
 	// World radiance cache (wc_*; realism_wc_inc.glsl): a hash grid of surface cells shared by the probe trace, the RT
 	// reflections and the screen pass. Stand-in buffers of one bucket while it is off (the shaders always bind them).
 	RID wc_keys; // uint per slot: 0 = empty, else the cell's fingerprint
-	RID wc_cells; // 64-byte WCCell per slot
+	static constexpr uint32_t WC_CELL_BYTES = 80; // WCCell (realism_wc_inc.glsl)
+	RID wc_cells; // WC_CELL_BYTES per slot
 	RID wc_list; // the cells to relight this frame (visible ones first)
 	RID wc_count; // counters + MODE_WC_UPDATE's indirect dispatch (8 uints)
 	uint32_t wc_capacity = 0; // slots

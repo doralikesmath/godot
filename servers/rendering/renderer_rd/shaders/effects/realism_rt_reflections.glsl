@@ -332,7 +332,10 @@ void main() {
 		}
 		int own;
 		uvec2 own_key;
-		vec4 e = wc_bilinear(world_pos, n, true, float(ddgi.wc_d.z), 0u, own, own_key);
+		// wc_lod_dither: each pixel picks its cells' LOD with a random offset of up to +-wc_f.x / 2 octaves, so no hard seam
+		// marks a LOD boundary (cells straddling it are touched from both sides; the temporal pass averages the pick).
+		float lod_jitter = ddgi.wc_f.x > 0.0 ? ddgi.wc_f.x * (wc_rand01(uint(p.x) * 0x9e3779b9u + uint(p.y) * 0x85ebca6bu + 0x2545f491u) - 0.5) : 0.0;
+		vec4 e = wc_bilinear(world_pos, n, (ddgi.wc_a.x & WC_FLAG_FILTER) != 0u ? 2u : 1u, float(ddgi.wc_d.z), 0u, lod_jitter, own, own_key);
 		bool fresh = false;
 		if (own < 0) {
 			own = wc_find_or_insert(own_key, fresh);
@@ -412,7 +415,7 @@ void main() {
 			// and from cells with wc_screen_min_samples samples. The hit's own cell is claimed and kept.
 			int own;
 			uvec2 own_key;
-			vec4 l = wc_bilinear(hit, hn, false, float(ddgi.wc_d.z), WC_REFL_LOD_BIAS, own, own_key);
+			vec4 l = wc_bilinear(hit, hn, 0u, float(ddgi.wc_d.z), WC_REFL_LOD_BIAS, 0.0, own, own_key);
 			bool fresh = false;
 			if (own < 0) {
 				own = wc_find_or_insert(own_key, fresh);

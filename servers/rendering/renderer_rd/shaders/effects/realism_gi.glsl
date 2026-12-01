@@ -21,13 +21,17 @@
 //   MODE_WC_UPDATE          one thread per listed cell: relights it at its anchor (directional lights with an RT shadow
 //                           ray, local lights, emission; indirect light from wc_b.x cosine rays that read the cells they
 //                           hit for cells on screen, else from the volume) and blends it into the cell's L_o / E_ind.
+//   MODE_WC_FILTER          one thread per listed cell on screen (wc_filter): E_ind / pi averaged over the cell's
+//                           neighbours in its plane (same normal bin and LOD, anchors on the cell's plane), weighted by
+//                           distance and sample count, with a range test against the cells' own noise (wc_filter_sigma):
+//                           cell-space denoising of the cells' cosine-ray noise (the day "clouds" on sunlit-room walls).
 // The first `fixed rays` of every probe use a fixed spherical-Fibonacci pattern (relocation and
 // classification); the rest are rotated randomly every frame and feed the blending.
 
 #if defined(MODE_TRACE) || defined(MODE_WC_UPDATE)
 #define GI_RT // ray queries and hit shading
 #endif
-#if defined(MODE_TRACE) || defined(MODE_WC_SCAN) || defined(MODE_WC_ARGS) || defined(MODE_WC_UPDATE)
+#if defined(MODE_TRACE) || defined(MODE_WC_SCAN) || defined(MODE_WC_ARGS) || defined(MODE_WC_UPDATE) || defined(MODE_WC_FILTER)
 #define GI_WC // the world cache's buffers
 #endif
 
@@ -36,7 +40,7 @@
 #extension GL_EXT_nonuniform_qualifier : enable
 #endif
 
-#if defined(MODE_TRACE) || defined(MODE_RELOCATE) || defined(MODE_WC_SCAN) || defined(MODE_WC_UPDATE)
+#if defined(MODE_TRACE) || defined(MODE_RELOCATE) || defined(MODE_WC_SCAN) || defined(MODE_WC_UPDATE) || defined(MODE_WC_FILTER)
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 #elif defined(MODE_WC_ARGS)
 layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
@@ -884,6 +888,7 @@ void main() {
 		// No consumer for wc_a.w frames: evict (the slot reads as a new, empty cell when it is claimed again).
 		wc_cells.data[slot].lo = vec4(0.0);
 		wc_cells.data[slot].eind = vec4(0.0);
+		wc_cells.data[slot].filt = vec4(0.0);
 		wc_cells.data[slot].meta = uvec4(0u, wframe, wframe - 0x40000000u, 0u);
 		wc_cells.data[slot].anchor.w = uintBitsToFloat(WC_NO_RECORD);
 		wc_keys.data[slot] = 0u;
@@ -1020,6 +1025,15 @@ void main() {
 	}
 	vec3 eind = ne > 0.0 ? mix(c.eind.rgb, e, ae) : e;
 	wc_cells.data[slot].eind = vec4(eind, (source == 1u ? -1.0 : 1.0) * min(ne + 1.0, 65504.0));
+	if (source == 1u) {
+		// The variance of one cosine ray's luminance (running, like E_ind): n x (this update's mean - the cell's mean)^2;
+		// a new estimate starts from a relative variance of 1. MODE_WC_FILTER's range test reads it.
+		const vec3 lw = vec3(0.2126, 0.7152, 0.0722);
+		float y = dot(e, lw);
+		float m1 = dot(c.eind.rgb, lw);
+		float s2 = (ne > 0.0 && c.eind.a < 0.0) ? mix(c.filt.a, float(nrays) * (y - m1) * (y - m1), ae) : float(nrays) * y * y;
+		wc_cells.data[slot].filt.a = s2;
+	}
 	if (need_lo && rec_i < ddgi.wc_b.w) {
 		GIRecord rec = gi_records.data[rec_i];
 		vec3 lo = (gi_direct_light(p, n, seed ^ 0x9e3779b9u) + eind) * rec.albedo + gi_emission(rec);
@@ -1031,4 +1045,92 @@ void main() {
 		wc_cells.data[slot].lo = vec4(nl > 0.0 ? mix(c.lo.rgb, lo, al) : lo, min(nl + 1.0, 65504.0));
 	}
 #endif // MODE_WC_UPDATE
+
+#ifdef MODE_WC_FILTER
+	uint li = gl_GlobalInvocationID.x;
+	if (li >= wc_count.data[2]) {
+		return;
+	}
+	uint slot = wc_list.data[li];
+	WCCell c = wc_cells.data[slot];
+	vec3 p = c.anchor.xyz;
+	vec3 n = oct_to_vec3(unpackSnorm2x16(c.meta.x));
+	uint axis = wc_axis(n);
+	// The cell's LOD: the anchor's, or one off it (the screen pass's LOD dither, a camera move across a boundary).
+	uint lod0;
+	wc_cell_size(p, 0u, lod0);
+	uint lod = 0xFFu;
+	float s = 0.0;
+	ivec3 own = ivec3(0);
+	for (int k = 0; k < 3; k++) {
+		int lk = int(lod0) + (k == 0 ? 0 : (k == 1 ? 1 : -1));
+		if (lk < 0 || lk > 15) {
+			continue;
+		}
+		float sk = ddgi.wc_c.x * exp2(float(lk));
+		ivec3 ck = ivec3(floor((p + n * (0.5 * sk)) / sk));
+		uvec2 key = wc_key(ck, axis, uint(lk), 0u);
+		if (wc_keys.data[slot] == key.x && slot >= key.y && slot < key.y + WC_BUCKET) {
+			lod = uint(lk);
+			s = sk;
+			own = ck;
+			break;
+		}
+	}
+	if (lod == 0xFFu) {
+		wc_cells.data[slot].filt.rgb = c.eind.rgb; // The anchor maps to another cell now: unfiltered.
+		return;
+	}
+	const vec3 lw = vec3(0.2126, 0.7152, 0.0722);
+	uint a = axis >> 1u;
+	uint t1 = a == 0u ? 1u : 0u;
+	uint t2 = a == 2u ? 1u : 2u;
+	int r = int(ddgi.wc_e.z);
+	float sig2 = 2.0 * pow(0.75 * float(r), 2.0);
+	float k2 = 2.0 * ddgi.wc_e.w * ddgi.wc_e.w;
+	float nmax = 2.0 / ddgi.wc_c.z - 1.0; // a running mean's effective samples at its minimum blend weight
+	float rays = float(max(ddgi.wc_b.x, 1u));
+	float l0 = dot(c.eind.rgb, lw);
+	float v0 = c.filt.a / (rays * max(min(abs(c.eind.a), nmax), 1.0)); // the variance of the cell's mean
+	vec3 sum = vec3(0.0);
+	float wsum = 0.0;
+	for (int dy = -r; dy <= r; dy++) {
+		for (int dx = -r; dx <= r; dx++) {
+			bool self = dx == 0 && dy == 0;
+			ivec3 cc = own;
+			cc[t1] += dx;
+			cc[t2] += dy;
+			int sl = self ? int(slot) : wc_find(wc_key(cc, axis, lod, 0u));
+			if (sl < 0) {
+				continue;
+			}
+			vec4 e = wc_cells.data[sl].eind;
+			float nq = min(abs(e.a), nmax);
+			if (nq < 1.0) {
+				continue;
+			}
+			float w = exp(-float(dx * dx + dy * dy) / sig2) * nq;
+			if (!self) {
+				// The same surface: the neighbour's anchor on this cell's plane (within ~a third of a cell per cell of
+				// offset: normal maps tilt the anchors' normals) and a similar normal.
+				vec3 aq = wc_cells.data[sl].anchor.xyz;
+				vec3 nq3 = oct_to_vec3(unpackSnorm2x16(wc_cells.data[sl].meta.x));
+				if (abs(dot(n, aq - p)) > 0.35 * s * (1.0 + float(max(abs(dx), abs(dy)))) || dot(n, nq3) < 0.8) {
+					continue;
+				}
+				if (k2 > 0.0) {
+					// Range test: a difference larger than the two cells' noise is a real edge (a contact shadow, a
+					// corner's falloff) and keeps its weight low.
+					float lq = dot(e.rgb, lw);
+					float vq = wc_cells.data[sl].filt.a / (rays * nq);
+					float d = l0 - lq;
+					w *= exp(-d * d / (k2 * (v0 + vq) + 1e-4 * (l0 + lq) * (l0 + lq) + 1e-20));
+				}
+			}
+			sum += e.rgb * w;
+			wsum += w;
+		}
+	}
+	wc_cells.data[slot].filt.rgb = wsum > 0.0 ? sum / wsum : c.eind.rgb;
+#endif // MODE_WC_FILTER
 }
