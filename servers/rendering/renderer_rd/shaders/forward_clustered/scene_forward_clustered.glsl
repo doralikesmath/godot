@@ -1927,6 +1927,12 @@ void fragment_shader(in SceneData scene_data) {
 			float sky_l = dot(sky_blur, vec3(0.2126, 0.7152, 0.0722));
 			float vis = clamp(dot(spec_irr, vec3(0.2126, 0.7152, 0.0722)) / max(sky_l, 1e-4), 0.0, 1.0);
 			vec3 occluded = indirect_specular_light * vis + spec_irr * (1.0 - vis) * horizon * horizon;
+			if ((realism_ddgi_block.data.misc.w & DDGI_FLAG_SPEC_FILL) != 0u) {
+				// ddgi_specular_fill: vis = volume / sky luminance, so sky * vis alone already carries the volume's
+				// light; adding the fill on top counted it about twice indoors (vis << 1). The blend below keeps
+				// the volume's luminance at any vis: the volume's colour indoors, the sharp sky outdoors.
+				occluded = mix(spec_irr * horizon * horizon, indirect_specular_light * vis, vis);
+			}
 			indirect_specular_light = mix(indirect_specular_light, occluded, spec_ddgi.a * realism_ddgi_block.data.ambient.w);
 		}
 	}

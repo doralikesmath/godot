@@ -696,6 +696,9 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 	// exposure-times too bright. The trace scales its light inputs by 1 / exposure (local.w); readers scale a sample
 	// by their own pass's exposure (scene shader: emissive_exposure_normalization; main-view compute passes:
 	// DDGI_VIEW_SCALE). The absolute thresholds of the blend scale with it, so a steady image is unchanged.
+	if (_p("ddgi_specular_fill", 0.0f) > 0.5f) {
+		u.misc[3] |= 16u; // DDGI_FLAG_SPEC_FILL (scene shader, ddgi_specular)
+	}
 	u.local[3] = 1.0f;
 	if (_p("ddgi_unexposed", 0.0f) > 0.5f) {
 		const float inv = 1.0f / MAX(p_in.exposure, 1e-6f);
