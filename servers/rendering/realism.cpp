@@ -134,7 +134,11 @@ static const RealismPreset _presets[] = {
 			"wc_enable=1,wc_screen=1,wc_refl_hits=1,wc_cell_size=0.1,wc_hit_volume=0,wc_filter=2,wc_filter_sigma=3,wc_lod_dither=0.5,"
 			// q3-engine10: GI probe and world-cache hits on lightmapped surfaces read the lightmap (ddgi_lightmap_hits): in a
 			// lightmapped layout the unbaked furniture gets the bake's bounce light (REALISM.md "Lightmaps at GI hits").
-			"ddgi_lightmap_hits=1" },
+			"ddgi_lightmap_hits=1,"
+			// q3-engine12: reflection probes keep the exposure they were captured with (probe_exposure_fix, a stock bug:
+			// probe reflections were exposed twice under camera attributes; REALISM.md "Probe exposure"). (rt_gather_upsample
+			// stays out: +0.09-0.13 ms at 1080p night against this preset, REALISM.md "World radiance cache".)
+			"probe_exposure_fix=1" },
 	// (engine_fixes, the clearcoat reflection-vector fix, is not in a preset: interleaved A/B on the architect, b28,
 	// ext_front 0.213 -> 0.220, bed02 / kitchen / living within 0.001.)
 };
