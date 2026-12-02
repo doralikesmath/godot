@@ -631,7 +631,8 @@ vec3 gi_lightmap(uint p_rec_i, uint p_prim, vec2 p_bary) {
 	float slice = float((r.tex >> 8u) & 0x7FFFFFu) * ((r.tex & 0x80000000u) != 0u ? 4.0 : 1.0);
 	vec3 uvw = vec3(uv * r.uv_scale.zw + r.uv_scale.xy, slice);
 	vec3 e = textureLod(sampler2DArray(lm_textures[nonuniformEXT(r.tex & 0xFFu)], ddgi_linear_sampler), uvw, 0.0).rgb;
-	return e * (r.inv_baked * ddgi.wc_f.y);
+	// The scene shader shows lightmap x exposure / baked exposure with camera attributes (wc_f.z = 1), else x 1.
+	return e * (mix(1.0, r.inv_baked, ddgi.wc_f.z) * ddgi.wc_f.y);
 }
 
 // Light leaving a hit, as the probe rays have always shaded it: albedo x (direct + last frame's volume irradiance x the

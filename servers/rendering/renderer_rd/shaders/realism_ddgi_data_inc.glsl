@@ -25,7 +25,7 @@ struct DDGIParamsData {
 	vec4 wc_c; // x: cell size at LOD 0 (m), y: LOD distance (m), z: minimum blend weight (1 / max samples), w: blend weight during a lighting event (0 = none)
 	uvec4 wc_d; // x: max visible-cell updates per frame, y: max other-cell updates per frame, z: min samples for the screen, w: LOD bias of ray hits (bits 0-7: probe / cell rays, 8-15: reflection / gather rays), bits 16-23: cosine rays per update of cells off screen (0: their indirect light from the volume), bits 24-31: round-robin divisor of the cells on screen
 	vec4 wc_e; // x: luminance clamp of a cell's cosine-ray samples (the volume's units; 0 = none), y: the screen pass's range (m; the volume beyond, faded over the last 20 %), z: wc_filter radius (cells), w: wc_filter_sigma (the range test in noise standard deviations; 0 = none)
-	vec4 wc_f; // x: the screen pass's LOD dither (octaves, wc_lod_dither; 0 = none), y: a lightmap sample's scale into the volume's units (ddgi_lightmap_hits), zw: reserved
+	vec4 wc_f; // x: the screen pass's LOD dither (octaves, wc_lod_dither; 0 = none), y: a lightmap sample's scale into the volume's units (ddgi_lightmap_hits), z: 1 = lightmaps x 1 / baked exposure (camera attributes present), w: reserved
 };
 
 #define WC_FLAG_ON 1u // the cache exists and is updated

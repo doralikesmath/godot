@@ -481,14 +481,44 @@ void main() {
 		ivec2 b = ivec2(floor(f));
 		vec2 w = f - vec2(b);
 		float wsum = 0.0;
+#ifdef GATHER
+		// rt_gather_upsample (the gather's rough_skip slot): geometry-aware upsampling. A traced texel's weight is its
+		// distance from this pixel's tangent plane and the angle between the normals, instead of the depth difference
+		// alone: across a convex corner (a column's edge) the depth is continuous but the other face's light isn't, and
+		// a pixel whose four nearest texels all lie on another surface takes the best match of the 4x4 ring (by depth)
+		// instead of nothing (a dark line along silhouettes). Only the four bilinear texels read depth + normal (cost).
+		bool geo = params.rough_skip != 0u;
+		vec3 pn = geo ? normal_roughness_at(p).xyz : vec3(0.0);
+		float best_w = 0.0;
+		vec3 best = vec3(0.0);
+#endif
 		for (int y = -1; y <= 2; y++) {
 			for (int x = -1; x <= 2; x++) {
-				vec4 s = texelFetch(current_noisy, clamp(b + ivec2(x, y), ivec2(0), params.trace_size - 1), 0);
+				ivec2 t = clamp(b + ivec2(x, y), ivec2(0), params.trace_size - 1);
+				vec4 s = texelFetch(current_noisy, t, 0);
 				if (s.a <= 0.0) {
 					continue;
 				}
 				float dz = abs(s.a - lin_depth);
 				float dw = exp(-dz / (0.02 * lin_depth + 0.01));
+#ifdef GATHER
+				if (geo) {
+					bool inner = x >= 0 && y >= 0 && x <= 1 && y <= 1;
+					if (inner) {
+						// The four bilinear texels only (cost): their full-resolution pixel's tangent-plane distance and normal.
+						ivec2 q = min(t * int(params.trace_div) + trace_jitter(), params.size - 1);
+						vec3 qpos = view_from_depth((vec2(q) + 0.5) / vec2(params.size), texelFetch(source_depth, q, 0).r);
+						float pd = abs(dot(pn, qpos - view_pos));
+						dw = exp(-pd / (0.01 * lin_depth + 0.005)) * pow(max(dot(pn, normal_roughness_at(q).xyz), 0.0), 8.0);
+					}
+					// Fallback candidates: the ring by its depth weight (a silhouette's far side), scaled down so an inner match wins.
+					float cw = inner ? dw : 0.5 * dw;
+					if (cw > best_w) {
+						best_w = cw;
+						best = s.rgb;
+					}
+				}
+#endif
 				if (dw > 0.1) {
 					mn = min(mn, s.rgb);
 					mx = max(mx, s.rgb);
@@ -503,6 +533,11 @@ void main() {
 			}
 		}
 		cur = wsum > 1e-4 ? cur / wsum : vec3(0.0);
+#ifdef GATHER
+		if (geo && wsum < 0.05 && best_w > 0.0) {
+			cur = best; // No support among the four nearest texels: the most similar texel of the 4x4 ring.
+		}
+#endif
 		if (mn.x > mx.x) {
 			mn = cur;
 			mx = cur;

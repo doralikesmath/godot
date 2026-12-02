@@ -1097,7 +1097,11 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 	// bounce light a lightmapped room shows on screen. wc_f.y: a lightmap sample (x 1 / its baked exposure) in the
 	// volume's units, as the scene shader scales both (lightmap x exposure / baked; volume x ddgi_gain [x exposure]).
 	u.wc_f[1] = p_in.exposure * u.local[3] / MAX(u.bias[3], 1e-6f);
-	u.wc_f[2] = u.wc_f[3] = 0.0f;
+	// wc_f.z: 1 = lightmaps follow the camera exposure (camera attributes present: the scene shader shows a lightmap x
+	// exposure / its baked exposure), 0 = no camera attributes: the scene shader shows it as stored (x 1, whatever its
+	// baked exposure), and so must the hits (gi_lightmap).
+	u.wc_f[2] = p_in.lightmap_exposure_normalized ? 1.0f : 0.0f;
+	u.wc_f[3] = 0.0f;
 	if (_p("ddgi_lightmap_hits", 0.0f) > 0.5f && stats.lightmapped > 0) {
 		u.misc[3] |= 32u; // DDGI_FLAG_LIGHTMAP_HITS
 	}
@@ -1487,6 +1491,12 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	// (roughness above rt_refl_max_roughness: walls, ceilings) instead of filtering their empty history; the composite
 	// gives them weight 0 either way.
 	pc.rough_skip = (!p_gather && _p("rt_refl_rough_skip", 0.0f) > 0.5f) ? 1u : 0u;
+	if (p_gather) {
+		// rt_gather_upsample = 1: the gather's temporal pass upsamples the half-resolution trace (or the world cache's
+		// screen pass) with tangent-plane distance and normal weights, and falls back to the best match of the 4x4 ring
+		// (no dark line along depth / normal edges); 0 = depth weights only. Carried in the rough_skip slot.
+		pc.rough_skip = _p("rt_gather_upsample", 0.0f) > 0.5f ? 1u : 0u;
+	}
 	if (p_gather) {
 		// Gather distance: rt_gather_distance m, or by default rt_gather_cells x the probe spacing (beyond that the
 		// volume is the cache). Carried in max_roughness.

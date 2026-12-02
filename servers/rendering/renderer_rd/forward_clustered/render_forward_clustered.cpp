@@ -2516,6 +2516,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		gi_in.cam_transform = p_render_data->scene_data->cam_transform;
 		if (p_render_data->camera_attributes.is_valid()) {
 			gi_in.exposure = RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes);
+			gi_in.lightmap_exposure_normalized = true; // As _setup_lightmaps: exposure_normalization = enf / baked.
 		}
 		if (p_render_data->environment.is_valid()) {
 			const Color ac = environment_get_ambient_light(p_render_data->environment).srgb_to_linear();
