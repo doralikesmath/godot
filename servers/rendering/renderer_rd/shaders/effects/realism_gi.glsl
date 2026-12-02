@@ -1028,6 +1028,14 @@ void main() {
 		uint rng = seed;
 		vec2 rot = vec2(local_rand(rng), local_rand(rng)); // Cranley-Patterson rotation per cell and frame
 		vec3 o = p + n * ddgi.trace.z;
+		if (on_screen && ddgi.wc_f.w > 0.0) {
+			// wc_view_bias: toward the camera, the segment a screen anchor was seen through (free space).
+			vec3 to_cam = ddgi.cam_to_world[3].xyz - p;
+			float dc = length(to_cam);
+			if (dc > 1e-3 && dot(to_cam, n) > 0.0) {
+				o += to_cam * (min(ddgi.wc_f.w * max(dc / ddgi.wc_c.y, 1.0), 0.5 * dc) / dc);
+			}
+		}
 		for (uint r = 0u; r < nrays; r++) {
 			vec2 u = fract(vec2((float(r) + 0.5) / float(nrays), float(r) * 0.61803398875) + rot);
 			float cr = sqrt(u.x);

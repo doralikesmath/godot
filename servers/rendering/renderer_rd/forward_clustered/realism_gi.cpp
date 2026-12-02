@@ -1101,7 +1101,12 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 	// exposure / its baked exposure), 0 = no camera attributes: the scene shader shows it as stored (x 1, whatever its
 	// baked exposure), and so must the hits (gi_lightmap).
 	u.wc_f[2] = p_in.lightmap_exposure_normalized ? 1.0f : 0.0f;
-	u.wc_f[3] = 0.0f;
+	// wc_view_bias (m; 0 = off, q3-engine13): the cosine rays of a cell on screen start this far from its anchor toward
+	// the camera (scaled with the distance / wc_lod_distance, like the cells), on top of the normal offset. A screen
+	// anchor is visible from the camera, so that segment is free space; an anchor on a concave crease (a wall's top
+	// pixel, exactly on the ceiling's plane) otherwise starts rays on the adjacent surface and hits it at t ~ 0 from
+	// behind (two-sided) or slips into the slab: the gallery's two bright ceiling spots.
+	u.wc_f[3] = MAX(_p("wc_view_bias", 0.0f), 0.0f);
 	if (_p("ddgi_lightmap_hits", 0.0f) > 0.5f && stats.lightmapped > 0) {
 		u.misc[3] |= 32u; // DDGI_FLAG_LIGHTMAP_HITS
 	}
