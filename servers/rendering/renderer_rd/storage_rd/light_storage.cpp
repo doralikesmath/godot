@@ -2088,10 +2088,11 @@ void LightStorage::update_reflection_probe_buffer(RenderDataRD *p_render_data, c
 
 		if (p_render_data->camera_attributes.is_valid()) {
 			float exposure = RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes);
-			// Realism fork (probe_exposure_fix): stock never set baked_exposure (always 1), although the capture carries
-			// the scenario's exposure (RendererSceneRenderRD::render_scene now records it).
-			const bool fix = Realism::get_singleton() && Realism::get_singleton()->get_param("probe_exposure_fix", 0.0f) > 0.5f;
-			reflection_ubo.exposure_normalization = exposure / (fix ? probe->baked_exposure : 1.0f);
+			// (q3-engine13) Stock again: the probe divides by the exposure its capture recorded (stock Forward+ records it;
+			// RendererSceneRenderRD::render_scene now does for Mobile too). q3-engine12's probe_exposure_fix (bf92d64)
+			// divided by 1 unless the param was 1: on Forward+ its "off" arm was a double exposure the fork had introduced,
+			// not stock behaviour; the param is ignored now.
+			reflection_ubo.exposure_normalization = exposure / probe->baked_exposure;
 		}
 
 		Color ambient_linear = probe->ambient_color.srgb_to_linear();
