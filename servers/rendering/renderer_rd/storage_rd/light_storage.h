@@ -701,6 +701,9 @@ public:
 	// Realism fork (rt_local_atlasless = 1): give a light of the current light buffers a shadow opacity although it has
 	// no positional atlas slot, so the Forward+ passes shade it with the many-light ratio (its map is never sampled).
 	void realism_set_buffer_shadow_opacity(RSE::LightType p_type, uint32_t p_index, float p_opacity);
+	// probe_rt_sun (q3-engine13): the next update_light_buffers keeps the first shadowed directional light's shadow
+	// opacity in a pass without shadows (a reflection-probe capture whose visibility comes from ray queries).
+	bool realism_force_first_dir_shadow = false;
 
 	_FORCE_INLINE_ uint32_t light_instance_get_cull_mask(RID p_light_instance) {
 		LightInstance *li = light_instance_owner.get_or_null(p_light_instance);

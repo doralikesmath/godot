@@ -1720,7 +1720,9 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 
 	uint32_t directional_light_count = 0;
 	uint32_t positional_light_count = 0;
+	light_storage->realism_force_first_dir_shadow = p_render_data->reflection_probe.is_valid() && realism_probe_rt_sun; // probe_rt_sun
 	light_storage->update_light_buffers(p_render_data, *p_render_data->lights, p_render_data->scene_data->cam_transform, p_render_data->shadow_atlas, using_shadows, directional_light_count, positional_light_count, p_render_data->directional_light_soft_shadows);
+	light_storage->realism_force_first_dir_shadow = false;
 	texture_storage->update_decal_buffer(*p_render_data->decals, p_render_data->scene_data->cam_transform);
 
 	p_render_data->directional_light_count = directional_light_count;
@@ -2010,6 +2012,12 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		realism_skip_dir_shadow_map = false; // Volumetric fog without RT sun visibility (rt_fog_shadows 0) reads the map.
 	}
 	realism_gi_ready = realism_rt_gi && is_reflection_probe && realism_gi->is_ready(); // Probes sample, the main view updates.
+	// probe_rt_sun (q3-engine13): a reflection-probe capture gets the sun's visibility by fragment ray queries against
+	// the scene TLAS (the main view's RT mask doesn't exist for its cameras). Stock captures shadow the sun only when
+	// the probe's enable_shadows is on (off by default: the sun then lights every surface facing it, through walls),
+	// and with the RT sun the main view no longer draws the map that captures would need anyway.
+	realism_probe_rt_sun = is_reflection_probe && realism_scene_rq && realism_rt != nullptr && realism_rt->is_supported() && realism_rt->get_tlas().is_valid() &&
+			Realism::get_singleton() && Realism::get_singleton()->is_feature_enabled(Realism::FEATURE_RT_SHADOWS) && Realism::get_singleton()->get_param("probe_rt_sun", 0.0f) > 0.5f;
 
 	static const int texture_multisamples[RSE::VIEWPORT_MSAA_MAX] = { 1, 2, 4, 8 };
 
@@ -2652,8 +2660,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	_update_render_base_uniform_set();
 
 	p_render_data->scene_data->realism_flags = (realism_rt_mask.is_valid() ? RenderSceneDataRD::REALISM_FLAG_RT_SHADOW : 0) | (realism_gi_ready ? RenderSceneDataRD::REALISM_FLAG_DDGI : 0) | (realism_rt_reflection.is_valid() ? RenderSceneDataRD::REALISM_FLAG_RT_REFLECTIONS : 0) | (realism_rt_ao.is_valid() ? RenderSceneDataRD::REALISM_FLAG_RT_AO : 0) | (realism_rt_gather.is_valid() ? RenderSceneDataRD::REALISM_FLAG_RT_GATHER : 0);
-	if (realism_dir_shadow_skipped && !realism_rt_mask.is_valid()) {
-		p_render_data->scene_data->realism_flags |= RenderSceneDataRD::REALISM_FLAG_RT_ALPHA_SHADOW; // No mask this frame: ray query.
+	if ((realism_dir_shadow_skipped && !realism_rt_mask.is_valid()) || realism_probe_rt_sun) {
+		p_render_data->scene_data->realism_flags |= RenderSceneDataRD::REALISM_FLAG_RT_ALPHA_SHADOW; // No mask this frame (or a probe capture): ray query.
 	}
 	// rt_local_shadows (plan #20): omni / spot / area lights shadowed by fragment ray queries (opaque + transparent).
 	const bool realism_local_rq = realism_scene_rq && !is_reflection_probe && realism_rt != nullptr && realism_rt->get_tlas().is_valid() &&
@@ -2901,7 +2909,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	// rt_alpha_rq = 0 / ddgi_transparent = 0 switch the transparent pass's sun ray query / DDGI sampling off (diagnostics).
 	const bool realism_alpha_rq = realism_params == nullptr || realism_params->get_param("rt_alpha_rq", 1.0f) > 0.5f;
 	const bool realism_ddgi_transparent = realism_params == nullptr || realism_params->get_param("ddgi_transparent", 1.0f) > 0.5f;
-	p_render_data->scene_data->realism_flags = (realism_dir_shadow_skipped && realism_alpha_rq ? RenderSceneDataRD::REALISM_FLAG_RT_ALPHA_SHADOW : 0) |
+	p_render_data->scene_data->realism_flags = (((realism_dir_shadow_skipped && realism_alpha_rq) || realism_probe_rt_sun) ? RenderSceneDataRD::REALISM_FLAG_RT_ALPHA_SHADOW : 0) |
 			(realism_gi_ready && realism_ddgi_transparent ? RenderSceneDataRD::REALISM_FLAG_DDGI : 0) |
 			(realism_glass_refl ? RenderSceneDataRD::REALISM_FLAG_RT_GLASS_REFLECTIONS : 0) |
 			(realism_local_rq ? RenderSceneDataRD::REALISM_FLAG_RT_LOCAL_SHADOWS : 0) |

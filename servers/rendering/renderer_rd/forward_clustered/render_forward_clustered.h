@@ -836,6 +836,7 @@ protected:
 	bool realism_scene_rq = false;
 	bool realism_skip_dir_shadow_map = false; // Asked for this frame (set before _pre_opaque_render).
 	bool realism_dir_shadow_skipped = false; // Done this frame.
+	bool realism_probe_rt_sun = false; // probe_rt_sun: this reflection-probe pass ray-queries the sun's visibility.
 	RID realism_dummy_vb;
 	RID realism_dummy_blas;
 	RID realism_dummy_tlas;

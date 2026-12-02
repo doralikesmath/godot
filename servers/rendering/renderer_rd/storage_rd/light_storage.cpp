@@ -722,6 +722,7 @@ void LightStorage::set_max_lights(const uint32_t p_max_lights) {
 }
 
 void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const PagedArray<RID> &p_lights, const Transform3D &p_camera_transform, RID p_shadow_atlas, bool p_using_shadows, uint32_t &r_directional_light_count, uint32_t &r_positional_light_count, bool &r_directional_light_soft_shadows) {
+	bool realism_forced_dir = false; // probe_rt_sun (see realism_force_first_dir_shadow)
 	ForwardIDStorage *forward_id_storage = ForwardIDStorage::get_singleton();
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 
@@ -788,9 +789,12 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 
 				light_data.size = 1.0 - Math::cos(Math::deg_to_rad(size)); //angle to cosine offset
 
-				light_data.shadow_opacity = (p_using_shadows && light->shadow)
+				light_data.shadow_opacity = ((p_using_shadows || (realism_force_first_dir_shadow && !realism_forced_dir)) && light->shadow)
 						? light->param[RSE::LIGHT_PARAM_SHADOW_OPACITY]
 						: 0.0;
+				if (light->shadow && light_data.shadow_opacity > 0.001f) {
+					realism_forced_dir = true; // probe_rt_sun: only the first shadowed directional light (the ray-traced one)
+				}
 
 				float angular_diameter = light->param[RSE::LIGHT_PARAM_SIZE];
 				if (angular_diameter > 0.0) {
