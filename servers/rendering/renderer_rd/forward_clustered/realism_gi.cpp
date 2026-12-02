@@ -1493,9 +1493,11 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	pc.rough_skip = (!p_gather && _p("rt_refl_rough_skip", 0.0f) > 0.5f) ? 1u : 0u;
 	if (p_gather) {
 		// rt_gather_upsample = 1: the gather's temporal pass upsamples the half-resolution trace (or the world cache's
-		// screen pass) with tangent-plane distance and normal weights, and falls back to the best match of the 4x4 ring
-		// (no dark line along depth / normal edges); 0 = depth weights only. Carried in the rough_skip slot.
-		pc.rough_skip = _p("rt_gather_upsample", 0.0f) > 0.5f ? 1u : 0u;
+		// screen pass) with tangent-plane distance weights (positions from the trace's stored depth), plus normal weights
+		// for texels off the plane by more than rt_gather_planar_tol x the weight scale (bits 4-11, x 100), and falls back
+		// to the ring texel nearest in depth (no dark line along depth / normal edges); 0 = depth weights only. Carried in
+		// the rough_skip slot.
+		pc.rough_skip = (_p("rt_gather_upsample", 0.0f) > 0.5f ? 1u : 0u) | (uint32_t(CLAMP(int(_p("rt_gather_planar_tol", 0.2f) * 100.0f + 0.5f), 0, 255)) << 4);
 	}
 	if (p_gather) {
 		// Gather distance: rt_gather_distance m, or by default rt_gather_cells x the probe spacing (beyond that the

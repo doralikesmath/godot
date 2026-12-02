@@ -1474,6 +1474,16 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
 		render_data.reflection_atlas = p_reflection_atlas;
 		render_data.reflection_probe = p_reflection_probe;
 		render_data.reflection_probe_pass = p_reflection_probe_pass;
+		if (p_reflection_probe.is_valid()) {
+			// Realism fork (probe_exposure_fix, a stock bug): a probe capture renders with the scenario's camera
+			// attributes, so its lights, emission and sky carry that exposure normalization, but the probe's
+			// baked_exposure stayed 1 and the main pass multiplies the probe by its own exposure / baked_exposure: the
+			// reflection was exposed twice (x the capture-time exposure; e.g. glossy dark leather 4x too bright at EV +2).
+			// Record the capture's exposure as the probe's baked exposure, as skies and lightmaps do (always recorded; the
+			// main pass divides by it only with probe_exposure_fix, so the switch applies at once, without a re-capture).
+			float e = p_camera_attributes.is_valid() ? RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_camera_attributes) : 1.0f;
+			RendererRD::LightStorage::get_singleton()->reflection_probe_set_baked_exposure(RendererRD::LightStorage::get_singleton()->reflection_probe_instance_get_probe(p_reflection_probe), MAX(e, 1e-6f));
+		}
 
 		render_data.render_shadows = p_render_shadows;
 		render_data.render_shadow_count = p_render_shadow_count;

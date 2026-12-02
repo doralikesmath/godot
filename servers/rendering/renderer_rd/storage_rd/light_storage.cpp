@@ -2088,7 +2088,10 @@ void LightStorage::update_reflection_probe_buffer(RenderDataRD *p_render_data, c
 
 		if (p_render_data->camera_attributes.is_valid()) {
 			float exposure = RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes);
-			reflection_ubo.exposure_normalization = exposure / probe->baked_exposure;
+			// Realism fork (probe_exposure_fix): stock never set baked_exposure (always 1), although the capture carries
+			// the scenario's exposure (RendererSceneRenderRD::render_scene now records it).
+			const bool fix = Realism::get_singleton() && Realism::get_singleton()->get_param("probe_exposure_fix", 0.0f) > 0.5f;
+			reflection_ubo.exposure_normalization = exposure / (fix ? probe->baked_exposure : 1.0f);
 		}
 
 		Color ambient_linear = probe->ambient_color.srgb_to_linear();
