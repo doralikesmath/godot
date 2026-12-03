@@ -1615,6 +1615,35 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 			if (single) {
 				p_render_data->directional_shadows.clear();
 				realism_dir_shadow_skipped = true;
+			} else if (Realism::get_singleton()->get_param("rt_shadow_map_multi", 1.0f) > 0.5f) {
+				// q3-engine14 (rt_shadow_map_multi, default 1): several shadowed directional lights (e.g. a scene's sun
+				// lamp plus RealismSkySun's light for the sun painted into its sky). The ray-traced one is the first
+				// shadowed directional light in the light buffer's order (the scene shader, the RT shadow pass and the
+				// fog all pick it so): only its splits are dropped, the others keep their maps. 0: the old rule (every
+				// map rendered, the RT light's unused by opaque surfaces).
+				RID rt_light;
+				for (uint32_t i = 0; p_render_data->lights != nullptr && i < (uint32_t)p_render_data->lights->size() && rt_light.is_null(); i++) {
+					const RID li = (*p_render_data->lights)[i];
+					const RID base = light_storage->owns_light_instance(li) ? light_storage->light_instance_get_base_light(li) : RID();
+					if (base.is_valid() && light_storage->light_get_type(base) == RSE::LIGHT_DIRECTIONAL &&
+							light_storage->light_directional_get_sky_mode(base) != RSE::LIGHT_DIRECTIONAL_SKY_MODE_SKY_ONLY) {
+						if (light_storage->light_has_shadow(base) && light_storage->light_get_param(base, RSE::LIGHT_PARAM_SHADOW_OPACITY) > 0.001f) {
+							rt_light = li;
+						}
+					}
+				}
+				if (rt_light.is_valid()) {
+					LocalVector<int> kept;
+					for (uint32_t i = 0; i < p_render_data->directional_shadows.size(); i++) {
+						if (p_render_data->render_shadows[p_render_data->directional_shadows[i]].light != rt_light) {
+							kept.push_back(p_render_data->directional_shadows[i]);
+						}
+					}
+					if (kept.size() < p_render_data->directional_shadows.size()) {
+						p_render_data->directional_shadows = kept;
+						realism_dir_shadow_skipped = true;
+					}
+				}
 			}
 		}
 		if (Realism *rs = Realism::get_singleton()) {
