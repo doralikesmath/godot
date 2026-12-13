@@ -12,6 +12,18 @@
 #define SCENE_DATA_FLAGS_USE_UV2_MATERIAL (1 << 6)
 #define SCENE_DATA_FLAGS_USE_PANCAKE_SHADOWS (1 << 7)
 #define SCENE_DATA_FLAGS_IN_SHADOW_PASS (1 << 8)
+// Realism fork flags: bits 9-19 (after upstream's flags); keep in step with RenderSceneDataRD::REALISM_FLAG_*.
+#define SCENE_DATA_FLAGS_REALISM_RT_SHADOW (1 << 9) // Realism fork
+#define SCENE_DATA_FLAGS_REALISM_DDGI (1 << 10) // Realism fork: rt_gi probe volume
+#define SCENE_DATA_FLAGS_REALISM_RT_ALPHA_SHADOW (1 << 11) // Realism fork: ray-queried sun visibility (non-opaque passes)
+#define SCENE_DATA_FLAGS_REALISM_RT_REFLECTIONS (1 << 12) // Realism fork: ray-traced reflections replace probe/SSR specular
+#define SCENE_DATA_FLAGS_REALISM_RT_AO (1 << 13) // Realism fork: short-range ray-traced AO
+#define SCENE_DATA_FLAGS_REALISM_RT_GLASS_REFLECTIONS (1 << 14) // Realism fork: transparent surfaces ray-query their reflection
+#define SCENE_DATA_FLAGS_REALISM_ENGINE_FIXES (1 << 15) // Realism fork: stock shader bug fixes (engine_fixes param)
+#define SCENE_DATA_FLAGS_REALISM_RT_LOCAL_SHADOWS (1 << 17) // Realism fork: omni / spot / area shadows by ray query (rt_local_shadows)
+#define SCENE_DATA_FLAGS_REALISM_RT_GATHER (1 << 16) // Realism fork: RT final gather replaces the DDGI ambient (ddgi_gather)
+#define SCENE_DATA_FLAGS_REALISM_RT_LOCAL_STOCH (1 << 18) // Realism fork: shadowed local lights x the many-light ratio mask (rt_local_stochastic, opaque pass)
+#define SCENE_DATA_FLAGS_REALISM_RT_LOCAL_STOCH_ALPHA (1 << 19) // Realism fork: rt_local_stochastic in other passes: shadowed local lights unshadowed (their maps aren't drawn)
 
 struct SceneData {
 	mat4 projection_matrix;

@@ -4,6 +4,7 @@ from misc.utility.scons_hints import *
 Import("env")
 
 env.add_source_files(env.servers_sources, "instance_uniforms.cpp")
+env.add_source_files(env.servers_sources, "realism.cpp")  # Realism fork
 env.add_source_files(env.servers_sources, "renderer_canvas_cull.cpp")
 env.add_source_files(env.servers_sources, "renderer_canvas_render.cpp")
 env.add_source_files(env.servers_sources, "renderer_compositor.cpp")

@@ -130,6 +130,12 @@ private:
 
 		ForwardID forward_id = -1;
 
+		// Realism fork (rt_local_light_cull): this instance's index in the omni / spot / area buffer of the
+		// update_light_buffers() call numbered realism_buffer_serial.
+		uint32_t realism_buffer_index = 0;
+		uint64_t realism_buffer_serial = 0;
+		bool realism_buffer_shadowed = false; // Its LightData got a shadow (an atlas slot) in that call.
+
 		LightInstance() {}
 	};
 
@@ -155,7 +161,7 @@ private:
 		float specular_amount;
 		float shadow_opacity;
 
-		float pad[2];
+		uint32_t realism_ies[2]; // Realism fork (ies_profiles): IES record (Realism::ies_encode_record); 0 = none
 		float atlas_rect[4]; // in omni, used for atlas uv, in spot, used for projector uv
 		float shadow_matrix[16];
 		float shadow_bias;
@@ -186,6 +192,7 @@ private:
 	LightData *spot_lights = nullptr;
 	LightData *area_lights = nullptr;
 	LightInstanceDepthSort *omni_light_sort = nullptr;
+	uint64_t realism_light_buffer_serial = 0; // Realism fork: update_light_buffers() calls so far.
 	LightInstanceDepthSort *spot_light_sort = nullptr;
 	LightInstanceDepthSort *area_light_sort = nullptr;
 	RID omni_light_buffer;
@@ -295,6 +302,7 @@ private:
 
 		bool dirty = true;
 		bool rendering = false;
+		bool ready = false; // Realism fork (probe_atlas_fix): its atlas slot holds a complete render of this probe.
 		int processing_layer = 1;
 
 		uint64_t last_pass = 0;
@@ -681,6 +689,27 @@ public:
 		li->cull_mask = p_cull_mask;
 	}
 
+	// Realism fork (rt_local_light_cull): the light instance's index in the light buffer of its type (omni, spot or
+	// area) written by the latest update_light_buffers() call; false if that call left it out.
+	// r_shadowed: whether its LightData has a shadow (a positional atlas slot) this frame.
+	bool light_instance_get_realism_buffer_index(RID p_light_instance, uint32_t &r_index, bool *r_shadowed = nullptr) {
+		const LightInstance *li = light_instance_owner.get_or_null(p_light_instance);
+		if (li == nullptr || li->realism_buffer_serial != realism_light_buffer_serial || realism_light_buffer_serial == 0) {
+			return false;
+		}
+		r_index = li->realism_buffer_index;
+		if (r_shadowed) {
+			*r_shadowed = li->realism_buffer_shadowed;
+		}
+		return true;
+	}
+	// Realism fork (rt_local_atlasless = 1): give a light of the current light buffers a shadow opacity although it has
+	// no positional atlas slot, so the Forward+ passes shade it with the many-light ratio (its map is never sampled).
+	void realism_set_buffer_shadow_opacity(RSE::LightType p_type, uint32_t p_index, float p_opacity);
+	// probe_rt_sun (q3-engine13): the next update_light_buffers keeps the first shadowed directional light's shadow
+	// opacity in a pass without shadows (a reflection-probe capture whose visibility comes from ray queries).
+	bool realism_force_first_dir_shadow = false;
+
 	_FORCE_INLINE_ uint32_t light_instance_get_cull_mask(RID p_light_instance) {
 		LightInstance *li = light_instance_owner.get_or_null(p_light_instance);
 		return li->cull_mask;
@@ -1009,6 +1038,7 @@ public:
 	void free_reflection_data();
 	void set_max_reflection_probes(const uint32_t p_max_reflection_probes);
 	RID get_reflection_probe_buffer() { return reflection_buffer; }
+	bool _realism_probe_atlas_fix() const;
 	void update_reflection_probe_buffer(RenderDataRD *p_render_data, const PagedArray<RID> &p_reflections, const Transform3D &p_camera_inverse_transform, RID p_environment);
 	static RD::DataFormat get_reflection_probe_color_format();
 	static uint32_t get_reflection_probe_color_usage_bits(bool p_storage);

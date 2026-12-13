@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "render_scene_data_rd.h"
+#include "servers/rendering/realism.h"
 
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
@@ -155,6 +156,10 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 	ubo.opaque_prepass_threshold = opaque_prepass_threshold;
 	ubo.flags |= material_uv2_mode ? SCENE_DATA_FLAGS_USE_UV2_MATERIAL : 0;
 	ubo.flags |= shadow_pass ? SCENE_DATA_FLAGS_IN_SHADOW_PASS : 0;
+	ubo.flags |= realism_flags; // Realism fork: per-pass bits (RT shadow mask) and the RT light index.
+	if (Realism::get_singleton() && Realism::get_singleton()->get_param("engine_fixes", 0.0f) > 0.5f) {
+		ubo.flags |= REALISM_FLAG_ENGINE_FIXES; // every pass
+	}
 
 	if (p_debug_mode == RSE::VIEWPORT_DEBUG_DRAW_UNSHADED) {
 		ubo.flags |= SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT;

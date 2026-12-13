@@ -569,6 +569,9 @@ public:
 	void _begin() override;
 	void _commit() override;
 	void _end() override;
+	void encode_acceleration_structure_build(MTL::AccelerationStructure *p_as, MTL::AccelerationStructureDescriptor *p_desc, MTL::Buffer *p_scratch, Span<MTL::Resource *const> p_read_resources) override; // Realism fork.
+	void encode_acceleration_structure_refit(MTL::AccelerationStructure *p_as, MTL::AccelerationStructureDescriptor *p_desc, MTL::Buffer *p_scratch, Span<MTL::Resource *const> p_read_resources) override; // Realism fork (Q3 #15).
+	void encode_timestamp(MTL::CounterSampleBuffer *p_buffer, uint32_t p_index, MTL::Buffer *p_scratch, MTL::Event *p_event, uint64_t p_event_value) override; // Realism fork.
 
 	void bind_pipeline(RDD::PipelineID p_pipeline) override;
 
@@ -642,6 +645,10 @@ public:
 
 	void begin_label(const char *p_label_name, const Color &p_color) override;
 	void end_label() override;
+	// Realism fork: the open RenderingDevice labels (RD emits them with MTL_CAPTURE_ENABLED=1 or GODOT_MTL_CB_ERRORS=1);
+	// with GODOT_MTL_CB_ERRORS=1 each new encoder is labelled with them, so command-buffer error reports name the pass.
+	LocalVector<CharString> realism_labels;
+	void realism_label_encoder(MTL::CommandEncoder *p_encoder);
 
 	MDCommandBuffer(MTL::CommandQueue *p_queue, ::RenderingDeviceDriverMetal *p_device_driver, MDLevelFences *p_level_fences = nullptr);
 	MDCommandBuffer() = default;

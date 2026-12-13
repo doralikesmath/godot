@@ -1,0 +1,369 @@
+/**************************************************************************/
+/*  realism_gi.h                                                          */
+/**************************************************************************/
+/*  Realism POC fork: ray-traced dynamic diffuse GI (DDGI probe volume)   */
+/*  for Forward+ on ray queries.                                          */
+/**************************************************************************/
+
+#pragma once
+
+#include "realism_rt.h"
+#include "servers/rendering/renderer_rd/shaders/effects/realism_gi.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/effects/realism_rt_ao.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/effects/realism_rt_reflections.glsl.gen.h"
+#include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
+
+#define RB_SCOPE_REALISM_RTR SNAME("realism_rtr")
+#define RB_SCOPE_REALISM_RTG SNAME("realism_rtg")
+#define RB_SCOPE_REALISM_RTAO SNAME("realism_rtao")
+
+namespace RendererRD {
+
+// A DDGI irradiance volume (Majercik et al. 2019/2021) traced through RealismRT's TLAS. Probes on a
+// regular grid shoot rays every frame; hits are shaded with an albedo estimate, the sun (RT shadow
+// ray), the sky and last frame's volume (multi-bounce). The Forward+ scene shader samples the volume
+// as ambient light for every instance without a lightmap (feature rt_gi).
+class RealismGI {
+public:
+	struct ParamsUBO { // std140; mirrors DDGIParamsData (realism_ddgi_data_inc.glsl).
+		float grid_origin[4];
+		float grid_spacing[4];
+		int32_t grid_counts[4];
+		int32_t atlas[4];
+		float atlas_inv_size[4];
+		float bias[4];
+		float ray_rotation[16];
+		float cam_to_world[16];
+		float sky_xform[16];
+		float sky[4];
+		float trace[4];
+		float relocate[4];
+		uint32_t misc[4];
+		float ambient[4];
+		float local[4];
+		float extra[4]; // x: ddgi_change_noise, y: emission scale of GI hits (ddgi_emissive; 0 = off), zw: reserved
+		uint32_t wc_a[4]; // world cache: flags, slots, frame, eviction age
+		uint32_t wc_b[4]; // rays per visible cell, visible frames, round-robin divisor, GI record count
+		float wc_c[4]; // cell size, LOD distance, min blend weight, event blend weight
+		uint32_t wc_d[4]; // max visible updates, max other updates, screen min samples, LOD biases / rays / divisor
+		float wc_e[4]; // x: luminance clamp of cell ray samples (volume units), y: screen range, z: filter radius, w: filter sigma
+		float wc_f[4]; // x: the screen pass's LOD dither (octaves), yzw: reserved
+	};
+
+	// ddgi_local_lights: one omni / spot / area light for the probe-ray hit shading. std430, 96 bytes; mirrors
+	// GILocalLight in realism_gi.glsl. World space, the clustered renderer's energy units.
+	struct LocalLight {
+		float position[3];
+		float inv_range;
+		float color[3]; // linear colour x energy x indirect energy (area lights: x area unless normalised)
+		float attenuation;
+		float direction[3]; // emission axis (-Z)
+		float cos_spot; // spot cone cosine; -2 for omni / area
+		float area_a[3]; // area: the width vector (m)
+		float spot_exp; // 1 / spot attenuation
+		float area_b[3]; // area: the height vector (m)
+		uint32_t flags; // bits 0-1: type (0 omni, 1 spot, 2 area); bit 2: casts shadows
+		float size; // omni / spot: light_size (radius of the shadow-ray target)
+		float shadow_opacity;
+		uint32_t ies[2]; // ies_profiles: IES record in world space (Realism::ies_encode_record); 0 = none
+	};
+	static_assert(sizeof(LocalLight) == 96);
+
+	struct FrameInputs {
+		RID radiance_texture; // Sky radiance octmap (2D, or 2D array with texture-array reflections).
+		float radiance_border_size = 0.0;
+		bool radiance_valid = false;
+		Basis sky_orientation;
+		float ibl_exposure = 1.0; // As the scene shader's IBL_exposure_normalization.
+		float exposure = 1.0; // The camera's exposure normalization (light energies in the light buffers carry it).
+		bool lightmap_exposure_normalized = false; // Camera attributes present: lightmaps are shown x exposure / baked exposure.
+		uint32_t directional_light_count = 0;
+		Transform3D cam_transform; // The directional light buffer is in this camera's view space.
+		Color ambient_color; // Linear ambient colour x energy: the miss radiance when there is no sky.
+		const LocalLight *local_lights = nullptr; // ddgi_local_lights: every local light of the scenario
+		uint32_t local_light_count = 0;
+		uint64_t light_hash = 0; // ddgi_adapt_frames: the directional lights (direction, colour x energy), quantised
+	};
+
+	struct Stats {
+		uint32_t probes = 0;
+		uint32_t probes_updated = 0;
+		uint32_t probes_near = 0; // Updated this frame for being within ddgi_near_radius of the camera.
+		uint32_t rays = 0;
+		uint32_t records = 0;
+		uint32_t triangles = 0;
+		uint32_t geometries = 0;
+		uint32_t readbacks = 0; // Surfaces read back this frame (triangle normals).
+		uint32_t lightmapped = 0; // ddgi_lightmap_hits: TLAS instances whose hits read their lightmap
+		uint32_t pending = 0; // TLAS instances still waiting for their normals.
+		uint32_t materials = 0;
+		uint32_t materials_unknown = 0; // No recognised albedo source (0.5 grey).
+		bool adapting = false; // ddgi_adapt_frames: blending with the event hysteresis this frame
+		uint32_t textures = 0;
+		float normal_agree = -1.0; // Geometric vs vertex normals, first surfaces (winding check).
+		uint64_t update_usec = 0;
+	};
+
+private:
+	enum Mode {
+		MODE_TRACE,
+		MODE_BLEND_IRRADIANCE,
+		MODE_BLEND_DISTANCE,
+		MODE_RELOCATE,
+		MODE_WC_SCAN, // world radiance cache (wc_*): eviction + the cells to relight
+		MODE_WC_ARGS,
+		MODE_WC_UPDATE,
+		MODE_WC_FILTER, // wc_filter: cell-space denoising of the cells on screen
+		MODE_MAX
+	};
+
+	struct PushConstant {
+		uint32_t probe_phase;
+		uint32_t probe_div;
+		uint32_t probe_slots;
+		uint32_t frame;
+		uint32_t ray_offset;
+		uint32_t local_count; // ddgi_local_lights: lights in the local light buffer (0 = off)
+		uint32_t local_mode; // bits 0-3: 1 unshadowed, 2 shadow rays (light picked by its unshadowed contribution); bits 4-7: rays per hit
+		uint32_t pad;
+	};
+
+
+	struct GIRecord { // std430, 64 bytes; mirrors realism_gi.glsl.
+		float albedo[3] = { 0.5f, 0.5f, 0.5f };
+		uint32_t tri_offset = 0xFFFFFFFF;
+		float nx[3] = { 1, 0, 0 };
+		uint32_t flags = 0;
+		float ny[3] = { 0, 1, 0 };
+		uint32_t emission_rg = 0; // ddgi_emissive: the surface's emitted radiance (packHalf2x16 r, g; then b, 0)
+		float nz[3] = { 0, 0, 1 };
+		uint32_t emission_b = 0;
+	};
+	// ddgi_lightmap_hits: one per TLAS instance (std430, 32 bytes; mirrors LMRecord in realism_gi.glsl).
+	struct LMRecord {
+		uint32_t tri_offset = 0xFFFFFFFF; // first triangle's UV2 triplet in lm_tris; 0xFFFFFFFF = no lightmap
+		uint32_t tex = 0; // bits 0-7: lightmap texture index, 8-30: slice, 31: spherical harmonics (4 layers per slice)
+		float inv_baked = 1.0f; // 1 / the lightmap's baked exposure normalization
+		uint32_t pad = 0;
+		float uv_scale[4] = { 0, 0, 1, 1 }; // xy: offset, zw: scale of UV2 into the atlas (as the scene shader)
+	};
+	static constexpr uint32_t MAX_LIGHTMAP_TEXTURES = 8;
+	struct LMGeometry {
+		uint32_t offset = 0xFFFFFFFF; // first triangle in lm_tris (3 uints each: the vertices' UV2, unorm16x2)
+		bool valid = false;
+	};
+	static constexpr uint32_t RECORD_FLAG_TWO_SIDED = 1;
+	static constexpr uint32_t NO_NORMALS = 0xFFFFFFFF;
+	static constexpr int IRRADIANCE_INTERIOR = 6;
+	static constexpr int DISTANCE_INTERIOR = 14;
+	static constexpr int MAX_RAYS = 256;
+
+	struct GeometryNormals {
+		uint32_t offset = NO_NORMALS;
+		uint32_t count = 0;
+	};
+	struct MaterialInfo {
+		Color albedo;
+		Color emission = Color(0, 0, 0); // ddgi_emissive: emitted radiance (linear, before exposure; black = none)
+		bool two_sided = false;
+		bool known = false;
+	};
+
+	RealismGiShaderRD shader;
+	RID shader_version;
+	RID pipelines[MODE_MAX];
+	bool initialized = false;
+	bool supported = false;
+	bool octmap_array = false;
+
+	RID params_ubo;
+	RID records_buffer;
+	uint32_t records_capacity = 0;
+	// ddgi_lightmap_hits: per-record lightmap data, the lightmapped geometries' per-triangle UV2 and the lightmap textures.
+	LocalVector<LMRecord> lm_records;
+	LocalVector<uint32_t> lm_tris;
+	HashMap<uint64_t, LMGeometry> lm_geometry;
+	LocalVector<RID> lm_textures; // light-storage lightmap RIDs, in texture-index order
+	RID lm_records_buffer;
+	uint32_t lm_records_capacity = 0;
+	RID lm_tris_buffer;
+	uint32_t lm_tris_capacity = 0;
+	bool lm_tris_dirty = false;
+	uint64_t lm_hash = 0; // the instances' lightmaps (and the switch) at the last records build
+	bool _build_lm_geometry(const RealismRT::TLASSource &p_src, const RendererSceneRender::RealismRTInstance &p_inst, LMGeometry &r_geometry);
+	RID normals_buffer;
+	uint32_t normals_capacity = 0;
+	RID irradiance_atlas;
+	RID distance_atlas;
+	RID probe_data;
+	RID ray_data;
+	RID probe_list_buffer; // uint per updated probe (capacity: total probes)
+	RID local_lights_buffer; // LocalLight per scenario light (ddgi_local_lights)
+	uint32_t local_lights_capacity = 0;
+	// World radiance cache (wc_*; realism_wc_inc.glsl): a hash grid of surface cells shared by the probe trace, the RT
+	// reflections and the screen pass. Stand-in buffers of one bucket while it is off (the shaders always bind them).
+	RID wc_keys; // uint per slot: 0 = empty, else the cell's fingerprint
+	static constexpr uint32_t WC_CELL_BYTES = 80; // WCCell (realism_wc_inc.glsl)
+	RID wc_cells; // WC_CELL_BYTES per slot
+	RID wc_list; // the cells to relight this frame (visible ones first)
+	RID wc_count; // counters + MODE_WC_UPDATE's indirect dispatch (8 uints)
+	uint32_t wc_capacity = 0; // slots
+	uint32_t wc_list_capacity = 0;
+	uint32_t wc_list_visible = 0; // list entries reserved for cells on screen
+	uint32_t wc_frame = 1000; // the cache's frame counter (cells' last-touched stamps)
+	bool wc_active = false; // the real buffers are bound (wc_enable)
+	RID wc_screen_pipeline; // the reflection shader's WC_SCREEN trace (wc_screen)
+	void _wc_buffers(uint32_t p_capacity, uint32_t p_visible, uint32_t p_other);
+	LocalVector<uint32_t> probe_list;
+
+	// Grid.
+	Vector3 grid_origin;
+	Vector3 grid_spacing;
+	Vector3i grid_counts;
+	int probes_per_row = 64;
+	int rays = 128;
+	int fixed_rays = 32;
+	uint32_t total_probes = 0;
+	uint64_t grid_hash = 0;
+	AABB scene_bounds;
+	uint64_t bounds_tlas_hash = 0;
+	uint64_t frames_since_reset = 0;
+	uint64_t frame = 0;
+	uint64_t lighting_hash = 0; // ddgi_adapt_frames: lights, sky and RT scene topology of the last frame
+	uint32_t adapt_left = 0; // ddgi_adapt_frames: frames of fast adaptation left after a lighting / scene change
+	bool ready = false;
+
+	HashMap<uint64_t, GeometryNormals> geometry_normals;
+	LocalVector<uint32_t> tri_normals;
+	bool normals_dirty = false;
+	int normal_checks = 0;
+	uint64_t normal_agree_count = 0;
+	uint64_t normal_check_count = 0;
+	HashMap<RID, MaterialInfo> material_info;
+	HashMap<RID, Color> texture_mean;
+	LocalVector<GIRecord> records;
+	uint64_t records_hash = 0;
+	bool records_pending = true;
+	Stats stats;
+
+	// RT reflections (rt_reflections): screen-space traced rays with hit lighting from the GI records,
+	// the sun (RT shadow ray) and the DDGI volume when rt_gi runs.
+	enum ReflMode {
+		REFL_TRACE,
+		REFL_TEMPORAL,
+		REFL_DENOISE,
+		REFL_MAX
+	};
+	struct ReflPushConstant {
+		int32_t size[2];
+		int32_t trace_size[2];
+		uint32_t frame_index;
+		uint32_t trace_div;
+		float max_roughness;
+		float temporal_alpha;
+		int32_t step_size;
+		float denoise_scale;
+		uint32_t last_step;
+		uint32_t rough_skip; // rt_refl_rough_skip
+	};
+	struct ReflFrameUBO {
+		float inv_projection[16];
+		float cam_to_world[16];
+		float prev_world_to_clip[16];
+		float sky_xform[16];
+		float sky[4];
+		float misc[4];
+		float ambient[4];
+	};
+	RealismRtReflectionsShaderRD refl_shader;
+	RID refl_version;
+	RID refl_pipelines[REFL_MAX];
+	RID refl_frame_ubo;
+	bool refl_initialized = false;
+	bool refl_supported = false;
+	uint64_t refl_frame = 0;
+	// Final gather (ddgi_gather): the reflection shader's GATHER variants (shader modes REFL_MAX + mode).
+	RID gather_pipelines[REFL_MAX];
+	RID gather_frame_ubo;
+	bool gather_supported = false;
+	uint64_t gather_frame = 0;
+	uint32_t gpu_error_epoch_seen = 0; // Realism::gpu_error_epoch when the volume was last (re)created.
+
+	// Short-range RT AO (rt_ao).
+	struct AOPushConstant {
+		int32_t size[2];
+		int32_t trace_size[2];
+		uint32_t frame_index;
+		uint32_t spp;
+		float radius;
+		float temporal_alpha;
+		int32_t step_size;
+		float normal_bias;
+		float power;
+		uint32_t last_step;
+		uint32_t trace_div; // 2 = half-resolution trace (rt_ao_trace_scale <= 0.75).
+		uint32_t pad[3];
+	};
+	static_assert(sizeof(AOPushConstant) == 64);
+	struct AOFrameUBO {
+		float inv_projection[16];
+		float cam_to_world[16];
+		float prev_world_to_clip[16];
+	};
+	RealismRtAoShaderRD ao_shader;
+	RID ao_version;
+	RID ao_pipelines[REFL_MAX]; // trace, temporal, denoise (same order as the reflection modes)
+	RID ao_frame_ubo;
+	bool ao_initialized = false;
+	bool ao_supported = false;
+	uint64_t ao_frame = 0;
+
+	Color _texture_mean(RID p_texture);
+	MaterialInfo _material_info(RID p_material);
+	bool _build_normals(const RealismRT::TLASSource &p_src, const RendererSceneRender::RealismRTInstance &p_inst, GeometryNormals &r_geometry);
+	void _update_records(RealismRT *p_rt);
+	AABB _scene_bounds(RealismRT *p_rt) const;
+	void _update_grid(RealismRT *p_rt);
+	void _free_volume();
+
+public:
+	void set_radiance_octmap_array(bool p_array) { // Before the first is_supported().
+		if (!initialized) {
+			octmap_array = p_array;
+		}
+	}
+	bool is_supported();
+	// Traces and blends the probes for this frame (once per frame). Returns true when the volume holds data.
+	bool update(RealismRT *p_rt, const FrameInputs &p_inputs);
+	bool is_ready() const { return ready; }
+
+	bool ao_supported_check();
+	// Short-range ray-traced AO (r = AO) at internal resolution, or RID().
+	RID render_ao(RealismRT *p_rt, const Ref<RenderSceneBuffersRD> &p_rb, RID p_depth, RID p_normal_roughness, const Transform3D &p_cam_transform, const Projection &p_projection, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform);
+
+	bool reflections_supported();
+	// Traces, accumulates and denoises reflections for this frame; returns the RGBA16F result (rgb radiance,
+	// a = blend weight) at internal resolution, or RID().
+	RID render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersRD> &p_rb, RID p_depth, RID p_normal_roughness, const FrameInputs &p_inputs, const Projection &p_projection, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform, bool p_gather = false);
+	// Final gather (ddgi_gather, plan #18): short cosine rays with hit lighting, the DDGI volume as the far field;
+	// returns RGBA16F (rgb = irradiance / pi, a = weight) at internal resolution, or RID(). Needs a ready volume.
+	RID render_gather(RealismRT *p_rt, const Ref<RenderSceneBuffersRD> &p_rb, RID p_depth, RID p_normal_roughness, const FrameInputs &p_inputs, const Projection &p_projection, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform) {
+		return ready && reflections_supported() && gather_supported ? render_reflections(p_rt, p_rb, p_depth, p_normal_roughness, p_inputs, p_projection, p_prev_projection, p_prev_cam_transform, true) : RID();
+	}
+
+	RID get_irradiance_atlas() const { return irradiance_atlas; }
+	RID get_distance_atlas() const { return distance_atlas; }
+	RID get_probe_data() const { return probe_data; }
+	RID get_params_ubo() const { return params_ubo; }
+	RID get_records_buffer() const { return records_buffer; } // per TLAS instance (valid once a GI or reflection pass ran)
+	RID get_normals_buffer() const { return normals_buffer; }
+	// wc_screen: the world cache's screen pass replaces the gather's rays (render_gather then reads the cache).
+	bool wc_screen_active() const { return wc_active && wc_screen_pipeline.is_valid(); }
+	bool has_records() const { return !records.is_empty(); }
+	const Stats &get_stats() const { return stats; }
+
+	RealismGI() {}
+	~RealismGI();
+};
+
+} // namespace RendererRD

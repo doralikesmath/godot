@@ -206,9 +206,53 @@ public:
 
 #pragma mark - Memory
 
+#pragma mark - Raytracing (realism fork)
+
+public:
+	// One BLAS (primitive descriptor) or TLAS (instance descriptor with indirect instances, which
+	// reference BLASes by MTLResourceID). The descriptor is kept and re-used for the build command.
+	struct AccelerationStructureInfo {
+		NS::SharedPtr<MTL::AccelerationStructure> as;
+		NS::SharedPtr<MTL::AccelerationStructureDescriptor> desc;
+		uint64_t scratch_size = 0;
+		bool is_tlas = false;
+	};
+
+private:
+	GODOT_CLANG_WARNING_PUSH_AND_IGNORE("-Wunguarded-availability")
+	// Every live acceleration structure, attached to the main queue: BLASes that a TLAS references
+	// only through instance descriptors stay resident without per-dispatch useResource calls.
+	NS::SharedPtr<MTL::ResidencySet> accel_residency_set;
+	GODOT_CLANG_WARNING_POP
+	bool accel_residency_dirty = false;
+	LocalVector<MTL::AccelerationStructure *> live_blas; // Hazard tracking for TLAS builds.
+	ResourceUsageMap realism_blas_usage; // Scratch for realism_live_blas_usage().
+
+	AccelerationStructureID _accel_create(MTL::AccelerationStructureDescriptor *p_desc, bool p_tlas);
+	void _accel_residency(MTL::Allocation *p_alloc, bool p_add);
+	void _accel_residency_commit();
+	bool _supports_ray_query() const;
+
+	// Realism fork: GPU timestamps. Apple GPUs sample counters only at stage (encoder) boundaries, so a
+	// timestamp is a tiny blit encoder whose end-of-encoder sample lands in an MTLCounterSampleBuffer.
+	struct TimestampPool {
+		NS::SharedPtr<MTL::CounterSampleBuffer> buffer;
+		uint32_t count = 0;
+	};
+	MTL::CounterSet *timestamp_counter_set = nullptr;
+	NS::SharedPtr<MTL::Buffer> timestamp_scratch;
+	NS::SharedPtr<MTL::Event> timestamp_event; // Orders each timestamp after all prior work.
+	uint64_t timestamp_event_value = 0;
+	int timestamp_support = -1; // -1 unknown, 0 no, 1 yes.
+	bool _timestamps_init();
+
 #pragma mark - Buffers
 
 public:
+	// Realism fork: bind-time BLAS declarations (GODOT_MTL_DECLARE_BLAS=1).
+	bool realism_declare_blas() const;
+	const ResourceUsageMap &realism_live_blas_usage(StageResourceUsage p_usage);
+
 	struct BufferInfo : MetalBuffer {
 		_FORCE_INLINE_ bool is_dynamic() const { return _frame_idx != UINT32_MAX; }
 		_FORCE_INLINE_ uint32_t frame_index() const { return _frame_idx; }
@@ -513,6 +557,7 @@ public:
 
 	virtual void command_build_blas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer) override final;
 	virtual void command_build_tlas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer, BufferID p_instance_buffer, uint32_t p_instance_offset, uint32_t p_instance_count) override final;
+	virtual void command_update_tlas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer, BufferID p_instance_buffer, uint32_t p_instance_offset, uint32_t p_instance_count) override final; // Realism fork (Q3 #15).
 	virtual void command_bind_raytracing_pipeline(CommandBufferID p_cmd_buffer, RaytracingPipelineID p_pipeline) override final;
 	virtual void command_bind_raytracing_uniform_set(CommandBufferID p_cmd_buffer, UniformSetID p_uniform_set, ShaderID p_shader, uint32_t p_set_index) override final;
 	virtual void command_trace_rays(CommandBufferID p_cmd_buffer, const ShaderBindingTable &p_raygen_sbt, const ShaderBindingTable &p_miss_sbt, const ShaderBindingTable &p_hit_sbt, uint32_t p_width, uint32_t p_height, uint32_t p_depth) override final;

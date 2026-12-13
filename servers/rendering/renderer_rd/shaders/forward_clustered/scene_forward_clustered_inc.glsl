@@ -154,6 +154,20 @@ bool sc_material_feedback() {
 	return ((sc_packed_1() >> 7) & 1U) != 0;
 }
 
+// Realism fork: the fragment ray queries this pass may run (sun visibility, local-light shadows, glass reflections).
+// Specialised pipelines drop the code (and the registers) of the others; the opaque pass reads the RT sun mask.
+// Bits 8-10: after upstream's use_lightmap_specular (6) and material_feedback (7), same order as the C++ bitfield.
+bool sc_realism_rq_sun() {
+	return ((sc_packed_1() >> 8) & 1U) != 0;
+}
+
+bool sc_realism_rq_local() {
+	return ((sc_packed_1() >> 9) & 1U) != 0;
+}
+
+bool sc_realism_rq_glass() {
+	return ((sc_packed_1() >> 10) & 1U) != 0;
+}
 float sc_luminance_multiplier() {
 	// Not used in clustered renderer but we share some code with the mobile renderer that requires this.
 	return 1.0;
@@ -491,6 +505,40 @@ layout(set = 1, binding = 35) uniform texture2D ssr_buffer;
 layout(set = 1, binding = 36) uniform texture2D ssr_mip_level_buffer;
 layout(set = 1, binding = 37) uniform texture2DArray sscs_buffer;
 #endif // USE_MULTIVIEW
+
+// Realism fork: ray-traced sun visibility mask (white when the feature is off).
+layout(set = 1, binding = 39) uniform texture2D realism_rt_shadow_mask;
+
+// Realism fork: DDGI probe volume (rt_gi); black placeholders when the feature is off.
+#include "../realism_ddgi_data_inc.glsl"
+layout(set = 1, binding = 40) uniform texture2D ddgi_irradiance_atlas;
+layout(set = 1, binding = 41) uniform texture2D ddgi_distance_atlas;
+layout(set = 1, binding = 42) uniform texture2D ddgi_probe_data;
+layout(set = 1, binding = 43, std140) uniform RealismDDGIBlock {
+	DDGIParamsData data;
+}
+realism_ddgi_block;
+// Realism fork: ray-traced reflections (rt_reflections): rgb radiance, a = weight; black when off.
+layout(set = 1, binding = 45) uniform texture2D realism_rt_reflection;
+// Realism fork: short-range ray-traced AO (rt_ao): r = AO; white when off.
+layout(set = 1, binding = 46) uniform texture2D realism_rt_ao;
+// Realism fork: RT final gather (ddgi_gather): rgb = irradiance / pi, a = weight; black when off.
+layout(set = 1, binding = 49) uniform texture2D realism_rt_gather;
+// rt_local_stochastic: shadowed / unshadowed ratio of the local lighting (r), opaque passes; white when off.
+layout(set = 1, binding = 50) uniform texture2D realism_rt_local_mask;
+#define REALISM_LOCAL_MASK
+// rt_local_light_cull: per 16 px tile, the omni / spot / area lights (8 words each, buffer indices < 256) the opaque
+// pass evaluates; data[0] = tiles per row (0 = no culling), data[1] = words per light type, tiles from data[4].
+layout(set = 1, binding = 51, std430) restrict readonly buffer RealismLightMask {
+	uint data[];
+}
+realism_light_mask;
+// ies_profiles: the IES profile atlas (realism_ies_inc.glsl); a white placeholder when no light has a profile.
+layout(set = 1, binding = 52) uniform texture2D realism_ies_atlas;
+#define REALISM_IES
+#define REALISM_IES_ATLAS realism_ies_atlas
+#define REALISM_IES_SAMPLER SAMPLER_LINEAR_CLAMP
+#include "../realism_ies_inc.glsl"
 
 #endif
 

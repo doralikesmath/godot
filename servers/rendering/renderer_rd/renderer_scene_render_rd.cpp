@@ -39,6 +39,7 @@
 #include "servers/rendering/renderer_rd/shaders/scene_data_inc.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
+#include "servers/rendering/realism.h"
 #include "servers/rendering/rendering_server_default.h"
 #include "servers/rendering/rendering_server_enums.h"
 #include "servers/rendering/shader_include_db.h"
@@ -808,6 +809,18 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		}
 
 		if (can_use_storage) {
+			// Realism fork (local_exposure, default 0 = off): Unreal-style local exposure in the tonemap pass, from a
+			// blurred low-resolution log2 luminance of the frame (local_exposure_divisor 16, local_exposure_blur 4 texels):
+			// highlights x local_exposure_highlights (0.8), shadows x local_exposure_shadows (0.8) in log2 around middle
+			// grey; local_exposure_range (1 stop) is the edge-aware upsampling's range sigma.
+			const Realism *realism = Realism::get_singleton();
+			if (realism && realism->get_param("local_exposure", 0.0f) > 0.0f && rb->get_view_count() == 1) {
+				tonemap.realism_local_exposure = tone_mapper->realism_local_exposure(rb, color_texture, color_size, rb->get_luminance_multiplier(),
+						int(realism->get_param("local_exposure_divisor", 16.0f)), realism->get_param("local_exposure_blur", 4.0f));
+				tonemap.realism_local_exposure_params[0] = MAX(realism->get_param("local_exposure_highlights", 0.8f), 0.0f);
+				tonemap.realism_local_exposure_params[1] = MAX(realism->get_param("local_exposure_shadows", 0.8f), 0.0f);
+				tonemap.realism_local_exposure_params[2] = realism->get_param("local_exposure_range", 1.0f);
+			}
 			tone_mapper->tonemapper(color_texture, dest_fb, tonemap);
 		} else {
 			tone_mapper->tonemapper_mobile(color_texture, dest_fb, tonemap);
@@ -1471,6 +1484,14 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
 		render_data.reflection_atlas = p_reflection_atlas;
 		render_data.reflection_probe = p_reflection_probe;
 		render_data.reflection_probe_pass = p_reflection_probe_pass;
+		if (p_reflection_probe.is_valid() && p_camera_attributes.is_valid()) {
+			// Realism fork (q3-engine12, corrected by q3-engine13): a probe capture renders with the scenario's camera
+			// attributes, so its lights, emission and sky carry that exposure normalization; the main pass divides a probe
+			// by the exposure recorded here. Stock Forward+ records it (render_forward_clustered), stock Mobile never
+			// does: on Mobile every probe was exposed twice under camera attributes. Recorded here for both renderers.
+			RendererRD::LightStorage::get_singleton()->reflection_probe_set_baked_exposure(RendererRD::LightStorage::get_singleton()->reflection_probe_instance_get_probe(p_reflection_probe),
+					MAX(RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_camera_attributes), 1e-6f));
+		}
 
 		render_data.render_shadows = p_render_shadows;
 		render_data.render_shadow_count = p_render_shadow_count;

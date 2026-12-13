@@ -25,6 +25,33 @@ namespace respv {
     
     static bool SpvIsSupported(SpvOp pOpCode) {
         switch (pOpCode) {
+        // Realism fork: ray queries (VK_KHR_ray_query), so ray-query shaders get optimized instead of skipped.
+        case SpvOpTypeAccelerationStructureKHR:
+        case SpvOpTypeRayQueryKHR:
+        case SpvOpRayQueryInitializeKHR:
+        case SpvOpRayQueryTerminateKHR:
+        case SpvOpRayQueryGenerateIntersectionKHR:
+        case SpvOpRayQueryConfirmIntersectionKHR:
+        case SpvOpRayQueryProceedKHR:
+        case SpvOpRayQueryGetIntersectionTypeKHR:
+        case SpvOpRayQueryGetRayTMinKHR:
+        case SpvOpRayQueryGetRayFlagsKHR:
+        case SpvOpRayQueryGetIntersectionTKHR:
+        case SpvOpRayQueryGetIntersectionInstanceCustomIndexKHR:
+        case SpvOpRayQueryGetIntersectionInstanceIdKHR:
+        case SpvOpRayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR:
+        case SpvOpRayQueryGetIntersectionGeometryIndexKHR:
+        case SpvOpRayQueryGetIntersectionPrimitiveIndexKHR:
+        case SpvOpRayQueryGetIntersectionBarycentricsKHR:
+        case SpvOpRayQueryGetIntersectionFrontFaceKHR:
+        case SpvOpRayQueryGetIntersectionCandidateAABBOpaqueKHR:
+        case SpvOpRayQueryGetIntersectionObjectRayDirectionKHR:
+        case SpvOpRayQueryGetIntersectionObjectRayOriginKHR:
+        case SpvOpRayQueryGetWorldRayDirectionKHR:
+        case SpvOpRayQueryGetWorldRayOriginKHR:
+        case SpvOpRayQueryGetIntersectionObjectToWorldKHR:
+        case SpvOpRayQueryGetIntersectionWorldToObjectKHR:
+        case SpvOpRayQueryGetIntersectionTriangleVertexPositionsKHR:
         case SpvOpUndef:
         case SpvOpSource:
         case SpvOpName:
@@ -271,6 +298,52 @@ namespace respv {
 
     static bool SpvHasOperands(SpvOp pOpCode, uint32_t &rOperandWordStart, uint32_t &rOperandWordCount, uint32_t &rOperandWordStride, uint32_t &rOperandWordSkip, bool &rOperandWordSkipString, bool pIncludePhi) {
         switch (pOpCode) {
+        // Realism fork: ray queries. Every operand is an id. No-result ops start at word 1; Proceed and the getters
+        // (result type + result) at word 3.
+        case SpvOpRayQueryInitializeKHR:
+        case SpvOpRayQueryTerminateKHR:
+        case SpvOpRayQueryGenerateIntersectionKHR:
+        case SpvOpRayQueryConfirmIntersectionKHR:
+            rOperandWordStart = 1;
+            rOperandWordCount = UINT32_MAX;
+            rOperandWordStride = 1;
+            rOperandWordSkip = UINT32_MAX;
+            rOperandWordSkipString = false;
+            return true;
+        case SpvOpRayQueryProceedKHR:
+        case SpvOpRayQueryGetIntersectionTypeKHR:
+        case SpvOpRayQueryGetRayTMinKHR:
+        case SpvOpRayQueryGetRayFlagsKHR:
+        case SpvOpRayQueryGetIntersectionTKHR:
+        case SpvOpRayQueryGetIntersectionInstanceCustomIndexKHR:
+        case SpvOpRayQueryGetIntersectionInstanceIdKHR:
+        case SpvOpRayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR:
+        case SpvOpRayQueryGetIntersectionGeometryIndexKHR:
+        case SpvOpRayQueryGetIntersectionPrimitiveIndexKHR:
+        case SpvOpRayQueryGetIntersectionBarycentricsKHR:
+        case SpvOpRayQueryGetIntersectionFrontFaceKHR:
+        case SpvOpRayQueryGetIntersectionCandidateAABBOpaqueKHR:
+        case SpvOpRayQueryGetIntersectionObjectRayDirectionKHR:
+        case SpvOpRayQueryGetIntersectionObjectRayOriginKHR:
+        case SpvOpRayQueryGetWorldRayDirectionKHR:
+        case SpvOpRayQueryGetWorldRayOriginKHR:
+        case SpvOpRayQueryGetIntersectionObjectToWorldKHR:
+        case SpvOpRayQueryGetIntersectionWorldToObjectKHR:
+        case SpvOpRayQueryGetIntersectionTriangleVertexPositionsKHR:
+            rOperandWordStart = 3;
+            rOperandWordCount = UINT32_MAX;
+            rOperandWordStride = 1;
+            rOperandWordSkip = UINT32_MAX;
+            rOperandWordSkipString = false;
+            return true;
+        case SpvOpTypeAccelerationStructureKHR:
+        case SpvOpTypeRayQueryKHR:
+            rOperandWordStart = 0;
+            rOperandWordCount = 0;
+            rOperandWordStride = 0;
+            rOperandWordSkip = 0;
+            rOperandWordSkipString = false;
+            return true;
         case SpvOpExecutionMode:
         case SpvOpBranchConditional:
         case SpvOpSwitch:
@@ -693,6 +766,12 @@ namespace respv {
     // Used to indicate which operations have side effects and can't be discarded if their result is not used.
     static bool SpvHasSideEffects(SpvOp pOpCode) {
         switch (pOpCode) {
+        // Realism fork: ray-query state changes.
+        case SpvOpRayQueryInitializeKHR:
+        case SpvOpRayQueryTerminateKHR:
+        case SpvOpRayQueryGenerateIntersectionKHR:
+        case SpvOpRayQueryConfirmIntersectionKHR:
+        case SpvOpRayQueryProceedKHR:
         case SpvOpFunctionCall:
         case SpvOpAtomicExchange:
         case SpvOpAtomicCompareExchange:

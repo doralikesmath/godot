@@ -346,6 +346,26 @@ void ShaderRD::_build_variant_code(StringBuilder &builder, uint32_t p_variant, c
 	}
 }
 
+// Realism fork (Q3 stage 2, Vulkan validation): REALISM_DUMP_SHADER_DIR=<dir> writes the final GLSL of every stage of
+// shaders compiled with the REALISM_RAY_QUERY general define, and skips their cache so they are actually compiled.
+// The dumps are validated offline for Vulkan (glslc + spirv-val + re-spirv), since the Mac has no Vulkan ray queries.
+static String _realism_dump_dir() {
+	static String dir;
+	static bool checked = false;
+	if (!checked) {
+		checked = true;
+		if (OS::get_singleton() && OS::get_singleton()->has_environment("REALISM_DUMP_SHADER_DIR")) {
+			dir = OS::get_singleton()->get_environment("REALISM_DUMP_SHADER_DIR");
+			DirAccess::make_dir_recursive_absolute(dir);
+		}
+	}
+	return dir;
+}
+
+static bool _realism_is_ray_query_shader(const CharString &p_general_defines) {
+	return p_general_defines.length() && strstr(p_general_defines.get_data(), "REALISM_RAY_QUERY") != nullptr;
+}
+
 Vector<String> ShaderRD::_build_variant_stage_sources(uint32_t p_variant, CompileData p_data) {
 	if (!variants_enabled[p_variant]) {
 		return Vector<String>(); // Variant is disabled, return.
@@ -358,7 +378,13 @@ Vector<String> ShaderRD::_build_variant_stage_sources(uint32_t p_variant, Compil
 		// Compute stage.
 		StringBuilder builder;
 		_build_variant_code(builder, p_variant, p_data.version, stage_templates[STAGE_TYPE_COMPUTE]);
-		stage_sources.write[RD::SHADER_STAGE_COMPUTE] = builder.as_string();
+		String compute = builder.as_string();
+		// Realism fork: compute shaders compiled with the REALISM_RAY_QUERY general define (the volumetric fog's
+		// RT sun visibility, rt_fog_shadows) need GLSL 4.60 for GL_EXT_ray_query, as the scene shader's fragment stage.
+		if (_realism_is_ray_query_shader(general_defines)) {
+			compute = compute.replace_first("#version 450", "#version 460");
+		}
+		stage_sources.write[RD::SHADER_STAGE_COMPUTE] = compute;
 	} else if (pipeline_type == RD::PIPELINE_TYPE_RAYTRACING) {
 		{
 			// Raygen stage.
@@ -406,7 +432,42 @@ Vector<String> ShaderRD::_build_variant_stage_sources(uint32_t p_variant, Compil
 			// Fragment stage.
 			StringBuilder builder;
 			_build_variant_code(builder, p_variant, p_data.version, stage_templates[STAGE_TYPE_FRAGMENT]);
-			stage_sources.write[RD::SHADER_STAGE_FRAGMENT] = builder.as_string();
+			String fragment = builder.as_string();
+			// Realism fork: GL_EXT_ray_query needs GLSL 4.60. Only shaders compiled with the REALISM_RAY_QUERY
+			// general define (Forward+ on ray-query devices, when asked for) are raised; everything else is as stock.
+			if (general_defines.length() && strstr(general_defines.get_data(), "REALISM_RAY_QUERY") != nullptr) {
+				fragment = fragment.replace_first("#version 450", "#version 460");
+			}
+			stage_sources.write[RD::SHADER_STAGE_FRAGMENT] = fragment;
+		}
+	}
+
+	if (_realism_is_ray_query_shader(general_defines) && !_realism_dump_dir().is_empty()) {
+		// Every material is its own version of the scene shader: name files by a hash of the source, so versions don't
+		// overwrite each other and identical sources are written once. Only colour-pass fragment stages carry the
+		// ray query (depth / material / SDF passes don't), so only those are written, at most 400 per run.
+		static int dumped = 0;
+		const String &frag = stage_sources[RD::SHADER_STAGE_FRAGMENT];
+		if (dumped < 400 && !frag.is_empty() && !frag.contains("#define MODE_RENDER_DEPTH")) {
+			const String path = _realism_dump_dir().path_join(vformat("%s_v%d_%s_fragment.glsl", String(name).validate_filename(), p_variant, frag.md5_text().substr(0, 10)));
+			if (!FileAccess::exists(path)) {
+				Ref<FileAccess> f = FileAccess::open(path, FileAccess::WRITE);
+				if (f.is_valid()) {
+					f->store_string(frag);
+					dumped++;
+				}
+			}
+		}
+		const String &comp = stage_sources[RD::SHADER_STAGE_COMPUTE];
+		if (dumped < 400 && !comp.is_empty()) {
+			const String path = _realism_dump_dir().path_join(vformat("%s_v%d_%s_compute.glsl", String(name).validate_filename(), p_variant, comp.md5_text().substr(0, 10)));
+			if (!FileAccess::exists(path)) {
+				Ref<FileAccess> f = FileAccess::open(path, FileAccess::WRITE);
+				if (f.is_valid()) {
+					f->store_string(comp);
+					dumped++;
+				}
+			}
 		}
 	}
 
@@ -639,6 +700,9 @@ void ShaderRD::_load_variant_from_cache(uint32_t p_variant, CompileData p_data) 
 }
 
 bool ShaderRD::_load_from_cache(Version *p_version, int p_group) {
+	if (_realism_is_ray_query_shader(general_defines) && !_realism_dump_dir().is_empty()) {
+		return false; // Realism fork: compile (and dump) instead of loading, see _realism_dump_dir().
+	}
 	String api_safe_name = String(RD::get_singleton()->get_device_api_name()).validate_filename().to_lower();
 	Ref<FileAccess> f;
 	if (shader_cache_user_dir_valid) {

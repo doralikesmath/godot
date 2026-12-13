@@ -35,6 +35,7 @@
 #include "core/math/geometry_3d.h"
 #include "core/object/callable_mp.h"
 #include "core/object/worker_thread_pool.h"
+#include "servers/rendering/realism.h"
 #include "servers/rendering/rendering_light_culler.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_default.h"
@@ -3500,6 +3501,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 	//render shadows
 
 	max_shadows_used = 0;
+	int realism_local_skipped = 0; // Realism fork: positional shadow maps not redrawn (rt_local_shadows).
 
 	if (p_using_shadows) { //setup shadow maps
 
@@ -3521,6 +3523,8 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 		}
 
 		// Positional Shadows
+		// Realism fork (rt_local_shadows): when the renderer ray traces positional shadows, their maps aren't redrawn.
+		const bool realism_skip_local = p_reflection_probe.is_null() && scene_render->realism_traces_local_shadows(p_environment);
 		for (uint32_t i = 0; i < (uint32_t)scene_cull_result.lights.size(); i++) {
 			Instance *ins = scene_cull_result.lights[i];
 
@@ -3632,6 +3636,16 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 			// so that we can turn off tighter caster culling.
 			light->detect_light_intersects_multiple_cameras(Engine::get_singleton()->get_frames_drawn());
 
+			if (realism_skip_local) {
+				// Keep the atlas slot (the light's shadow data, and so its RT shadow, needs one) without drawing. A dirty
+				// light stays dirty and a reallocated slot is marked dirty, so the map is drawn when tracing stops.
+				if (RSG::light_storage->shadow_atlas_update_light(p_shadow_atlas, light->instance, coverage, light->last_version)) {
+					light->make_shadow_dirty();
+				}
+				realism_local_skipped++;
+				continue;
+			}
+
 			if (light->is_shadow_dirty()) {
 				// Dirty shadows have no need to be drawn if
 				// the light volume doesn't intersect the camera frustum.
@@ -3670,6 +3684,10 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 				}
 			}
 		}
+	}
+
+	if (p_reflection_probe.is_null() && Realism::get_singleton()) {
+		Realism::get_singleton()->set_stat("rt_local_shadow_maps_skipped", double(realism_local_skipped));
 	}
 
 	//render SDFGI
@@ -3728,6 +3746,55 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 	if (p_viewport.is_valid()) {
 		occluders_tex = RSG::viewport->viewport_get_occluder_debug_texture(p_viewport);
 		prev_camera_data = RSG::viewport->viewport_get_prev_camera_data(p_viewport);
+	}
+
+	// Realism fork: ray-traced shadows and GI need every shadow caster, not only what this camera sees.
+	if (p_reflection_probe.is_null() && Realism::get_singleton() && (Realism::get_singleton()->is_feature_enabled(Realism::FEATURE_RT_SHADOWS) || Realism::get_singleton()->is_feature_enabled(Realism::FEATURE_RT_GI) || Realism::get_singleton()->is_feature_enabled(Realism::FEATURE_RT_REFLECTIONS) || Realism::get_singleton()->is_feature_enabled(Realism::FEATURE_RT_AO) || Realism::get_singleton()->get_param("scene_ray_query", 0.0f) > 0.5f)) {
+		thread_local LocalVector<RendererSceneRender::RealismRTInstance> rt_instances;
+		rt_instances.clear();
+		// rt_transmittance: instances that cast no shadow are handed over too; the renderer keeps only their surfaces
+		// whose material declares a light transmittance (window panes: no shadow-map shadow, a ray-traced one that
+		// passes a fraction of the light).
+		// ddgi_emissive: likewise for their emissive surfaces (GI rays only).
+		const bool rt_transmittance = Realism::get_singleton()->get_param("rt_transmittance", 0.0f) > 0.5f || Realism::get_singleton()->get_param("ddgi_emissive", 0.0f) > 0.0f;
+		for (SelfList<Instance> *E = scenario->instances.first(); E; E = E->next()) {
+			Instance *ins = E->self();
+			if (ins->base_type != RSE::INSTANCE_MESH || !ins->visible || (ins->cast_shadows == RSE::SHADOW_CASTING_SETTING_OFF && !rt_transmittance) || ins->mesh_instance.is_valid() || ins->transparency > 0.0f) {
+				continue; // Skinned / blend-shape meshes (mesh_instance) are not supported yet.
+			}
+			RendererSceneRender::RealismRTInstance ri;
+			ri.cast_shadows = ins->cast_shadows != RSE::SHADOW_CASTING_SETTING_OFF;
+			ri.mesh = ins->base;
+			ri.transform = ins->transform;
+			ri.material_override = ins->material_override;
+			ri.materials = ins->materials;
+			ri.instance = ins->self;
+			if (ins->lightmap && ins->lightmap->visible && ins->lightmap->base.is_valid()) {
+				ri.lightmap = ins->lightmap->base;
+				ri.lightmap_uv_scale = ins->lightmap_uv_scale;
+				ri.lightmap_slice = ins->lightmap_slice_index;
+			}
+			rt_instances.push_back(ri);
+		}
+		scene_render->realism_set_rt_instances(rt_instances);
+		// Local lights for the GI volume's hit shading (ddgi_local_lights > 0) and the many-light shadow ratio
+		// (rt_local_stochastic): all of them, not only the visible ones.
+		thread_local LocalVector<RendererSceneRender::RealismGILight> gi_lights;
+		gi_lights.clear();
+		if (Realism::get_singleton()->get_param("ddgi_local_lights", 0.0f) > 0.5f || Realism::get_singleton()->get_param("rt_local_stochastic", 0.0f) > 0.5f) {
+			for (SelfList<Instance> *E = scenario->instances.first(); E; E = E->next()) {
+				Instance *ins = E->self();
+				if (ins->base_type != RSE::INSTANCE_LIGHT || !ins->visible || RSG::light_storage->light_get_type(ins->base) == RSE::LIGHT_DIRECTIONAL) {
+					continue;
+				}
+				RendererSceneRender::RealismGILight gl;
+				gl.light = ins->base;
+				gl.transform = ins->transform;
+				gl.instance = static_cast<InstanceLightData *>(ins->base_data)->instance;
+				gi_lights.push_back(gl);
+			}
+		}
+		scene_render->realism_set_gi_lights(gi_lights);
 	}
 
 	RENDER_TIMESTAMP("Render 3D Scene");

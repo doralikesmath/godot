@@ -30,6 +30,8 @@
 
 #include "light_storage.h"
 
+#include "servers/rendering/realism.h"
+
 #include "core/config/project_settings.h"
 #include "core/math/geometry_3d.h"
 #include "core/os/os.h"
@@ -291,6 +293,14 @@ void LightStorage::light_set_negative(RID p_light, bool p_enable) {
 	ERR_FAIL_NULL(light);
 
 	light->negative = p_enable;
+}
+
+void LightStorage::realism_set_buffer_shadow_opacity(RSE::LightType p_type, uint32_t p_index, float p_opacity) {
+	LightData *arr = p_type == RSE::LIGHT_OMNI ? omni_lights : (p_type == RSE::LIGHT_SPOT ? spot_lights : area_lights);
+	RID buf = p_type == RSE::LIGHT_OMNI ? omni_light_buffer : (p_type == RSE::LIGHT_SPOT ? spot_light_buffer : area_light_buffer);
+	ERR_FAIL_COND(arr == nullptr || buf.is_null() || p_index >= max_lights);
+	arr[p_index].shadow_opacity = p_opacity;
+	RD::get_singleton()->buffer_update(buf, p_index * sizeof(LightData) + offsetof(LightData, shadow_opacity), sizeof(float), &arr[p_index].shadow_opacity);
 }
 
 void LightStorage::light_set_cull_mask(RID p_light, uint32_t p_mask) {
@@ -727,6 +737,7 @@ void LightStorage::set_max_lights(const uint32_t p_max_lights) {
 }
 
 void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const PagedArray<RID> &p_lights, const Transform3D &p_camera_transform, RID p_shadow_atlas, bool p_using_shadows, uint32_t &r_directional_light_count, uint32_t &r_positional_light_count, bool &r_directional_light_soft_shadows) {
+	bool realism_forced_dir = false; // probe_rt_sun (see realism_force_first_dir_shadow)
 	ForwardIDStorage *forward_id_storage = ForwardIDStorage::get_singleton();
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 
@@ -794,12 +805,15 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 
 				light_data.size = 1.0 - Math::cos(Math::deg_to_rad(size)); //angle to cosine offset
 
-				light_data.shadow_opacity = (p_using_shadows && light->shadow)
+				light_data.shadow_opacity = ((p_using_shadows || (realism_force_first_dir_shadow && !realism_forced_dir)) && light->shadow)
 						? light->param[RSE::LIGHT_PARAM_SHADOW_OPACITY]
 						: 0.0;
 				light_data.sscs_index = (light->shadow && light->allow_contact_shadows)
 						? directional_contact_shadows_count++
 						: 0xffffffff;
+				if (light->shadow && light_data.shadow_opacity > 0.001f) {
+					realism_forced_dir = true; // probe_rt_sun: only the first shadowed directional light (the ray-traced one)
+				}
 
 				float angular_diameter = light->param[RSE::LIGHT_PARAM_SIZE];
 				if (angular_diameter > 0.0) {
@@ -979,6 +993,9 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 	}
 
 	bool using_forward_ids = forward_id_storage->uses_forward_ids();
+	realism_light_buffer_serial++;
+	const bool realism_ies_on = Realism::get_singleton() && Realism::get_singleton()->get_param("ies_profiles", 0.0f) > 0.5f && Realism::get_singleton()->ies_profile_get_count() > 0;
+	uint32_t realism_ies_lights = 0;
 
 	for (uint32_t i = 0; i < (omni_light_count + spot_light_count + area_light_count); i++) {
 		uint32_t index;
@@ -1015,6 +1032,8 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 			ForwardIDType forward_id_type = _light_type_to_forward_id_type(light_instance->light_type);
 			forward_id_storage->map_forward_id(forward_id_type, light_instance->forward_id, index, light_instance->last_pass);
 		}
+		light_instance->realism_buffer_index = index;
+		light_instance->realism_buffer_serial = realism_light_buffer_serial;
 
 		LightData &light_data = *light_data_ptr;
 		Transform3D light_transform = light_instance->transform;
@@ -1268,11 +1287,29 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 		}
 
 		light_instance->cull_mask = light->cull_mask;
+		light_instance->realism_buffer_shadowed = light_data.shadow_opacity > 0.001f;
+
+		// Realism fork (ies_profiles): the light's IES profile with its local frame in view space (the scene shader's
+		// space); a zero record otherwise. Area lights take no profile.
+		light_data.realism_ies[0] = 0;
+		light_data.realism_ies[1] = 0;
+		if (realism_ies_on && type != RSE::LIGHT_AREA) {
+			const int prof = Realism::get_singleton()->light_get_ies_profile(light_instance->light);
+			if (prof >= 0) {
+				const Basis vb = inverse_transform.basis * light_transform.basis;
+				Realism::ies_encode_record(vb.get_column(2), vb.get_column(1), prof, light_data.realism_ies);
+				realism_ies_lights++;
+			}
+		}
 
 		// hook for subclass to do further processing.
 		RendererSceneRenderRD::get_singleton()->setup_added_light(type, light_transform, radius, spot_angle, area_size);
 
 		r_positional_light_count++;
+	}
+
+	if (Realism::get_singleton()) {
+		Realism::get_singleton()->set_stat("ies_lights", double(realism_ies_lights)); // ies_profiles: lights with a profile
 	}
 
 	//update without barriers
@@ -1823,6 +1860,7 @@ bool LightStorage::reflection_probe_instance_begin_render(RID p_instance, RID p_
 		atlas->update_always = update_always;
 	}
 
+	const bool fix = _realism_probe_atlas_fix();
 	if (rpi->atlas_index == -1) {
 		for (int i = 0; i < atlas->reflections.size(); i++) {
 			if (atlas->reflections[i].owner.is_null()) {
@@ -1833,16 +1871,33 @@ bool LightStorage::reflection_probe_instance_begin_render(RID p_instance, RID p_
 		//find the one used last
 		if (rpi->atlas_index == -1) {
 			//everything is in use, find the one least used via LRU
-			uint64_t pass_min = 0;
+			// Realism fork (probe_atlas_fix): the stock search starts at 0, so "last_pass < pass_min" never holds and a
+			// full atlas never hands out a slot. Take the least recently used one that wasn't used this frame, and
+			// tell its previous owner it lost the slot.
+			uint64_t pass_min = fix ? UINT64_MAX : 0;
+			const uint64_t this_frame = RSG::rasterizer->get_frame_number();
 
 			for (int i = 0; i < atlas->reflections.size(); i++) {
 				ReflectionProbeInstance *rpi2 = reflection_probe_instance_owner.get_or_null(atlas->reflections[i].owner);
+				if (fix && (rpi2 == nullptr || rpi2->last_pass >= this_frame || rpi2->rendering)) {
+					continue;
+				}
 				if (rpi2->last_pass < pass_min) {
 					pass_min = rpi2->last_pass;
 					rpi->atlas_index = i;
 				}
 			}
+			if (fix && rpi->atlas_index != -1) {
+				ReflectionProbeInstance *prev = reflection_probe_instance_owner.get_or_null(atlas->reflections[rpi->atlas_index].owner);
+				if (prev) {
+					prev->atlas_index = -1;
+					prev->ready = false;
+					prev->dirty = true;
+					prev->rendering = false;
+				}
+			}
 		}
+		rpi->ready = false; // A new slot holds nothing of this probe yet.
 	}
 
 	if (rpi->atlas_index != -1) { // should we fail if this is still -1 ?
@@ -1900,6 +1955,7 @@ bool LightStorage::reflection_probe_instance_postprocess_step(RID p_instance) {
 		atlas->reflections.write[rpi->atlas_index].data.create_reflection_fast_filter(false);
 		rpi->rendering = false;
 		rpi->processing_layer = 1;
+		rpi->ready = true;
 		return true;
 	}
 
@@ -1909,6 +1965,7 @@ bool LightStorage::reflection_probe_instance_postprocess_step(RID p_instance) {
 	if (rpi->processing_layer == (int)atlas->reflections[rpi->atlas_index].data.layers[0].mipmaps.size()) {
 		rpi->rendering = false;
 		rpi->processing_layer = 1;
+		rpi->ready = true;
 		return true;
 	}
 
@@ -1988,6 +2045,13 @@ void LightStorage::set_max_reflection_probes(const uint32_t p_max_reflection_pro
 	reflection_buffer = RD::get_singleton()->storage_buffer_create(sizeof(ReflectionData) * max_reflections);
 }
 
+// Realism fork: reflection-atlas fixes (LRU slot reuse, owner reset, skip probes without a complete render) behind
+// the probe_atlas_fix param (default off: stock behaviour).
+bool LightStorage::_realism_probe_atlas_fix() const {
+	const Realism *r = Realism::get_singleton();
+	return r && r->get_param("probe_atlas_fix", 0.0f) > 0.5f;
+}
+
 void LightStorage::update_reflection_probe_buffer(RenderDataRD *p_render_data, const PagedArray<RID> &p_reflections, const Transform3D &p_camera_inverse_transform, RID p_environment) {
 	ForwardIDStorage *forward_id_storage = ForwardIDStorage::get_singleton();
 
@@ -2000,6 +2064,11 @@ void LightStorage::update_reflection_probe_buffer(RenderDataRD *p_render_data, c
 
 		ReflectionProbeInstance *rpi = reflection_probe_instance_owner.get_or_null(p_reflections[i]);
 		if (!rpi) {
+			continue;
+		}
+		if (_realism_probe_atlas_fix() && (rpi->atlas_index < 0 || !rpi->ready)) {
+			// Realism fork: no slot yet, or a slot still being (re)rendered: sampling it reads another probe's
+			// data or, at index -1, black (the interior blackouts of grown/overlapping probes). Leave it out.
 			continue;
 		}
 		ReflectionProbe *probe = reflection_probe_owner.get_or_null(rpi->probe);
@@ -2056,6 +2125,10 @@ void LightStorage::update_reflection_probe_buffer(RenderDataRD *p_render_data, c
 
 		if (p_render_data->camera_attributes.is_valid()) {
 			float exposure = RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes);
+			// (q3-engine13) Stock again: the probe divides by the exposure its capture recorded (stock Forward+ records it;
+			// RendererSceneRenderRD::render_scene now does for Mobile too). q3-engine12's probe_exposure_fix (bf92d64)
+			// divided by 1 unless the param was 1: on Forward+ its "off" arm was a double exposure the fork had introduced,
+			// not stock behaviour; the param is ignored now.
 			reflection_ubo.exposure_normalization = exposure / probe->baked_exposure;
 		}
 

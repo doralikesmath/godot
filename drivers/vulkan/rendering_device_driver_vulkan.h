@@ -165,6 +165,14 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 	AccelerationStructureCapabilities acceleration_structure_capabilities;
 	bool ray_query_support = false;
 	RaytracingCapabilities raytracing_capabilities;
+	// Realism fork: per-format "usable as acceleration-structure vertex data" (0 unknown, 1 yes, 2 no), and whether
+	// an unsupported format was already reported. Vulkan only requires SFLOAT/SNORM formats here; the UNORM16
+	// positions of Godot's compressed meshes are optional and may be missing on mobile GPUs.
+	uint8_t realism_as_vertex_format_support[DATA_FORMAT_MAX] = {};
+	bool realism_as_vertex_format_reported[DATA_FORMAT_MAX] = {};
+	// Realism fork: the RT trace shader indexes its alpha-mask texture array with nonuniformEXT, a Vulkan 1.2
+	// descriptor-indexing feature that stock Godot never enables (it only checks it on macOS).
+	bool realism_nonuniform_sampled_image_support = false;
 	bool pipeline_cache_control_support = false;
 	bool device_fault_support = false;
 	bool framebuffer_depth_resolve = false;
@@ -730,6 +738,8 @@ public:
 
 private:
 	void _acceleration_structure_create(VkAccelerationStructureTypeKHR p_type, VkAccelerationStructureBuildSizesInfoKHR p_size_info, AccelerationStructureInfo *r_accel_info);
+	bool _realism_as_vertex_format_supported(DataFormat p_format); // Realism fork.
+	void _realism_print_rt_status(); // Realism fork: one boot line with the ray-tracing capabilities.
 
 private:
 	VkStridedDeviceAddressRegionKHR _sbt_to_vk_strided_device_address_region(const ShaderBindingTable &p_sbt);
@@ -738,6 +748,7 @@ public:
 	// ----- COMMANDS -----
 	virtual void command_build_blas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer) override final;
 	virtual void command_build_tlas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer, BufferID p_instance_buffer, uint32_t p_instance_offset, uint32_t p_instance_count) override final;
+	virtual void command_update_tlas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer, BufferID p_instance_buffer, uint32_t p_instance_offset, uint32_t p_instance_count) override final; // Realism fork (Q3 #15).
 	virtual void command_bind_raytracing_pipeline(CommandBufferID p_cmd_buffer, RaytracingPipelineID p_pipeline) override final;
 	virtual void command_bind_raytracing_uniform_set(CommandBufferID p_cmd_buffer, UniformSetID p_uniform_set, ShaderID p_shader, uint32_t p_set_index) override final;
 	virtual void command_trace_rays(CommandBufferID p_cmd_buffer, const ShaderBindingTable &p_raygen_sbt, const ShaderBindingTable &p_miss_sbt, const ShaderBindingTable &p_hit_sbt, uint32_t p_width, uint32_t p_height, uint32_t p_depth) override final;

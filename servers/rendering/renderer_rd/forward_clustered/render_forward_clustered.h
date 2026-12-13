@@ -36,6 +36,8 @@
 #include "servers/rendering/renderer_rd/effects/fsr2.h"
 #include "servers/rendering/renderer_rd/effects/motion_vectors_store.h"
 #include "servers/rendering/renderer_rd/effects/ss_effects.h"
+#include "servers/rendering/renderer_rd/forward_clustered/realism_gi.h"
+#include "servers/rendering/renderer_rd/forward_clustered/realism_rt.h"
 #include "servers/rendering/renderer_rd/effects/taa.h"
 #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
@@ -820,6 +822,61 @@ protected:
 	/* Rendering */
 
 	virtual void _render_scene(RenderDataRD *p_render_data, const Color &p_default_bg_color) override;
+
+	// Realism fork: ray-traced shadows (rt_shadows). Created on first use; never touched otherwise.
+	RendererRD::RealismRT *realism_rt = nullptr;
+	LocalVector<RealismRTInstance> realism_rt_pending;
+	LocalVector<RealismGILight> realism_gi_lights; // ddgi_local_lights: the scenario's local lights (scene cull)
+	LocalVector<RendererRD::RealismGI::LocalLight> realism_gi_local; // ... in the GI pass's layout, this frame
+	LocalVector<RendererRD::RealismGI::LocalLight> realism_local_direct; // rt_local_stochastic: direct energies, this frame
+	RID realism_rt_local_mask; // rt_local_stochastic: shadowed / unshadowed local-lighting ratio (r), this frame
+	LocalVector<uint32_t> realism_local_map; // rt_local_light_cull: each record's slot in the frame's light buffers
+	// r_map (optional): per record, (type << 16) | index in the frame's omni (0) / spot (1) / area (2) light buffer, or
+	// 0xFFFFFFFF; r_identity: a hash of which lights the records are, in order.
+	void _realism_build_local_lights(const RenderDataRD *p_render_data, bool p_for_gi, LocalVector<RendererRD::RealismGI::LocalLight> &r_out, LocalVector<uint32_t> *r_map = nullptr, uint64_t *r_identity = nullptr);
+	RID realism_rt_mask; // Valid only between the RT pass and the end of this frame's opaque pass.
+	bool _realism_rt_shadows_active(bool p_is_reflection_probe, const Ref<RenderSceneBuffersRD> &p_rb);
+	// Realism fork: ray-traced dynamic diffuse GI (rt_gi), a DDGI probe volume on the same TLAS.
+	RendererRD::RealismGI *realism_gi = nullptr;
+	bool realism_gi_ready = false; // This frame's opaque passes sample the volume.
+	RID realism_gi_dummy_ubo;
+	bool _realism_rt_gi_enabled();
+	RendererRD::RealismGI *_realism_gi_object();
+	// Realism fork: ray-traced reflections with hit lighting (rt_reflections).
+	RID realism_rt_reflection; // Valid only between the RT pass and the end of this frame's opaque pass.
+	bool _realism_rt_reflections_active(bool p_is_reflection_probe, const Ref<RenderSceneBuffersRD> &p_rb);
+	// Realism fork: short-range ray-traced AO (rt_ao).
+	RID realism_rt_ao;
+	// Realism fork: RT final gather (ddgi_gather, plan #18).
+	RID realism_rt_gather;
+	bool _realism_rt_ao_active(bool p_is_reflection_probe, const Ref<RenderSceneBuffersRD> &p_rb);
+	// Realism fork: fragment-stage ray queries (REALISM_RAY_QUERY scene shader define, set at init on
+	// ray-query devices when rt_shadows starts on or REALISM_PARAMS has scene_ray_query=1). With RT
+	// shadows on, the RT sun skips its shadow map; non-opaque passes ray-query the sun instead.
+	bool realism_scene_rq = false;
+	bool realism_skip_dir_shadow_map = false; // Asked for this frame (set before _pre_opaque_render).
+	bool realism_dir_shadow_skipped = false; // Done this frame.
+	bool realism_probe_rt_sun = false; // probe_rt_sun: this reflection-probe pass ray-queries the sun's visibility.
+	RID realism_dummy_vb;
+	RID realism_dummy_blas;
+	RID realism_dummy_tlas;
+	RID realism_dummy_ssbo; // Stand-in for the GI record / triangle-normal buffers before they exist.
+	RID realism_zero_ssbo; // Stand-in for the many-light tile mask (header 0 = no culling).
+	bool realism_glass_premul_only = false; // rt_glass_premul_only, this frame's transparent pass
+	RID realism_ies_atlas; // ies_profiles: Realism's IES profile table (RealismRT::update_ies_atlas); owned here
+	uint32_t realism_ies_serial = 0;
+	RID realism_ies_current; // this frame's atlas, or the white stand-in
+	uint64_t realism_dummy_tlas_binds = 0; // Uniform sets built with the dummy (no scene TLAS yet).
+	RID _realism_tlas_binding();
+
+public:
+	virtual void realism_set_rt_instances(const LocalVector<RealismRTInstance> &p_instances) override;
+	virtual void realism_set_gi_lights(const LocalVector<RealismGILight> &p_lights) override { realism_gi_lights = p_lights; }
+	virtual bool realism_traces_local_shadows(RID p_environment) override;
+	const RendererRD::RealismRT::Stats *realism_rt_get_stats() const { return realism_rt ? &realism_rt->get_stats() : nullptr; }
+	const RendererRD::RealismGI::Stats *realism_gi_get_stats() const { return realism_gi ? &realism_gi->get_stats() : nullptr; }
+
+protected:
 	virtual void _render_buffers_debug_draw(const RenderDataRD *p_render_data) override;
 
 	virtual void _render_material(const Transform3D &p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, const PagedArray<RenderGeometryInstance *> &p_instances, RID p_framebuffer, const Rect2i &p_region, float p_exposure_normalization) override;

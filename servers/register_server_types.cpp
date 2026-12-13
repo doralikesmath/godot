@@ -71,6 +71,7 @@
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_device_binds.h"
 #endif // RD_ENABLED
+#include "servers/rendering/realism.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/shader_include_db.h"
 #include "servers/rendering/shader_types.h"
@@ -392,6 +393,15 @@ void register_server_types() {
 		MovieWriter::add_writer(writer_pngwav);
 	}
 
+	// Realism POC fork: one switchboard for the patched rendering features (settings, env, script API).
+	GDREGISTER_ABSTRACT_CLASS(Realism);
+	if (!Realism::get_singleton()) {
+		Realism::register_project_settings();
+		memnew(Realism);
+		Realism::get_singleton()->load_settings();
+	}
+	Engine::get_singleton()->add_singleton(Engine::Singleton("Realism", Realism::get_singleton(), "Realism"));
+
 	OS::get_singleton()->benchmark_end_measure("Servers", "Register Extensions");
 }
 
@@ -400,6 +410,9 @@ void unregister_server_types() {
 
 	ServersDebugger::deinitialize();
 	memdelete(shader_types);
+	if (Realism::get_singleton()) {
+		memdelete(Realism::get_singleton());
+	}
 	if constexpr (GD_IS_CLASS_ENABLED(MovieWriterPNGWAV)) {
 		memdelete(writer_pngwav);
 	}

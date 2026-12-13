@@ -68,6 +68,10 @@ Error RenderingContextDriverMetal::initialize() {
 	if (OS::get_singleton()->get_environment("MTL_CAPTURE_ENABLED") == "1" || OS::get_singleton()->get_environment("MTLCAPTURE_DESTINATION_DEVELOPER_TOOLS_ENABLE") == "1") {
 		capture_available = true;
 	}
+	// Realism fork: GODOT_MTL_CB_ERRORS=1 also needs the RenderingDevice labels (they name the faulting pass).
+	if (OS::get_singleton()->get_environment("GODOT_MTL_CB_ERRORS") == "1") {
+		capture_available = true;
+	}
 
 #if TARGET_OS_VISION && defined(MODULE_VISIONOS_XR_ENABLED)
 	// If visionOS XR module is not enabled, only windowed mode available

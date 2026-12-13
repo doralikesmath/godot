@@ -48,6 +48,7 @@
 /* permissions and limitations under the License.                         */
 /**************************************************************************/
 
+#include "servers/rendering/realism.h"
 #include "metal3_objects.h"
 
 #include "drivers/metal/metal_utils.h"
@@ -56,8 +57,58 @@
 #include "drivers/metal/rendering_shader_container_metal.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 
 using namespace MTL3;
+
+// Realism fork: report command buffers that end in an error. A GPU fault (e.g. a page fault on a freed or
+// non-resident resource) can leave later command buffers unexecuted, and then every frame fence times out
+// ("timeout waiting for fence") with no other message. At most 16 reports per run, on stderr (the handler
+// runs on a Metal thread). GODOT_MTL_CB_ERRORS=1 also asks Metal for each encoder's execution state and its
+// debug groups (the RenderingDevice labels), which names the faulting pass; that option has a small cost.
+static std::atomic<uint32_t> realism_cb_error_reports{ 0 };
+
+static bool realism_cb_error_detail() {
+	static const bool detail = []() {
+		const char *e = getenv("GODOT_MTL_CB_ERRORS");
+		return e != nullptr && e[0] == '1';
+	}();
+	return detail;
+}
+
+static void realism_report_cb_error(MTL::CommandBuffer *p_cb) {
+	if (p_cb->status() != MTL::CommandBufferStatusError) {
+		return;
+	}
+	Realism::gpu_error_epoch.fetch_add(1); // Lost work (e.g. acceleration-structure builds): the RT scene rebuilds.
+	const uint32_t n = realism_cb_error_reports.fetch_add(1);
+	if (n >= 16) {
+		return;
+	}
+	NS::Error *err = p_cb->error();
+	NS::String *desc = err ? err->localizedDescription() : nullptr;
+	fprintf(stderr, "Metal: command buffer error %u: %s (code %ld)\n", n, desc ? desc->utf8String() : "unknown", err ? long(err->code()) : 0L);
+	NS::Dictionary *info = err ? err->userInfo() : nullptr;
+	NS::Array *encoders = info ? info->object<NS::Array>(MTL::CommandBufferEncoderInfoErrorKey) : nullptr;
+	for (NS::UInteger i = 0; encoders && i < encoders->count(); i++) {
+		MTL::CommandBufferEncoderInfo *e = encoders->object<MTL::CommandBufferEncoderInfo>(i);
+		if (e == nullptr || e->errorState() == MTL::CommandEncoderErrorStateCompleted) {
+			continue;
+		}
+		const char *states[] = { "unknown", "completed", "affected", "pending", "faulted" };
+		const NS::Integer st = e->errorState();
+		fprintf(stderr, "  encoder %lu %s '%s'", (unsigned long)i, (st >= 0 && st <= 4) ? states[st] : "?", e->label() ? e->label()->utf8String() : "");
+		NS::Array *groups = e->debugSignposts();
+		for (NS::UInteger j = 0; groups && j < groups->count(); j++) {
+			NS::String *g = groups->object<NS::String>(j);
+			fprintf(stderr, " / %s", g ? g->utf8String() : "");
+		}
+		fprintf(stderr, "\n");
+	}
+	fflush(stderr);
+}
 
 MDCommandBuffer::MDCommandBuffer(MTL::CommandQueue *p_queue, ::RenderingDeviceDriverMetal *p_device_driver, MDLevelFences *p_level_fences) :
 		_scratch(p_device_driver->get_allocator()), queue(p_queue) {
@@ -165,10 +216,14 @@ void MDCommandBuffer::begin_label(const char *p_label_name, const Color &p_color
 			blit.encoder->pushDebugGroup(s.get());
 			break;
 	}
+	realism_labels.push_back(CharString(p_label_name)); // Realism fork: names the faulting pass in GPU error reports.
 	label_stack.push_back({ type, false });
 }
 
 void MDCommandBuffer::end_label() {
+	if (!realism_labels.is_empty()) {
+		realism_labels.resize(realism_labels.size() - 1);
+	}
 	if (label_stack.is_empty()) {
 		return;
 	}
@@ -194,6 +249,19 @@ void MDCommandBuffer::end_label() {
 			blit.encoder->popDebugGroup();
 			break;
 	}
+}
+
+void MDCommandBuffer::realism_label_encoder(MTL::CommandEncoder *p_encoder) {
+	if (p_encoder == nullptr || realism_labels.is_empty() || !realism_cb_error_detail()) {
+		return;
+	}
+	String l;
+	for (const CharString &c : realism_labels) {
+		l += (l.is_empty() ? "" : " > ") + String::utf8(c.get_data());
+	}
+	CharString u = l.utf8();
+	NS::SharedPtr<NS::String> s = NS::TransferPtr(NS::String::alloc()->init(u.get_data(), NS::UTF8StringEncoding));
+	p_encoder->setLabel(s.get());
 }
 
 void MDCommandBuffer::_pop_active_encoder_labels() {
@@ -253,17 +321,78 @@ void MDCommandBuffer::_end() {
 	}
 }
 
+void MDCommandBuffer::encode_acceleration_structure_build(MTL::AccelerationStructure *p_as, MTL::AccelerationStructureDescriptor *p_desc, MTL::Buffer *p_scratch, Span<MTL::Resource *const> p_read_resources) {
+	// Realism fork: acceleration structures are built in their own short-lived encoder.
+	end();
+	MTL::AccelerationStructureCommandEncoder *enc = command_buffer()->accelerationStructureCommandEncoder();
+	realism_label_encoder(enc);
+	if (p_read_resources.size() > 0) {
+		enc->useResources((const MTL::Resource *const *)p_read_resources.ptr(), p_read_resources.size(), MTL::ResourceUsageRead);
+	}
+	enc->buildAccelerationStructure(p_as, p_desc, p_scratch, 0);
+	enc->endEncoding();
+}
+
+void MDCommandBuffer::encode_acceleration_structure_refit(MTL::AccelerationStructure *p_as, MTL::AccelerationStructureDescriptor *p_desc, MTL::Buffer *p_scratch, Span<MTL::Resource *const> p_read_resources) {
+	// Realism fork (Q3 #15): in-place refit (destination nil = the source), in its own encoder like the builds.
+	end();
+	MTL::AccelerationStructureCommandEncoder *enc = command_buffer()->accelerationStructureCommandEncoder();
+	realism_label_encoder(enc);
+	if (p_read_resources.size() > 0) {
+		enc->useResources((const MTL::Resource *const *)p_read_resources.ptr(), p_read_resources.size(), MTL::ResourceUsageRead);
+	}
+	enc->refitAccelerationStructure(p_as, p_desc, nullptr, p_scratch, 0);
+	enc->endEncoding();
+}
+
+void MDCommandBuffer::encode_timestamp(MTL::CounterSampleBuffer *p_buffer, uint32_t p_index, MTL::Buffer *p_scratch, MTL::Event *p_event, uint64_t p_event_value) {
+	// Realism fork: Apple GPUs sample counters only at encoder (stage) boundaries. A timestamp is a
+	// 4-byte fill in its own blit encoder, sampled at the end of that encoder. Encoders that share no
+	// resource overlap freely under automatic hazard tracking, so an event signal + wait in the command
+	// buffer first drains all prior work (and holds back later work): the sample then reads like a
+	// bottom-of-pipe timestamp and sections between two timestamps measure their own work. With
+	// explicit barriers a queue barrier does the same. An encoder with no work at the end of a command
+	// buffer is dropped by Metal, hence the fill.
+	end();
+	if (p_event != nullptr) {
+		command_buffer()->encodeSignalEvent(p_event, p_event_value);
+		command_buffer()->encodeWait(p_event, p_event_value);
+	}
+	NS::SharedPtr<MTL::BlitPassDescriptor> pass = NS::TransferPtr(MTL::BlitPassDescriptor::alloc()->init());
+	MTL::BlitPassSampleBufferAttachmentDescriptor *att = pass->sampleBufferAttachments()->object(0);
+	att->setSampleBuffer(p_buffer);
+	att->setStartOfEncoderSampleIndex(MTL::CounterDontSample);
+	att->setEndOfEncoderSampleIndex(p_index);
+	MTL::BlitCommandEncoder *enc = command_buffer()->blitCommandEncoder(pass.get());
+	realism_label_encoder(enc); // Realism fork.
+	if (sync_mode == RDM::SyncMode::Barriers) {
+		GODOT_CLANG_WARNING_PUSH_AND_IGNORE("-Wunguarded-availability")
+		enc->barrierAfterQueueStages(MTL::StageAll, MTL::StageBlit);
+		GODOT_CLANG_WARNING_POP
+	}
+	enc->fillBuffer(p_scratch, NS::Range(0, 4), 0);
+	enc->endEncoding();
+}
+
 void MDCommandBuffer::_commit() {
 	end();
+	commandBuffer->addCompletedHandler(realism_report_cb_error); // Realism fork.
 	commandBuffer->commit();
 	commandBuffer.reset();
 	state_begin = false;
+	realism_labels.clear(); // Realism fork: debug groups end with their command buffer.
 }
 
 MTL::CommandBuffer *MDCommandBuffer::command_buffer() {
 	DEV_ASSERT(state_begin);
 	if (!commandBuffer) {
-		commandBuffer = NS::RetainPtr(queue->commandBuffer());
+		if (realism_cb_error_detail()) { // Realism fork: per-encoder execution state in error reports.
+			NS::SharedPtr<MTL::CommandBufferDescriptor> desc = NS::TransferPtr(MTL::CommandBufferDescriptor::alloc()->init());
+			desc->setErrorOptions(MTL::CommandBufferErrorOptionEncoderExecutionStatus);
+			commandBuffer = NS::RetainPtr(queue->commandBuffer(desc.get()));
+		} else {
+			commandBuffer = NS::RetainPtr(queue->commandBuffer());
+		}
 	}
 	return commandBuffer.get();
 }
@@ -383,6 +512,7 @@ void MDCommandBuffer::bind_pipeline(RDD::PipelineID p_pipeline) {
 			render.encoder = NS::RetainPtr(command_buffer()->renderCommandEncoder(render.desc.get()));
 			render.clear_arg_buffer_cache();
 			render.encoder_raster = MDRenderPipeline::RasterState();
+			realism_label_encoder(render.encoder.get()); // Realism fork.
 			_encode_residency(render.encoder.get());
 			_fence_wait(render.encoder.get());
 		}
@@ -459,6 +589,7 @@ MTL::BlitCommandEncoder *MDCommandBuffer::_ensure_blit_encoder() {
 
 	type = MDCommandBufferStateType::Blit;
 	blit.encoder = NS::RetainPtr(command_buffer()->blitCommandEncoder());
+	realism_label_encoder(blit.encoder.get()); // Realism fork.
 	_fence_wait(blit.encoder.get());
 
 	return blit.encoder.get();
@@ -896,6 +1027,7 @@ MTL::RenderCommandEncoder *MDCommandBuffer::get_new_render_encoder_with_descript
 	}
 
 	MTL::RenderCommandEncoder *enc = command_buffer()->renderCommandEncoder(p_desc);
+	realism_label_encoder(enc); // Realism fork.
 	_encode_residency(enc);
 	_fence_wait(enc);
 	return enc;
@@ -1377,6 +1509,7 @@ void MDCommandBuffer::render_next_subpass() {
 		render.encoder = NS::RetainPtr(command_buffer()->renderCommandEncoder(desc.get()));
 		render.clear_arg_buffer_cache();
 		render.encoder_raster = MDRenderPipeline::RasterState();
+		realism_label_encoder(render.encoder.get()); // Realism fork.
 		_encode_residency(render.encoder.get());
 		_fence_wait(render.encoder.get());
 
@@ -1617,6 +1750,7 @@ void MDCommandBuffer::_compute_set_dirty_state() {
 	if (compute.dirty.has_flag(ComputeState::DIRTY_PIPELINE)) {
 		if (!compute.encoder) {
 			compute.encoder = NS::RetainPtr(command_buffer()->computeCommandEncoder(MTL::DispatchTypeConcurrent));
+			realism_label_encoder(compute.encoder.get()); // Realism fork.
 			_encode_residency(compute.encoder.get());
 			_fence_wait(compute.encoder.get());
 		}
@@ -1887,6 +2021,9 @@ void MDCommandBuffer::_bind_uniforms_argument_buffers(MDUniformSet *p_set, MDSha
 
 	MTL::RenderCommandEncoder *enc = render.encoder.get();
 	render.resource_tracker.merge_from(p_set->usage_to_resources);
+	if (p_set->realism_accel_usage != ResourceUnused && device_driver->realism_declare_blas()) { // Realism fork.
+		render.resource_tracker.merge_from(device_driver->realism_live_blas_usage(p_set->realism_accel_usage));
+	}
 
 	const UniformSet &shader_set = p_shader->sets[p_set_index];
 
@@ -2028,6 +2165,16 @@ void MDCommandBuffer::_bind_uniforms_direct(MDUniformSet *p_set, MDShader *p_sha
 				NS::Range texture_range = { indexes.texture, count };
 				p_enc.set(objects, texture_range);
 			} break;
+			case RDD::UNIFORM_TYPE_ACCELERATION_STRUCTURE: { // Realism fork.
+				const RDM::AccelerationStructureInfo *accel = (const RDM::AccelerationStructureInfo *)uniform.ids[0].id;
+				if (p_enc.mode == DirectEncoder::COMPUTE) {
+					static_cast<MTL::ComputeCommandEncoder *>(p_enc.encoder)->setAccelerationStructure(accel->as.get(), indexes.buffer);
+				} else {
+					MTL::RenderCommandEncoder *re = static_cast<MTL::RenderCommandEncoder *>(p_enc.encoder);
+					re->setVertexAccelerationStructure(accel->as.get(), indexes.buffer);
+					re->setFragmentAccelerationStructure(accel->as.get(), indexes.buffer);
+				}
+			} break;
 			default: {
 				DEV_ASSERT(false);
 			}
@@ -2041,6 +2188,9 @@ void MDCommandBuffer::_bind_uniforms_argument_buffers_compute(MDUniformSet *p_se
 
 	MTL::ComputeCommandEncoder *enc = compute.encoder.get();
 	compute.resource_tracker.merge_from(p_set->usage_to_resources);
+	if (p_set->realism_accel_usage != ResourceUnused && device_driver->realism_declare_blas()) { // Realism fork.
+		compute.resource_tracker.merge_from(device_driver->realism_live_blas_usage(p_set->realism_accel_usage));
+	}
 
 	const UniformSet &shader_set = p_shader->sets[p_set_index];
 	if (!shader_set.active_stages.has_flag(RDD::SHADER_STAGE_COMPUTE_BIT)) {

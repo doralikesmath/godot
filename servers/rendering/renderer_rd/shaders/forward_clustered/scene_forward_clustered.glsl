@@ -878,6 +878,33 @@ void main() {
 #include "../half_inc.glsl"
 #include "scene_forward_clustered_inc.glsl"
 
+// Realism fork: ray queries in the fragment stage, compiled only on ray-query devices when the renderer
+// asks for them (REALISM_RAY_QUERY): sun visibility of transparent receivers when rt_shadows replaces
+// the directional shadow map. The extension stays inside the #if so no other variant carries RQ types.
+#if defined(REALISM_RAY_QUERY) && !defined(MODE_RENDER_SDF)
+#extension GL_EXT_ray_query : enable
+layout(set = 1, binding = 44) uniform accelerationStructureEXT realism_tlas;
+// Hit data for reflection rays of transparent surfaces (the GI records: albedo, normal matrix, triangle normals).
+struct RealismGIRecord {
+	vec3 albedo;
+	uint tri_offset;
+	vec3 nx;
+	uint flags;
+	vec3 ny;
+	uint emission_rg; // ddgi_emissive: emitted radiance, packHalf2x16 (r, g) and (b, 0)
+	vec3 nz;
+	uint emission_b;
+};
+layout(set = 1, binding = 47, std430) restrict readonly buffer RealismGIRecords {
+	RealismGIRecord data[];
+}
+realism_gi_records;
+layout(set = 1, binding = 48, std430) restrict readonly buffer RealismTriNormals {
+	uint data[];
+}
+realism_tri_normals;
+#endif
+
 /* Varyings */
 
 #if defined(TEXTURE_STREAMING) && !defined(MODE_RENDER_DEPTH) && (defined(UV_USED) || defined(STREAMING_LOD_USED))
@@ -1046,8 +1073,161 @@ layout(location = 2) out vec2 motion_vector;
 #define SPECULAR_SCHLICK_GGX
 #endif
 
+#if defined(REALISM_RAY_QUERY) && !defined(MODE_RENDER_SDF)
+// Realism fork (rt_local_shadows, plan #20): visibility of a point on a local light, one shadow ray per light and
+// pixel (TAA resolves the noise). p_vertex / p_normal / p_light_point / p_axis_* are in view space; the light's
+// point is jittered over a disc of radius p_radius around p_light_point (omni / spot), or over the rectangle
+// spanned by p_axis_a / p_axis_b (area lights; p_radius < 0). Opaque traversal; geometry that shouldn't block its
+// own lamp (bulbs, shades) uses cast_shadow off, as for shadow maps, or (with rt_gi running, whose parameter block
+// carries them) rt_local_near stops the ray short of the light and rt_local_cull = 1 skips the triangles a shadow map
+// drawn from the light would back-face cull (Godot winding from the GI records' normals; two-sided ones block).
+float realism_rt_local_visibility(vec3 p_vertex, vec3 p_normal, vec3 p_light_point, float p_radius, vec3 p_axis_a, vec3 p_axis_b) {
+	mat4 iv = transpose(mat4(scene_data_block.data.inv_view_matrix[0], scene_data_block.data.inv_view_matrix[1], scene_data_block.data.inv_view_matrix[2], vec4(0.0, 0.0, 0.0, 1.0)));
+	float g = scene_data_block.data.taa_frame_count;
+	float u1 = fract(52.9829189 * fract(dot(gl_FragCoord.xy + 7.13 * g, vec2(0.06711056, 0.00583715))));
+	float u2 = fract(52.9829189 * fract(dot(gl_FragCoord.yx + 2.71 * g, vec2(0.06711056, 0.00583715))) + 0.61803398875 * g);
+	vec3 target = p_light_point;
+	if (p_radius < 0.0) {
+		target += p_axis_a * (u1 - 0.5) + p_axis_b * (u2 - 0.5);
+	} else if (p_radius > 0.0) {
+		vec3 L = normalize(p_light_point - p_vertex);
+		vec3 t = normalize(abs(L.y) < 0.99 ? cross(L, vec3(0.0, 1.0, 0.0)) : cross(L, vec3(1.0, 0.0, 0.0)));
+		vec3 b = cross(L, t);
+		float r = sqrt(u1) * p_radius;
+		float phi = 6.28318530718 * u2;
+		target += (t * cos(phi) + b * sin(phi)) * r;
+	}
+	vec3 wp = (iv * vec4(p_vertex, 1.0)).xyz;
+	vec3 wn = normalize(mat3(iv) * p_normal);
+	vec3 wt = (iv * vec4(target, 1.0)).xyz;
+	vec3 o = wp + wn * (0.004 + 0.001 * length(p_vertex));
+	vec3 d = wt - o;
+	float len = length(d);
+	if (len < 0.02) {
+		return 1.0;
+	}
+	float tmax = len - max(realism_ddgi_block.data.local.x, 0.01);
+	if (tmax <= 0.001) {
+		return 1.0;
+	}
+	bool cull = realism_ddgi_block.data.local.y > 0.5;
+	rayQueryEXT rq;
+	rayQueryInitializeEXT(rq, realism_tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT | (cull ? gl_RayFlagsNoOpaqueEXT : gl_RayFlagsOpaqueEXT), 0x01, o, 0.0005, d / len, tmax);
+	for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(rq); rq_guard++) {
+		if (cull && rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+			RealismGIRecord rec = realism_gi_records.data[uint(rayQueryGetIntersectionInstanceIdEXT(rq, false))];
+			bool faces = false;
+			if (rec.tri_offset != 0xFFFFFFFFu && (rec.flags & 1u) == 0u) {
+				vec3 no = oct_to_vec3(unpackSnorm2x16(realism_tri_normals.data[rec.tri_offset + uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false))]));
+				faces = dot(vec3(dot(rec.nx, no), dot(rec.ny, no), dot(rec.nz, no)), d) < 0.0;
+			}
+			if (!faces) {
+				rayQueryConfirmIntersectionEXT(rq);
+			}
+		}
+	}
+	return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
+}
+#endif
+
 #include "../scene_forward_gi_inc.glsl"
 #include "../scene_forward_lights_inc.glsl"
+
+// Realism fork: DDGI probe-volume sampling (rt_gi).
+#define ddgi realism_ddgi_block.data
+#define DDGI_SAMPLER SAMPLER_LINEAR_CLAMP
+#define DDGI_PROBE_DATA(m_texel) texelFetch(sampler2D(ddgi_probe_data, SAMPLER_NEAREST_CLAMP), m_texel, 0)
+#include "../realism_ddgi_inc.glsl"
+
+// The scale of a volume sample in this pass: the ambient gain, times this pass's exposure when the volume is stored
+// without the camera exposure (ddgi_unexposed): the main view's camera exposure, 1 in a reflection-probe capture (whose
+// lights carry no exposure either; the probe is scaled by the view's exposure when sampled).
+float realism_ddgi_scale() {
+	return realism_ddgi_block.data.bias.w * (((realism_ddgi_block.data.misc.w & DDGI_FLAG_UNEXPOSED) != 0u) ? scene_data_block.data.emissive_exposure_normalization : 1.0);
+}
+
+#ifdef REALISM_RAY_QUERY
+// Realism fork: one shadow ray toward a jittered point on the sun disc (TAA resolves the noise).
+// Masked geometry is traced as opaque here (no alpha programs in the scene shader).
+float realism_rt_sun_visibility(vec3 p_world_pos, vec3 p_light_dir_world, float p_size) {
+	float tan_half = p_size > 0.0 ? tan(0.5 * acos(clamp(1.0 - p_size, -1.0, 1.0))) : 0.0052;
+	vec3 L = normalize(p_light_dir_world);
+	vec3 t = normalize(abs(L.y) < 0.99 ? cross(L, vec3(0.0, 1.0, 0.0)) : cross(L, vec3(1.0, 0.0, 0.0)));
+	vec3 b = cross(L, t);
+	float g = scene_data_block.data.taa_frame_count;
+	float u1 = fract(52.9829189 * fract(dot(gl_FragCoord.xy + 5.588238 * g, vec2(0.06711056, 0.00583715))));
+	float u2 = fract(52.9829189 * fract(dot(gl_FragCoord.yx + 3.17 * g, vec2(0.06711056, 0.00583715))) + 0.61803398875 * g);
+	float r = sqrt(u1);
+	float phi = 6.28318530718 * u2;
+	vec3 dir = normalize(L + (t * (r * cos(phi)) + b * (r * sin(phi))) * tan_half);
+	rayQueryEXT rq;
+	// Transparent receivers are not in the TLAS (blended surfaces are skipped), so no self-hits.
+	rayQueryInitializeEXT(rq, realism_tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT | gl_RayFlagsOpaqueEXT, 0x01, p_world_pos + L * 0.002, 0.0005, dir, 2000.0);
+	for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(rq); rq_guard++) {
+	}
+	return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
+}
+
+// Realism fork: one mirror-direction reflection ray for transparent surfaces (glass), lit at the hit like the
+// RT reflection pass: albedo x (directional lights with a shadow ray + the DDGI volume when it runs); misses
+// read the sky radiance. Opaque traversal (masked geometry blocks). World-space ray, view-space sky lookup.
+vec3 realism_rt_glass_reflection(vec3 p_world_pos, vec3 p_world_dir, vec3 p_view_dir, float p_roughness, mat3 p_view_to_world) {
+	rayQueryEXT rq;
+	rayQueryInitializeEXT(rq, realism_tlas, gl_RayFlagsOpaqueEXT, 0x01, p_world_pos + p_world_dir * 0.002, 0.001, p_world_dir, 200.0);
+	for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(rq); rq_guard++) {
+	}
+	if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+		vec3 ref_vec = scene_data_block.data.radiance_inverse_xform * p_view_dir;
+		vec2 ref_uv = vec3_to_oct_with_border(ref_vec, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
+#ifdef USE_RADIANCE_OCTMAP_ARRAY
+		vec3 sky = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ref_uv, floor(sqrt(p_roughness) * MAX_ROUGHNESS_LOD)), 0.0).rgb;
+#else
+		vec3 sky = textureLod(sampler2D(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), ref_uv, sqrt(p_roughness) * MAX_ROUGHNESS_LOD).rgb;
+#endif
+		return sky * scene_data_block.data.IBL_exposure_normalization;
+	}
+	float t = rayQueryGetIntersectionTEXT(rq, true);
+	RealismGIRecord rec = realism_gi_records.data[uint(rayQueryGetIntersectionInstanceIdEXT(rq, true))];
+	uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+	vec3 hn = -p_world_dir;
+	if (rec.tri_offset != 0xFFFFFFFFu) {
+		vec3 no = oct_to_vec3(unpackSnorm2x16(realism_tri_normals.data[rec.tri_offset + prim]));
+		hn = normalize(vec3(dot(rec.nx, no), dot(rec.ny, no), dot(rec.nz, no)));
+	}
+	if (dot(hn, p_world_dir) > 0.0) {
+		hn = -hn;
+	}
+	vec3 hit = p_world_pos + p_world_dir * t;
+	vec3 light = vec3(0.0);
+	for (uint i = 0u; i < min(scene_data_block.data.directional_light_count, uint(MAX_DIRECTIONAL_LIGHT_DATA_STRUCTS)); i++) {
+		vec3 L = normalize(p_view_to_world * directional_lights.data[i].direction);
+		float ndl = dot(hn, L);
+		if (ndl <= 0.0) {
+			continue;
+		}
+		float vis = 1.0;
+		if (directional_lights.data[i].shadow_opacity > 0.001) {
+			rayQueryEXT sq;
+			rayQueryInitializeEXT(sq, realism_tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT | gl_RayFlagsOpaqueEXT, 0x01, hit + hn * 0.01, 0.0005, L, 2000.0);
+			for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(sq); rq_guard++) {
+			}
+			vis = rayQueryGetIntersectionTypeEXT(sq, true) != gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 - directional_lights.data[i].shadow_opacity : 1.0;
+		}
+		light += directional_lights.data[i].color * directional_lights.data[i].energy * (ndl * vis / M_PI);
+	}
+	vec3 glow = vec3(0.0);
+	if (bool(scene_data_block.data.flags & SCENE_DATA_FLAGS_REALISM_DDGI)) {
+		light += ddgi_sample_irradiance(hit, hn, -p_world_dir).rgb * realism_ddgi_scale();
+		if (realism_ddgi_block.data.extra.y > 0.0 && (rec.emission_rg | rec.emission_b) != 0u) { // ddgi_emissive
+			glow = vec3(unpackHalf2x16(rec.emission_rg), unpackHalf2x16(rec.emission_b).x) * realism_ddgi_block.data.extra.y *
+					(((realism_ddgi_block.data.misc.w & DDGI_FLAG_UNEXPOSED) != 0u) ? scene_data_block.data.emissive_exposure_normalization : 1.0);
+		}
+	} else {
+		light += scene_data_block.data.ambient_light_color_energy.rgb;
+	}
+	return rec.albedo * light + glow;
+}
+#endif
 
 #endif //!defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
 
@@ -1734,6 +1914,36 @@ void fragment_shader(in SceneData scene_data) {
 		indirect_specular_light *= scene_data.IBL_exposure_normalization;
 		indirect_specular_light *= horizon * horizon;
 		indirect_specular_light *= scene_data.ambient_light_color_energy.a;
+		// Realism fork (ddgi_specular): the sky is only visible where the GI volume sees it. Indoors the open-sky
+		// specular washed rooms out once SDFGI was off. Occlude it by the volume: visibility = volume irradiance /
+		// blurred sky in the reflection direction (1 outdoors keeps the sharp sky), and fill the occluded part with
+		// the volume's irradiance (the room's colour, blurred).
+		if (bool(scene_data.flags & SCENE_DATA_FLAGS_REALISM_DDGI) && realism_ddgi_block.data.ambient.w > 0.0
+#ifdef USE_LIGHTMAP
+				&& !bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP)
+#endif
+		) {
+			vec3 spec_dir_world = normalize(mat3(inv_view_matrix) * mix(reflect(-view, normal), normal, roughness * roughness));
+			vec4 spec_ddgi = ddgi_sample_irradiance((inv_view_matrix * vec4(vertex, 1.0)).xyz, spec_dir_world, normalize(mat3(inv_view_matrix) * view));
+			vec3 spec_irr = spec_ddgi.rgb * realism_ddgi_scale();
+			vec2 blur_uv = vec3_to_oct_with_border(ref_vec, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
+#ifdef USE_RADIANCE_OCTMAP_ARRAY
+			vec3 sky_blur = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(blur_uv, MAX_ROUGHNESS_LOD), 0.0).rgb;
+#else
+			vec3 sky_blur = textureLod(sampler2D(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), blur_uv, MAX_ROUGHNESS_LOD).rgb;
+#endif
+			sky_blur *= scene_data.IBL_exposure_normalization * scene_data.ambient_light_color_energy.a;
+			float sky_l = dot(sky_blur, vec3(0.2126, 0.7152, 0.0722));
+			float vis = clamp(dot(spec_irr, vec3(0.2126, 0.7152, 0.0722)) / max(sky_l, 1e-4), 0.0, 1.0);
+			vec3 occluded = indirect_specular_light * vis + spec_irr * (1.0 - vis) * horizon * horizon;
+			if ((realism_ddgi_block.data.misc.w & DDGI_FLAG_SPEC_FILL) != 0u) {
+				// ddgi_specular_fill: vis = volume / sky luminance, so sky * vis alone already carries the volume's
+				// light; adding the fill on top counted it about twice indoors (vis << 1). The blend below keeps
+				// the volume's luminance at any vis: the volume's colour indoors, the sharp sky outdoors.
+				occluded = mix(spec_irr * horizon * horizon, indirect_specular_light * vis, vis);
+			}
+			indirect_specular_light = mix(indirect_specular_light, occluded, spec_ddgi.a * realism_ddgi_block.data.ambient.w);
+		}
 	} else if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_REFLECTION_COLOR)) {
 		indirect_specular_light = scene_data.reflection_color.rgb;
 	}
@@ -1770,6 +1980,12 @@ void fragment_shader(in SceneData scene_data) {
 #ifdef LIGHT_CLEARCOAT_USED
 	vec3 cc_specular_light = vec3(0.0);
 	vec3 cc_ref_vec = vec3(0.0);
+	if (bool(scene_data.flags & SCENE_DATA_FLAGS_REALISM_ENGINE_FIXES)) {
+		// Realism fork: the stock code only sets the clearcoat reflection vector inside the sky-reflection branch,
+		// so with sky reflections disabled reflection probes sampled clearcoat along a zero vector.
+		cc_ref_vec = reflect(-view, geo_normal);
+		cc_ref_vec = mix(cc_ref_vec, geo_normal, mix(0.001, 0.1, clearcoat_roughness));
+	}
 
 	if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_REFLECTION_CUBEMAP)) {
 		cc_ref_vec = reflect(-view, geo_normal);
@@ -2103,6 +2319,11 @@ void fragment_shader(in SceneData scene_data) {
 		ao_light_affect = mix(ao_light_affect, max(ao_light_affect, implementation_data.ssao_light_affect), implementation_data.ssao_ao_affect);
 	}
 
+	// Realism fork: short-range ray-traced AO; it also darkens lightmapped ambient (hybrid mode's moving-object occlusion).
+	if (bool(scene_data.flags & SCENE_DATA_FLAGS_REALISM_RT_AO)) {
+		ao = min(ao, texelFetch(sampler2D(realism_rt_ao, SAMPLER_NEAREST_CLAMP), ivec2(gl_FragCoord.xy), 0).r);
+	}
+
 	{ // process reflections
 
 		vec4 reflection_accum = vec4(0.0, 0.0, 0.0, 0.0);
@@ -2202,6 +2423,35 @@ void fragment_shader(in SceneData scene_data) {
 			ambient_light = ambient_accum.rgb;
 		}
 #endif
+	}
+
+	// Realism fork: the ray-traced DDGI volume replaces the ambient light (sky / SH capture / SDFGI /
+	// probe ambient) of every instance without a baked lightmap.
+	if (bool(scene_data.flags & SCENE_DATA_FLAGS_REALISM_DDGI)) {
+#ifdef USE_LIGHTMAP
+		if (!bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP))
+#endif
+		{
+			vec3 ddgi_pos = (inv_view_matrix * vec4(vertex, 1.0)).xyz;
+			vec4 rtg = vec4(0.0);
+			if (bool(scene_data.flags & SCENE_DATA_FLAGS_REALISM_RT_GATHER)) {
+				// The final gather or the world cache's screen pass (opaque passes): the pixel's whole indirect diffuse light
+				// (a = 1), already blended with the volume where needed.
+				rtg = texelFetch(sampler2D(realism_rt_gather, SAMPLER_NEAREST_CLAMP), ivec2(gl_FragCoord.xy), 0);
+			}
+			if (rtg.a >= 0.999) {
+				// No volume sample here (8 probes): only its coverage (fading to the original ambient outside the grid).
+				vec3 grid_max = ddgi.grid_origin.xyz + vec3(ddgi.grid_counts.xyz - 1) * ddgi.grid_spacing.xyz;
+				vec3 outside = max(max(ddgi.grid_origin.xyz - ddgi_pos, ddgi_pos - grid_max), vec3(0.0)) / ddgi.grid_spacing.xyz;
+				ambient_light = mix(ambient_light, rtg.rgb, 1.0 - clamp(max(outside.x, max(outside.y, outside.z)), 0.0, 1.0));
+			} else {
+				vec3 ddgi_normal = normalize(mat3(inv_view_matrix) * indirect_normal);
+				vec3 ddgi_view = normalize(mat3(inv_view_matrix) * view);
+				vec4 ddgi_irr = ddgi_sample_irradiance(ddgi_pos, ddgi_normal, ddgi_view);
+				ambient_light = mix(ambient_light, ddgi_irr.rgb * realism_ddgi_scale(), ddgi_irr.a);
+				ambient_light = mix(ambient_light, rtg.rgb, rtg.a * ddgi_irr.a);
+			}
+		}
 	}
 
 	//finalize ambient light here
@@ -2307,6 +2557,20 @@ void fragment_shader(in SceneData scene_data) {
 			// Alpha is premultiplied.
 			indirect_specular_light = indirect_specular_light * (1.0 - ssr.a) + ssr.rgb;
 		}
+
+		// Realism fork: ray-traced reflections replace the probe / SSR specular where the surface is smooth enough.
+		if (bool(scene_data.flags & SCENE_DATA_FLAGS_REALISM_RT_REFLECTIONS)) {
+			vec4 rtr = texelFetch(sampler2D(realism_rt_reflection, SAMPLER_NEAREST_CLAMP), ivec2(gl_FragCoord.xy), 0);
+			indirect_specular_light = mix(indirect_specular_light, rtr.rgb, rtr.a);
+		}
+#ifdef REALISM_RAY_QUERY
+		// Realism fork: transparent surfaces (glass) trace their own mirror reflection (no screen buffer to use).
+		if (sc_realism_rq_glass() && bool(scene_data.flags & SCENE_DATA_FLAGS_REALISM_RT_GLASS_REFLECTIONS) && roughness < 0.5) {
+			vec3 glass_ref_view = normalize(reflect(-view, normal));
+			vec3 glass_rt = realism_rt_glass_reflection((inv_view_matrix * vec4(vertex, 1.0)).xyz, normalize(mat3(inv_view_matrix) * glass_ref_view), glass_ref_view, roughness, mat3(inv_view_matrix));
+			indirect_specular_light = mix(glass_rt, indirect_specular_light, smoothstep(0.3, 0.5, roughness));
+		}
+#endif
 	}
 #endif // AMBIENT_LIGHT_DISABLED
 
@@ -2402,6 +2666,7 @@ void fragment_shader(in SceneData scene_data) {
 		if (shadowmask_mode != LIGHTMAP_SHADOWMASK_MODE_ONLY) {
 #endif // USE_LIGHTMAP
 
+		bool realism_rt_used = false; // Realism fork: the RT mask replaces one light's shadow (the sun).
 #ifdef USE_VERTEX_LIGHTING
 			// Only process the first light's shadow for vertex lighting.
 			for (uint i = 0; i < 1; i++) {
@@ -2422,7 +2687,11 @@ void fragment_shader(in SceneData scene_data) {
 
 				float shadow = 1.0;
 
-				if (directional_lights.data[i].shadow_opacity > 0.001) {
+				// Realism fork: the first shadowed directional light gets ray-traced visibility (the RT mask in
+				// the opaque pass, a ray query in non-opaque passes) and skips the shadow map entirely.
+				bool realism_rt_light = !realism_rt_used && directional_lights.data[i].shadow_opacity > 0.001 && bool(scene_data.flags & (SCENE_DATA_FLAGS_REALISM_RT_SHADOW | SCENE_DATA_FLAGS_REALISM_RT_ALPHA_SHADOW));
+
+				if (directional_lights.data[i].shadow_opacity > 0.001 && !realism_rt_light) {
 					float depth_z = -vertex.z;
 					vec3 light_dir = directional_lights.data[i].direction;
 					vec3 base_normal_bias = geo_normal * (1.0 - max(0.0, dot(light_dir, -geo_normal)));
@@ -2638,6 +2907,19 @@ void fragment_shader(in SceneData scene_data) {
 					}
 				} // shadows
 
+				if (realism_rt_light) {
+					if (bool(scene_data.flags & SCENE_DATA_FLAGS_REALISM_RT_SHADOW)) {
+						shadow = texelFetch(sampler2D(realism_rt_shadow_mask, SAMPLER_NEAREST_CLAMP), ivec2(gl_FragCoord.xy), 0).r; // Opaque pass.
+					}
+#ifdef REALISM_RAY_QUERY
+					else if (sc_realism_rq_sun()) {
+						shadow = realism_rt_sun_visibility((inv_view_matrix * vec4(vertex, 1.0)).xyz, mat3(inv_view_matrix) * directional_lights.data[i].direction, directional_lights.data[i].size);
+					}
+#endif
+					shadow = mix(1.0, shadow, directional_lights.data[i].shadow_opacity);
+					realism_rt_used = true;
+				}
+
 				if (i < 4) {
 					shadow0 |= uint(clamp(shadow * 255.0, 0.0, 255.0)) << (i * 8);
 				} else {
@@ -2788,6 +3070,21 @@ void fragment_shader(in SceneData scene_data) {
 	}
 
 #ifndef USE_VERTEX_LIGHTING
+#if defined(REALISM_LOCAL_MASK) && !defined(MODE_RENDER_SDF)
+	// Realism fork (rt_local_light_cull): this tile's light mask (the shadowed lights found blocked over the whole tile
+	// are skipped; the many-light ratio carries the light of every visible one).
+	uint realism_cull_base = 0u;
+	if (bool(scene_data.flags & SCENE_DATA_FLAGS_REALISM_RT_LOCAL_STOCH)) {
+		uint realism_tiles_x = realism_light_mask.data[0];
+		if (realism_tiles_x != 0u) {
+			uvec2 realism_tile = uvec2(gl_FragCoord.xy) >> 4u;
+			realism_cull_base = 4u + (realism_tile.y * realism_tiles_x + realism_tile.x) * 3u * realism_light_mask.data[1];
+		}
+	}
+#define REALISM_CULL_MASK(m_type, m_word) if (realism_cull_base != 0u && (m_word) < realism_light_mask.data[1]) { mask &= realism_light_mask.data[realism_cull_base + (m_type) * realism_light_mask.data[1] + (m_word)]; }
+#else
+#define REALISM_CULL_MASK(m_type, m_word)
+#endif
 	{ //omni lights
 
 		uint cluster_omni_offset = cluster_offset;
@@ -2805,6 +3102,7 @@ void fragment_shader(in SceneData scene_data) {
 		for (uint i = item_from; i < item_to; i++) {
 			uint mask = cluster_buffer.data[cluster_omni_offset + i];
 			mask &= cluster_get_range_clip_mask(i, item_min, item_max);
+			REALISM_CULL_MASK(0u, i)
 
 			uint merged_mask = subgroupBroadcastFirst(subgroupOr(mask));
 			while (merged_mask != 0) {
@@ -2866,6 +3164,7 @@ void fragment_shader(in SceneData scene_data) {
 		for (uint i = item_from; i < item_to; i++) {
 			uint mask = cluster_buffer.data[cluster_spot_offset + i];
 			mask &= cluster_get_range_clip_mask(i, item_min, item_max);
+			REALISM_CULL_MASK(1u, i)
 
 			uint merged_mask = subgroupBroadcastFirst(subgroupOr(mask));
 			while (merged_mask != 0) {
@@ -2927,6 +3226,7 @@ void fragment_shader(in SceneData scene_data) {
 		for (uint i = item_from; i < item_to; i++) {
 			uint mask = cluster_buffer.data[cluster_area_offset + i];
 			mask &= cluster_get_range_clip_mask(i, item_min, item_max);
+			REALISM_CULL_MASK(2u, i)
 
 			uint merged_mask = subgroupBroadcastFirst(subgroupOr(mask));
 			while (merged_mask != 0) {

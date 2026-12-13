@@ -42,6 +42,18 @@ class RenderSceneDataRD : public RenderSceneData {
 public:
 	bool calculate_motion_vectors = false;
 
+	uint32_t realism_flags = 0; // Realism fork: OR'ed into the UBO flags of the next update_ubo().
+	static constexpr uint32_t REALISM_FLAG_RT_SHADOW = 1u << 9; // == SCENE_DATA_FLAGS_REALISM_RT_SHADOW
+	static constexpr uint32_t REALISM_FLAG_DDGI = 1u << 10; // == SCENE_DATA_FLAGS_REALISM_DDGI
+	static constexpr uint32_t REALISM_FLAG_RT_ALPHA_SHADOW = 1u << 11; // == SCENE_DATA_FLAGS_REALISM_RT_ALPHA_SHADOW
+	static constexpr uint32_t REALISM_FLAG_RT_REFLECTIONS = 1u << 12; // == SCENE_DATA_FLAGS_REALISM_RT_REFLECTIONS
+	static constexpr uint32_t REALISM_FLAG_RT_AO = 1u << 13; // == SCENE_DATA_FLAGS_REALISM_RT_AO
+	static constexpr uint32_t REALISM_FLAG_RT_LOCAL_SHADOWS = 1u << 17; // == SCENE_DATA_FLAGS_REALISM_RT_LOCAL_SHADOWS
+	static constexpr uint32_t REALISM_FLAG_RT_GATHER = 1u << 16; // == SCENE_DATA_FLAGS_REALISM_RT_GATHER
+	static constexpr uint32_t REALISM_FLAG_RT_LOCAL_STOCH = 1u << 18; // == SCENE_DATA_FLAGS_REALISM_RT_LOCAL_STOCH
+	static constexpr uint32_t REALISM_FLAG_RT_LOCAL_STOCH_ALPHA = 1u << 19; // == SCENE_DATA_FLAGS_REALISM_RT_LOCAL_STOCH_ALPHA
+	static constexpr uint32_t REALISM_FLAG_RT_GLASS_REFLECTIONS = 1u << 14; // == SCENE_DATA_FLAGS_REALISM_RT_GLASS_REFLECTIONS
+	static constexpr uint32_t REALISM_FLAG_ENGINE_FIXES = 1u << 15; // == SCENE_DATA_FLAGS_REALISM_ENGINE_FIXES
 	Transform3D cam_transform;
 	Projection cam_projection;
 	Vector2 taa_jitter;
@@ -112,6 +124,7 @@ private:
 		SCENE_DATA_FLAGS_USE_UV2_MATERIAL = 1 << 6,
 		SCENE_DATA_FLAGS_USE_PANCAKE_SHADOWS = 1 << 7,
 		SCENE_DATA_FLAGS_IN_SHADOW_PASS = 1 << 8, // Only used by Forward+ renderer.
+		SCENE_DATA_FLAGS_REALISM_RT_SHADOW = 1 << 9, // Realism fork: sun visibility comes from the RT shadow mask (opaque pass).
 		SCENE_DATA_FLAGS_MAX
 	};
 

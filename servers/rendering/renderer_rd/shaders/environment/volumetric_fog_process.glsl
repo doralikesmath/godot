@@ -191,8 +191,88 @@ layout(set = 0, binding = 15, std140) uniform Params {
 	mat4 to_prev_view;
 
 	mat3 radiance_inverse_xform;
+
+	vec4 realism_cam_origin; // Realism fork: xyz = camera position (world); w unused.
+	vec4 realism_sun; // Realism fork (rt_fog_shadows): x > 0.5 = trace the first shadowed directional light; y > 0.5 = rt_fog_occlusion; z = max ray length; w > 0.5 = fog_ray_length.
+	vec4 realism_gi; // Realism fork (rt_fog_gi): x = weight of the DDGI volume as the ambient light; y = phase-aware weight (rt_fog_gi_phase); zw unused.
 }
 params;
+
+#if defined(REALISM_RAY_QUERY) && defined(MODE_DENSITY)
+// Realism fork (rt_fog_shadows, plan #19): the sun's visibility per froxel by ray query, for when the directional
+// shadow map is skipped (rt_shadows). One ray per froxel and frame toward a point on the sun disc; the froxel position
+// and the disc point change every frame, and the fog's temporal reprojection averages them (soft shafts).
+#extension GL_EXT_ray_query : enable
+layout(set = 2, binding = 0) uniform accelerationStructureEXT realism_tlas;
+
+// Realism fork (rt_fog_gi): the DDGI volume (rt_gi) as the fog's ambient light: sky through the openings and bounce
+// light, with the probes' visibility, instead of the environment's uniform ambient.
+#include "../realism_ddgi_data_inc.glsl"
+layout(set = 2, binding = 1) uniform texture2D ddgi_irradiance_atlas;
+layout(set = 2, binding = 2) uniform texture2D ddgi_distance_atlas;
+layout(set = 2, binding = 3) uniform texture2D ddgi_probe_data;
+layout(set = 2, binding = 4, std140) uniform RealismFogDDGI {
+	DDGIParamsData data;
+}
+realism_fog_ddgi;
+#define ddgi realism_fog_ddgi.data
+#include "../realism_ddgi_inc.glsl"
+
+// Mean incoming radiance at p_wp (the in-scattered radiance of an isotropic medium): the probes' irradiance texels
+// (E / pi) averaged over the 6 axis directions, trilinear over the 8 surrounding probes with Chebyshev visibility
+// (no surface normal, so no wrap or behind-plane weights). r_coverage: 1 inside the volume, 0 one cell outside.
+// p_dir_w: the incoming direction to favour (world; the view ray for forward scattering) and p_aniso its weight
+// (|g| x rt_fog_gi_phase): the in-scattered radiance is approximated as mix(the mean over 6 axes (isotropic part),
+// the probe's cosine-lobe radiance around p_dir_w, p_aniso), as Godot does for the sky.
+vec3 realism_fog_ddgi_radiance(vec3 p_wp, vec3 p_dir_w, float p_aniso, out float r_coverage) {
+	vec3 spacing = ddgi.grid_spacing.xyz;
+	vec3 grid_max = ddgi.grid_origin.xyz + vec3(ddgi.grid_counts.xyz - 1) * spacing;
+	vec3 outside = max(max(ddgi.grid_origin.xyz - p_wp, p_wp - grid_max), vec3(0.0)) / spacing;
+	r_coverage = 1.0 - clamp(max(outside.x, max(outside.y, outside.z)), 0.0, 1.0);
+	if (r_coverage <= 0.0 || ddgi.grid_counts.w <= 0) {
+		r_coverage = 0.0;
+		return vec3(0.0);
+	}
+	ivec3 base = clamp(ivec3(floor((p_wp - ddgi.grid_origin.xyz) / spacing)), ivec3(0), ddgi.grid_counts.xyz - 1);
+	vec3 alpha = clamp((p_wp - ddgi_probe_grid_position(base)) / spacing, vec3(0.0), vec3(1.0));
+	const vec3 axes[6] = vec3[](vec3(1.0, 0.0, 0.0), vec3(-1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, -1.0, 0.0), vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, -1.0));
+	vec3 sum = vec3(0.0);
+	float wsum = 0.0;
+	for (int i = 0; i < 8; i++) {
+		ivec3 offs = ivec3(i, i >> 1, i >> 2) & ivec3(1);
+		ivec3 coords = clamp(base + offs, ivec3(0), ddgi.grid_counts.xyz - 1);
+		int index = ddgi_probe_index(coords);
+		vec4 pdata = texelFetch(sampler2D(ddgi_probe_data, linear_sampler), ddgi_probe_texel(index), 0);
+		if (pdata.w < 0.5) {
+			continue; // inactive (inside geometry)
+		}
+		vec3 probe_pos = ddgi_probe_grid_position(coords) + pdata.xyz;
+		vec3 tri = max(vec3(0.001), mix(1.0 - alpha, alpha, vec3(offs)));
+		float w = tri.x * tri.y * tri.z;
+		vec3 d = p_wp - probe_pos;
+		float dist = length(d);
+		vec2 m = textureLod(sampler2D(ddgi_distance_atlas, linear_sampler), ddgi_atlas_uv(index, d / max(dist, 1e-5), ddgi.atlas.z, ddgi.atlas_inv_size.zw), 0.0).rg;
+		if (dist > m.x) {
+			float variance = abs(m.x * m.x - m.y);
+			float dd = dist - m.x;
+			float cheb = variance / (variance + dd * dd);
+			w *= max(0.05, cheb * cheb * cheb);
+		}
+		vec3 irr = vec3(0.0);
+		for (int a = 0; a < 6; a++) {
+			irr += textureLod(sampler2D(ddgi_irradiance_atlas, linear_sampler), ddgi_atlas_uv(index, axes[a], ddgi.atlas.y, ddgi.atlas_inv_size.xy), 0.0).rgb;
+		}
+		irr /= 6.0;
+		if (p_aniso > 0.0) {
+			vec3 lobe = textureLod(sampler2D(ddgi_irradiance_atlas, linear_sampler), ddgi_atlas_uv(index, p_dir_w, ddgi.atlas.y, ddgi.atlas_inv_size.xy), 0.0).rgb;
+			irr = mix(irr, lobe, p_aniso);
+		}
+		sum += irr * w;
+		wsum += w;
+	}
+	return wsum > 0.0 ? sum / wsum * DDGI_VIEW_SCALE(ddgi) : vec3(0.0);
+}
+#endif
 #ifndef MODE_COPY
 layout(set = 0, binding = 16) uniform texture3D prev_density_texture;
 
@@ -233,6 +313,44 @@ vec3 hash3f(uvec3 x) {
 	x = (x >> 16) ^ x;
 	return vec3(x & 0xFFFFF) / vec3(float(0xFFFFF));
 }
+
+#if defined(REALISM_RAY_QUERY) && defined(MODE_DENSITY)
+float realism_fog_sun_visibility(vec3 p_view_pos, vec3 p_light_dir_view, float p_size, ivec3 p_cell) {
+	// The sun disc as in the scene shader's realism_rt_sun_visibility.
+	float tan_half = p_size > 0.0 ? tan(0.5 * acos(clamp(1.0 - p_size, -1.0, 1.0))) : 0.0052;
+	mat3 rot = mat3(params.cam_rotation);
+	vec3 wp = rot * p_view_pos + params.realism_cam_origin.xyz;
+	vec3 L = normalize(rot * p_light_dir_view);
+	vec3 t = normalize(abs(L.y) < 0.99 ? cross(L, vec3(0.0, 1.0, 0.0)) : cross(L, vec3(1.0, 0.0, 0.0)));
+	vec3 b = cross(L, t);
+	uint f = params.temporal_frame;
+	vec3 h = hash3f(uvec3(p_cell) * uvec3(3u, 5u, 7u) + uvec3(f * 1663u, f * 2939u, f * 4783u));
+	float r = sqrt(h.x) * tan_half;
+	float phi = 6.28318530718 * h.y;
+	vec3 dir = normalize(L + (t * cos(phi) + b * sin(phi)) * r);
+	if (params.realism_sun.y > 0.5) {
+		// rt_fog_occlusion: a froxel sample that the camera can't see (inside a wall or slab, or beyond it) gets no sun.
+		// Froxels straddle walls; without this the sunlit outside half of a wall-side froxel bleeds into the room
+		// through the volume's trilinear filtering (bright seams along walls and ceilings).
+		vec3 to_cam = params.realism_cam_origin.xyz - wp;
+		float dc = length(to_cam);
+		if (dc > 0.01) {
+			rayQueryEXT cq;
+			rayQueryInitializeEXT(cq, realism_tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT | gl_RayFlagsOpaqueEXT, 0x01, wp, 0.001, to_cam / dc, dc - 0.05);
+			for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(cq); rq_guard++) {
+			}
+			if (rayQueryGetIntersectionTypeEXT(cq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+				return 0.0;
+			}
+		}
+	}
+	rayQueryEXT rq;
+	rayQueryInitializeEXT(rq, realism_tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT | gl_RayFlagsOpaqueEXT, 0x01, wp, 0.001, dir, params.realism_sun.z);
+	for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(rq); rq_guard++) {
+	}
+	return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
+}
+#endif
 
 float get_omni_attenuation(float dist, float inv_range, float decay) {
 	float nd = dist * inv_range;
@@ -395,11 +513,22 @@ void main() {
 	//compute directional lights
 
 	if (total_density > 0.00005) {
+#if defined(REALISM_RAY_QUERY) && defined(MODE_DENSITY)
+		bool realism_rt_sun = params.realism_sun.x > 0.5;
+#endif
 		for (uint i = 0; i < params.directional_light_count; i++) {
 			if (directional_lights.data[i].volumetric_fog_energy > 0.001) {
 				vec3 shadow_attenuation = vec3(1.0);
 
-				if (directional_lights.data[i].shadow_opacity > 0.001) {
+#if defined(REALISM_RAY_QUERY) && defined(MODE_DENSITY)
+				if (realism_rt_sun && directional_lights.data[i].shadow_opacity > 0.001) {
+					// The first shadowed directional light, as in the scene shader (its shadow map is skipped).
+					realism_rt_sun = false;
+					float vis = realism_fog_sun_visibility(view_pos, directional_lights.data[i].direction, directional_lights.data[i].size, pos);
+					shadow_attenuation = mix(vec3(1.0 - directional_lights.data[i].shadow_opacity), vec3(1.0), vis);
+				} else
+#endif
+						if (directional_lights.data[i].shadow_opacity > 0.001) {
 					float depth_z = -view_pos.z;
 
 					vec4 pssm_coord;
@@ -441,6 +570,7 @@ void main() {
 		}
 
 		// Compute light from sky
+		vec3 ambient_term = vec3(0.0); // Realism fork: kept apart so the DDGI volume can replace it (rt_fog_gi).
 		if (params.ambient_inject > 0.0) {
 			vec3 isotropic = vec3(0.0);
 			vec3 anisotropic = vec3(0.0);
@@ -456,8 +586,20 @@ void main() {
 #endif //USE_RADIANCE_OCTMAP_ARRAY
 			}
 
-			total_light += mix(params.ambient_color, mix(isotropic, anisotropic, abs(params.phase_g)), params.sky_contribution) * params.ambient_inject;
+			ambient_term = mix(params.ambient_color, mix(isotropic, anisotropic, abs(params.phase_g)), params.sky_contribution) * params.ambient_inject;
 		}
+#if defined(REALISM_RAY_QUERY) && defined(MODE_DENSITY)
+		if (params.realism_gi.x > 0.0) {
+			// Inside the DDGI volume its light replaces the uniform ambient (as for surfaces in the scene shader).
+			float gi_coverage;
+			// Forward scattering (g > 0) favours light arriving along the view ray from beyond the froxel; back scattering
+			// light from behind the camera (the direction Godot's sky term uses: view ray x sign(g)).
+			vec3 gi_dir = mat3(params.cam_rotation) * (safe_normalize(view_pos) * sign(params.phase_g));
+			vec3 gi_light = realism_fog_ddgi_radiance(mat3(params.cam_rotation) * view_pos + params.realism_cam_origin.xyz, gi_dir, abs(params.phase_g) * params.realism_gi.y, gi_coverage);
+			ambient_term = mix(ambient_term, gi_light * params.realism_gi.x, gi_coverage);
+		}
+#endif
+		total_light += ambient_term;
 
 		//compute lights from cluster
 
@@ -843,6 +985,16 @@ void main() {
 		float z = get_depth_at_pos(fog_cell_size.z, i);
 		//get distance from previous pos
 		float d = abs(prev_z - z);
+		if (params.realism_sun.w > 0.5) {
+			// Realism fork (fog_ray_length): the slices are planes of constant view depth, so a view ray crosses a
+			// slice over its depth step divided by the cosine of the ray's angle to the view axis; stock Godot integrates
+			// the planar step, which thins the fog (in-scattering and extinction alike) toward the frame's edges (by
+			// 37 % in the corners at a 62 degree vertical fov, 16:9).
+			float zu = pow((float(i) + 0.5) * fog_cell_size.z, params.detail_spread);
+			vec2 half_xy = ((vec2(pos.xy) + 0.5) * fog_cell_size.xy * 2.0 - 1.0) * mix(params.fog_frustum_size_begin, params.fog_frustum_size_end, vec2(zu));
+			float vz = max(params.fog_frustum_end * zu, 1e-4);
+			d *= length(vec3(half_xy, vz)) / vz;
+		}
 		//compute transmittance using beer's law
 		float transmittance = exp(-d * fog.a);
 

@@ -322,6 +322,35 @@ public:
 		void set_multiview_camera(const Transform3D &p_transform, const LocalVector<Transform3D> &p_offsets, const LocalVector<Projection> &p_projection, bool p_is_orthogonal, bool p_vaspect, uint32_t p_visible_layers = 0xFFFFFFFF);
 	};
 
+	// Realism fork: every shadow-casting mesh instance of the scenario (on- and off-screen), handed
+	// to the renderer right before render_scene() while ray-traced shadows are on. The default
+	// renderer ignores it.
+	struct RealismRTInstance {
+		RID mesh;
+		Transform3D transform;
+		RID material_override;
+		Vector<RID> materials; // Per-surface override materials (may be empty).
+		RID instance;
+		bool cast_shadows = true; // false: handed over only for rt_transmittance (its transmissive surfaces only).
+		// ddgi_lightmap_hits: the instance's baked lightmap (the LightmapGI's light-storage RID; empty without one or while
+		// the LightmapGI is hidden), its UV2 scale / offset into the atlas and its slice.
+		RID lightmap;
+		Rect2 lightmap_uv_scale;
+		int lightmap_slice = -1;
+	};
+	virtual void realism_set_rt_instances(const LocalVector<RealismRTInstance> &p_instances) {}
+	// Realism fork (ddgi_local_lights): every visible omni / spot / area light of the scenario (on- and off-screen),
+	// for the world-space GI volume. The default renderer ignores it.
+	struct RealismGILight {
+		RID light; // The Light base (parameters).
+		Transform3D transform;
+		RID instance; // The renderer's light instance (rt_local_light_cull maps it to the frame's light buffers).
+	};
+	virtual void realism_set_gi_lights(const LocalVector<RealismGILight> &p_lights) {}
+	// Realism fork (rt_local_shadows): true when the renderer traces positional lights' shadows in every pass this
+	// frame, so the scene cull keeps their atlas slots but skips redrawing their shadow maps.
+	virtual bool realism_traces_local_shadows(RID p_environment) { return false; }
+
 	virtual void render_scene(const Ref<RenderSceneBuffers> &p_render_buffers, const CameraData *p_camera_data, const CameraData *p_prev_camera_data, const PagedArray<RenderGeometryInstance *> &p_instances, const PagedArray<RID> &p_lights, const PagedArray<RID> &p_reflection_probes, const PagedArray<RID> &p_voxel_gi_instances, const PagedArray<RID> &p_decals, const PagedArray<RID> &p_lightmaps, const PagedArray<RID> &p_fog_volumes, RID p_environment, RID p_camera_attributes, RID p_compositor, RID p_shadow_atlas, RID p_occluder_debug_tex, RID p_reflection_atlas, RID p_reflection_probe, int p_reflection_probe_pass, float p_screen_mesh_lod_threshold, const RenderShadowData *p_render_shadows, int p_render_shadow_count, const RenderSDFGIData *p_render_sdfgi_regions, int p_render_sdfgi_region_count, float p_window_output_max_value, const RenderSDFGIUpdateData *p_sdfgi_update_data = nullptr, RenderingServerTypes::RenderInfo *r_render_info = nullptr) = 0;
 
 	virtual void render_material(const Transform3D &p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, const PagedArray<RenderGeometryInstance *> &p_instances, RID p_framebuffer, const Rect2i &p_region) = 0;

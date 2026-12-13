@@ -40,6 +40,7 @@
 #ifdef DEBUG_ENABLED
 #include "core/os/os.h"
 #endif
+#include "core/templates/span.h"
 
 #include <CoreFoundation/CoreFoundation.h>
 
@@ -719,6 +720,14 @@ public:
 	/// update, or nullptr under hazard tracking.
 	MTL::Fence *external_pass_fence();
 
+	// Realism fork: encodes one acceleration-structure build in its own encoder (ends any open
+	// encoder first). p_read_resources are declared with useResources (hazard tracking for BLASes
+	// that a TLAS references only through instance descriptors).
+	virtual void encode_acceleration_structure_build(MTL::AccelerationStructure *p_as, MTL::AccelerationStructureDescriptor *p_desc, MTL::Buffer *p_scratch, Span<MTL::Resource *const> p_read_resources) = 0;
+	// Realism fork (Q3 #15): in-place refit of an acceleration structure built with MTLAccelerationStructureUsageRefit.
+	virtual void encode_acceleration_structure_refit(MTL::AccelerationStructure *p_as, MTL::AccelerationStructureDescriptor *p_desc, MTL::Buffer *p_scratch, Span<MTL::Resource *const> p_read_resources) = 0;
+	virtual void encode_timestamp(MTL::CounterSampleBuffer *p_buffer, uint32_t p_index, MTL::Buffer *p_scratch, MTL::Event *p_event, uint64_t p_event_value) = 0; // Realism fork.
+
 	virtual void bind_pipeline(RDD::PipelineID p_pipeline) = 0;
 	void encode_push_constant_data(RDD::ShaderID p_shader, VectorView<uint32_t> p_data);
 
@@ -1016,6 +1025,7 @@ public:
 	Vector<uint8_t> arg_buffer_data; // Stored for dynamic uniform sets.
 	ResourceUsageMap usage_to_resources; // Used by Metal 3 for resource tracking.
 	Vector<RDD::BoundUniform> uniforms;
+	StageResourceUsage realism_accel_usage = ResourceUnused; // Realism fork: usage of its TLAS binding (if any).
 };
 
 #pragma mark - Pipeline Types
