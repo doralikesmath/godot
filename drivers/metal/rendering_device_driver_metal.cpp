@@ -2454,7 +2454,10 @@ void RenderingDeviceDriverMetal::_accel_residency(MTL::Allocation *p_as, bool p_
 			NS::Error *error = nullptr;
 			accel_residency_set = NS::TransferPtr(device->newResidencySet(rs_desc.get(), &error));
 			ERR_FAIL_COND_MSG(accel_residency_set.get() == nullptr, "Couldn't create the acceleration structure residency set.");
-			add_residency_set_to_main_queue(accel_residency_set.get());
+			// Attach to the queue directly: upstream made add_residency_set_to_main_queue() a no-op on Metal 3
+			// (heap residency in barriers mode). Without this the BLASes, referenced only through TLAS instance
+			// descriptors, are not resident and every ray misses (the RT sun mask reads fully lit).
+			get_command_queue()->addResidencySet(accel_residency_set.get());
 		}
 		if (p_add) {
 			accel_residency_set->addAllocation(p_as);
