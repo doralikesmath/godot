@@ -15,6 +15,8 @@
 #define SPEC_CONSTANT_LOOP_ANNOTATION
 #endif
 
+#define REALISM_AREA_FAR_RATIO 4.0 // Realism fork (area_far_point): distance / longer side beyond which an area light is a point
+
 half D_GGX(half NoH, half roughness, hvec3 n, hvec3 h) {
 	half a = NoH * roughness;
 #ifdef EXPLICIT_FP16
@@ -1205,10 +1207,42 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	vec3 ltc_specular_tex_color = vec3(1.0);
 	vec2 ltc_fresnel = vec2(0.0);
 	hvec3 fresnel_color = hvec3(0.0);
-	ltc_evaluate(vec3(normal), vec3(eye_vec), mat3(1), points, area_lights.data[idx].projector_rect, max_mipmap, area_light_atlas, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP, ltc_diffuse, ltc_diffuse_tex_color);
+	// Realism fork (area_far_point, ue-parity B3): a rectangle seen from more than REALISM_AREA_FAR_RATIO x its longer
+	// side is shaded as a point at its centre (the LTC integrals converge to the point form there: within about 2 %):
+	// diffuse = its form factor A cos_l (N.L) / (pi d^2), specular = GGX D x V x (N.L) x the solid angle A cos_l / d^2
+	// with Schlick's Fresnel as the LTC fresnel pair (1, Fc). Textured rects keep the LTC path (their colour varies).
+	bool realism_far = false;
+#ifndef DIFFUSE_TOON
+	if (bool(scene_data_block.data.flags & SCENE_DATA_FLAGS_REALISM_AREA_FAR_POINT) && area_lights.data[idx].projector_rect == vec4(0.0)) {
+		vec3 far_lv = area_lights.data[idx].position - vertex;
+		float far_d2 = dot(far_lv, far_lv);
+		float far_side = float(max(a_len, b_len)) * REALISM_AREA_FAR_RATIO;
+		if (far_d2 > far_side * far_side) {
+			realism_far = true;
+			vec3 far_l = far_lv * inversesqrt(far_d2);
+			float far_omega = float(a_len * b_len) * max(dot(-far_l, area_lights.data[idx].direction), 0.0) / far_d2;
+			float far_ndl = max(dot(vec3(normal), far_l), 0.0);
+			ltc_diffuse = far_omega * far_ndl * (1.0 / M_PI);
+#if !defined(SPECULAR_DISABLED) || (defined(LIGHT_CODE_USED) && defined(AREA_LIGHT_CODE_USED))
+			hvec3 far_h = normalize(hvec3(far_l) + eye_vec);
+			half far_ndv = max(dot(normal, eye_vec), half(1e-4));
+			half far_ndh = clamp(dot(normal, far_h), half(0.0), half(1.0));
+			half far_ldh = clamp(dot(hvec3(far_l), far_h), half(0.0), half(1.0));
+			half far_alpha = roughness * roughness;
+			ltc_specular = float(D_GGX(far_ndh, far_alpha, normal, far_h) * V_GGX(half(far_ndl), far_ndv, far_alpha)) * far_ndl * far_omega;
+			ltc_fresnel = vec2(1.0, float(SchlickFresnel(far_ldh)));
+#endif
+		}
+	}
+#endif
+	if (!realism_far) {
+		ltc_evaluate(vec3(normal), vec3(eye_vec), mat3(1), points, area_lights.data[idx].projector_rect, max_mipmap, area_light_atlas, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP, ltc_diffuse, ltc_diffuse_tex_color);
+	}
 
 #if !defined(SPECULAR_DISABLED) || (defined(LIGHT_CODE_USED) && defined(AREA_LIGHT_CODE_USED))
-	ltc_evaluate_specular(vec3(normal), vec3(eye_vec), roughness, points, area_lights.data[idx].projector_rect, max_mipmap, area_light_atlas, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP, SAMPLER_LINEAR_CLAMP, ltc_lut1, ltc_lut2, ltc_specular, ltc_fresnel, ltc_specular_tex_color);
+	if (!realism_far) {
+		ltc_evaluate_specular(vec3(normal), vec3(eye_vec), roughness, points, area_lights.data[idx].projector_rect, max_mipmap, area_light_atlas, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP, SAMPLER_LINEAR_CLAMP, ltc_lut1, ltc_lut2, ltc_specular, ltc_fresnel, ltc_specular_tex_color);
+	}
 	half f90 = clamp(dot(f0, hvec3(50.0 * 0.33)), metallic, half(1.0));
 	fresnel_color = f0 * max(half(ltc_fresnel.x), half(0.0)) + (f90 - f0) * max(half(ltc_fresnel.y), half(0.0));
 #endif

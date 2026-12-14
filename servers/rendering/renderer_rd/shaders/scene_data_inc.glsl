@@ -24,6 +24,7 @@
 #define SCENE_DATA_FLAGS_REALISM_RT_GATHER (1 << 16) // Realism fork: RT final gather replaces the DDGI ambient (ddgi_gather)
 #define SCENE_DATA_FLAGS_REALISM_RT_LOCAL_STOCH (1 << 18) // Realism fork: shadowed local lights x the many-light ratio mask (rt_local_stochastic, opaque pass)
 #define SCENE_DATA_FLAGS_REALISM_RT_LOCAL_STOCH_ALPHA (1 << 19) // Realism fork: rt_local_stochastic in other passes: shadowed local lights unshadowed (their maps aren't drawn)
+#define SCENE_DATA_FLAGS_REALISM_AREA_FAR_POINT (1 << 20) // Realism fork: area lights far from a pixel shaded as a point (area_far_point)
 
 struct SceneData {
 	mat4 projection_matrix;

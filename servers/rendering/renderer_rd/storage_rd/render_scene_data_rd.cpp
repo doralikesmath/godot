@@ -160,6 +160,9 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 	if (Realism::get_singleton() && Realism::get_singleton()->get_param("engine_fixes", 0.0f) > 0.5f) {
 		ubo.flags |= REALISM_FLAG_ENGINE_FIXES; // every pass
 	}
+	if (Realism::get_singleton() && Realism::get_singleton()->get_param("area_far_point", 0.0f) > 0.5f) {
+		ubo.flags |= REALISM_FLAG_AREA_FAR_POINT; // every pass: far area lights as points (B3, ue-parity)
+	}
 
 	if (p_debug_mode == RSE::VIEWPORT_DEBUG_DRAW_UNSHADED) {
 		ubo.flags |= SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT;

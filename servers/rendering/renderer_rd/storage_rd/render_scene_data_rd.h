@@ -54,6 +54,7 @@ public:
 	static constexpr uint32_t REALISM_FLAG_RT_LOCAL_STOCH_ALPHA = 1u << 19; // == SCENE_DATA_FLAGS_REALISM_RT_LOCAL_STOCH_ALPHA
 	static constexpr uint32_t REALISM_FLAG_RT_GLASS_REFLECTIONS = 1u << 14; // == SCENE_DATA_FLAGS_REALISM_RT_GLASS_REFLECTIONS
 	static constexpr uint32_t REALISM_FLAG_ENGINE_FIXES = 1u << 15; // == SCENE_DATA_FLAGS_REALISM_ENGINE_FIXES
+	static constexpr uint32_t REALISM_FLAG_AREA_FAR_POINT = 1u << 20; // == SCENE_DATA_FLAGS_REALISM_AREA_FAR_POINT
 	Transform3D cam_transform;
 	Projection cam_projection;
 	Vector2 taa_jitter;
