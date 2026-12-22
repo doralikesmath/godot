@@ -52,6 +52,7 @@ vec4 ddgi_sample_irradiance(vec3 p_world_pos, vec3 p_normal, vec3 p_to_viewer) {
 
 	vec3 sum = vec3(0.0);
 	float wsum = 0.0;
+	float vsum = 0.0; // trilinear-weighted Chebyshev visibility of the active probes (ddgi_min_visibility)
 	for (int i = 0; i < 8; i++) {
 		ivec3 offs = ivec3(i, i >> 1, i >> 2) & ivec3(1);
 		ivec3 coords = clamp(base + offs, ivec3(0), ddgi.grid_counts.xyz - 1);
@@ -91,6 +92,7 @@ vec4 ddgi_sample_irradiance(vec3 p_world_pos, vec3 p_normal, vec3 p_to_viewer) {
 			cheb = variance / (variance + d * d);
 			cheb = max(cheb * cheb * cheb, 0.0);
 		}
+		vsum += w_tri * cheb;
 		w *= max(0.05, cheb);
 		w = max(0.000001, w);
 		const float crush = 0.2;
@@ -106,6 +108,12 @@ vec4 ddgi_sample_irradiance(vec3 p_world_pos, vec3 p_normal, vec3 p_to_viewer) {
 	if (wsum <= 0.0) {
 		return vec4(0.0);
 	}
-	return vec4(sum / wsum, coverage);
+	// ddgi_min_visibility (bits 24-31 of misc.w, 0 = off): the weights are renormalised, so a point that no probe sees
+	// (a gap behind a bath or a cupboard, every nearby probe inside the object or beyond a thin wall) takes the mean of
+	// occluded probes at full strength: the outdoor ones leak sky light into the gap, and world-cache rays carry it onto
+	// the wall beside it. Below the threshold of summed visibility the result fades to black, as an occluded gap is.
+	uint min_vis = (ddgi.misc.w >> 24u) & 0xFFu;
+	float fade = min_vis == 0u ? 1.0 : clamp(vsum / (float(min_vis) / 255.0), 0.0, 1.0);
+	return vec4(sum / wsum * fade, coverage);
 }
 #endif // DDGI_SAMPLER

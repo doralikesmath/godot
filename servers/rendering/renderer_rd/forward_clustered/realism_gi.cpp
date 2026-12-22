@@ -1019,6 +1019,9 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 	// world-cache cell leaves such rays out and averages its front hits (as the probe blend does). 2: the hit shades as
 	// two-sided (flipped normal), as Cycles does for every mesh; probe fixed rays still report the backface (relocation).
 	u.misc[3] |= uint32_t(CLAMP(int(_p("gi_backface", 0.0f) + 0.5f), 0, 2)) << 16;
+	// ddgi_min_visibility: probe samples whose summed (trilinear-weighted) Chebyshev visibility is below it fade to black
+	// instead of renormalising occluded probes to full weight (0 = off). Bits 24-31.
+	u.misc[3] |= uint32_t(CLAMP(_p("ddgi_min_visibility", 0.0f), 0.0f, 1.0f) * 255.0f + 0.5f) << 24;
 	// ddgi_unexposed = 1: the volume holds radiance without the camera exposure. The light buffers (sun, local lights)
 	// and the sky's IBL scale carry the camera's exposure normalization, so a volume accumulated over frames in those
 	// units was stale by the exposure ratio for many frames whenever the exposure changed (the hysteresis and the
