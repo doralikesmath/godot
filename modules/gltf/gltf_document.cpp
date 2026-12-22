@@ -2999,6 +2999,67 @@ Error GLTFDocument::_parse_materials(Ref<GLTFState> p_state) {
 			}
 		}
 
+		// Realism (ue-parity C1): KHR_materials_clearcoat. Godot's clear coat is one lobe with CLEARCOAT_ROUGHNESS
+		// mapped linearly to GGX alpha 0.001-0.1; glTF's clearcoatRoughnessFactor is perceptual (alpha = r^2), so it is
+		// converted to the same alpha (rougher than r ~0.32 saturates at Godot's limit). clearcoatTexture (R = factor) and
+		// clearcoatRoughnessTexture (G = roughness) are used when they are one texture: Godot's clearcoat map packs both.
+		if (material_extensions.has("KHR_materials_clearcoat")) {
+			const Dictionary &cc = material_extensions["KHR_materials_clearcoat"];
+			const float cc_factor = cc.has("clearcoatFactor") ? float(cc["clearcoatFactor"]) : 0.0f;
+			if (cc_factor > 0.0f) {
+				const float r = CLAMP(cc.has("clearcoatRoughnessFactor") ? float(cc["clearcoatRoughnessFactor"]) : 0.0f, 0.0f, 1.0f);
+				material->set_feature(BaseMaterial3D::FEATURE_CLEARCOAT, true);
+				material->set_clearcoat(cc_factor);
+				material->set_clearcoat_roughness(CLAMP((r * r - 0.001f) / 0.099f, 0.0f, 1.0f));
+				if (cc.has("clearcoatTexture")) {
+					const Dictionary &t = cc["clearcoatTexture"];
+					const bool same = !cc.has("clearcoatRoughnessTexture") ||
+							int(Dictionary(cc["clearcoatRoughnessTexture"]).get("index", -1)) == int(t.get("index", -2));
+					if (t.has("index") && same) {
+						Ref<Texture2D> tex = _get_texture(p_state, t["index"], TEXTURE_TYPE_GENERIC);
+						if (tex.is_valid()) {
+							material->set_texture(BaseMaterial3D::TEXTURE_CLEARCOAT, tex);
+						}
+					}
+				}
+			}
+		}
+
+		// Realism (ue-parity C1): KHR_materials_sheen, approximated by Godot's rim term (a grazing-angle lobe on direct
+		// light, white mixed toward the albedo by RIM_TINT; its falloff follows the base roughness, not sheenRoughness).
+		// RIM = the sheen colour's largest channel; RIM_TINT = the least-squares fit of sheenColor / RIM between white
+		// and the albedo. Sheen textures are not mapped.
+		if (material_extensions.has("KHR_materials_sheen")) {
+			const Dictionary &sh = material_extensions["KHR_materials_sheen"];
+			if (sh.has("sheenColorFactor")) {
+				const Array &arr = sh["sheenColorFactor"];
+				ERR_FAIL_COND_V(arr.size() != 3, ERR_PARSE_ERROR);
+				const Color s(arr[0], arr[1], arr[2]);
+				const float rim = MAX(s.r, MAX(s.g, s.b));
+				if (rim > 0.0f) {
+					Color albedo(1, 1, 1);
+					if (material_dict.has("pbrMetallicRoughness")) {
+						const Dictionary &mr = material_dict["pbrMetallicRoughness"];
+						if (mr.has("baseColorFactor")) {
+							const Array &bc = mr["baseColorFactor"];
+							if (bc.size() >= 3) {
+								albedo = Color(bc[0], bc[1], bc[2]);
+							}
+						}
+					}
+					float num = 0.0f, den = 0.0f;
+					for (int c = 0; c < 3; c++) {
+						const float one_minus_a = 1.0f - albedo[c];
+						num += (1.0f - s[c] / rim) * one_minus_a;
+						den += one_minus_a * one_minus_a;
+					}
+					material->set_feature(BaseMaterial3D::FEATURE_RIM, true);
+					material->set_rim(MIN(rim, 1.0f));
+					material->set_rim_tint(den > 1e-4f ? CLAMP(num / den, 0.0f, 1.0f) : 0.0f);
+				}
+			}
+		}
+
 		int primary_texture_coord = -1; // Which UV map to use.
 		if (material_extensions.has("KHR_materials_pbrSpecularGlossiness")) {
 			WARN_PRINT("Material uses a specular and glossiness workflow. Textures will be converted to roughness and metallic workflow, which may not be 100% accurate.");
@@ -7010,8 +7071,10 @@ HashSet<String> GLTFDocument::get_supported_gltf_extensions_hashset() {
 	supported_extensions.insert("GODOT_single_root");
 	supported_extensions.insert("KHR_animation_pointer");
 	supported_extensions.insert("KHR_lights_punctual");
+	supported_extensions.insert("KHR_materials_clearcoat");
 	supported_extensions.insert("KHR_materials_emissive_strength");
 	supported_extensions.insert("KHR_materials_pbrSpecularGlossiness");
+	supported_extensions.insert("KHR_materials_sheen");
 	supported_extensions.insert("KHR_materials_unlit");
 	supported_extensions.insert("KHR_node_visibility");
 	supported_extensions.insert("KHR_texture_transform");
