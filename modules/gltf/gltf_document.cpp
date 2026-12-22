@@ -3025,40 +3025,10 @@ Error GLTFDocument::_parse_materials(Ref<GLTFState> p_state) {
 			}
 		}
 
-		// Realism (ue-parity C1): KHR_materials_sheen, approximated by Godot's rim term (a grazing-angle lobe on direct
-		// light, white mixed toward the albedo by RIM_TINT; its falloff follows the base roughness, not sheenRoughness).
-		// RIM = the sheen colour's largest channel; RIM_TINT = the least-squares fit of sheenColor / RIM between white
-		// and the albedo. Sheen textures are not mapped.
-		if (material_extensions.has("KHR_materials_sheen")) {
-			const Dictionary &sh = material_extensions["KHR_materials_sheen"];
-			if (sh.has("sheenColorFactor")) {
-				const Array &arr = sh["sheenColorFactor"];
-				ERR_FAIL_COND_V(arr.size() != 3, ERR_PARSE_ERROR);
-				const Color s(arr[0], arr[1], arr[2]);
-				const float rim = MAX(s.r, MAX(s.g, s.b));
-				if (rim > 0.0f) {
-					Color albedo(1, 1, 1);
-					if (material_dict.has("pbrMetallicRoughness")) {
-						const Dictionary &mr = material_dict["pbrMetallicRoughness"];
-						if (mr.has("baseColorFactor")) {
-							const Array &bc = mr["baseColorFactor"];
-							if (bc.size() >= 3) {
-								albedo = Color(bc[0], bc[1], bc[2]);
-							}
-						}
-					}
-					float num = 0.0f, den = 0.0f;
-					for (int c = 0; c < 3; c++) {
-						const float one_minus_a = 1.0f - albedo[c];
-						num += (1.0f - s[c] / rim) * one_minus_a;
-						den += one_minus_a * one_minus_a;
-					}
-					material->set_feature(BaseMaterial3D::FEATURE_RIM, true);
-					material->set_rim(MIN(rim, 1.0f));
-					material->set_rim_tint(den > 1e-4f ? CLAMP(num / den, 0.0f, 1.0f) : 0.0f);
-				}
-			}
-		}
+		// KHR_materials_sheen is accepted but not mapped: Godot's rim term was tried (2026-12-22) and is no sheen lobe. Its
+		// falloff follows the base roughness, so on a rough fabric (roughness 1: exponent 0) it adds the light's full
+		// strength over the whole surface (matlab's sofa went white). A sheen lobe (Charlie / Zeltner, as Cycles and
+		// Unreal's cloth model use) is the fix; until then sheen materials import as their base layer.
 
 		int primary_texture_coord = -1; // Which UV map to use.
 		if (material_extensions.has("KHR_materials_pbrSpecularGlossiness")) {

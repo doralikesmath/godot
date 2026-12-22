@@ -2561,6 +2561,14 @@ void fragment_shader(in SceneData scene_data) {
 		// Realism fork: ray-traced reflections replace the probe / SSR specular where the surface is smooth enough.
 		if (bool(scene_data.flags & SCENE_DATA_FLAGS_REALISM_RT_REFLECTIONS)) {
 			vec4 rtr = texelFetch(sampler2D(realism_rt_reflection, SAMPLER_NEAREST_CLAMP), ivec2(gl_FragCoord.xy), 0);
+#ifdef LIGHT_CLEARCOAT_USED
+			if (clearcoat >= 0.5) {
+				// The trace followed the coat's lobe (normal-roughness pass above): it is the coat's reflection; the
+				// rougher base keeps its probe / SSR specular.
+				cc_specular_light = mix(cc_specular_light, rtr.rgb, rtr.a);
+				rtr.a = 0.0;
+			}
+#endif
 			indirect_specular_light = mix(indirect_specular_light, rtr.rgb, rtr.a);
 		}
 #ifdef REALISM_RAY_QUERY
@@ -3411,6 +3419,13 @@ void fragment_shader(in SceneData scene_data) {
 
 #ifdef MODE_RENDER_NORMAL_ROUGHNESS
 	normal_roughness_output_buffer = vec4(encode24(normal) * 0.5 + 0.5, roughness);
+#ifdef LIGHT_CLEARCOAT_USED
+	// Realism fork (ue-parity C1): a mostly clear-coated surface hands the RT reflection pass its coat's lobe (GGX alpha
+	// 0.001-0.1, as the coat is shaded), so the coat layer below can take the traced reflection.
+	if (clearcoat >= 0.5) {
+		normal_roughness_output_buffer.w = min(roughness, sqrt(mix(0.001, 0.1, clearcoat_roughness)));
+	}
+#endif
 
 	// We encode the dynamic static into roughness.
 	// Values over 0.5 are dynamic, under 0.5 are static.
