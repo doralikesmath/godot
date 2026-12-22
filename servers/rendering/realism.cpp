@@ -140,7 +140,12 @@ static const RealismPreset _presets[] = {
 			// rays toward the camera (wc_view_bias: crease anchors leaked bright samples); REALISM.md "Probe captures", "World
 			// radiance cache". (q3-engine12's probe_exposure_fix is the stock behaviour again, no param; rt_gather_upsample
 			// stays out: +0.09-0.13 ms at 1080p night.)
-			"probe_rt_sun=1,wc_view_bias=0.02" },
+			"probe_rt_sun=1,wc_view_bias=0.02,"
+			// ue-parity B1 (2026-12-22): emissive surfaces light the scene through the GI (ddgi_emissive). On the non-house
+			// scenes (ue-parity results/2026-12-22-T13.1-slice1.md) the mean FLIP goes 0.1970 -> 0.1558 (the materials room
+			// 0.5585 -> 0.2710; no other scene moves beyond noise), cost within 0.07 ms per scene, hang gate 20/20. A project
+			// whose emitters are authored too bright opts out with rendering/realism/params="ddgi_emissive=0".
+			"ddgi_emissive=1" },
 	// (engine_fixes, the clearcoat reflection-vector fix, is not in a preset: interleaved A/B on the architect, b28,
 	// ext_front 0.213 -> 0.220, bed02 / kitchen / living within 0.001.)
 };
@@ -176,11 +181,15 @@ void Realism::register_project_settings() {
 	GLOBAL_DEF("rendering/realism/rt_ao", false);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/realism/debug_view", PROPERTY_HINT_ENUM, "None,Proof Grayscale,False Color Luminance"), 0);
 	GLOBAL_DEF("rendering/realism/preset", ""); // A preset name (realtime_high, mobile_ultra, mobile_off); env/args override it.
+	// The project's own params ("name=value,..."), applied over whichever preset is active (the project's or REALISM_PRESET /
+	// --realism-preset), under REALISM_PARAMS / --realism-params: a project keeps a preset but opts one setting out.
+	GLOBAL_DEF("rendering/realism/params", "");
 }
 
 void Realism::load_settings() {
 	uint32_t mask = 0;
 	ProjectSettings *ps = ProjectSettings::get_singleton();
+	const String ps_params = ps ? String(GLOBAL_GET("rendering/realism/params")).strip_edges() : String();
 	if (ps) {
 		for (uint32_t i = 0; i < FEATURE_NAME_COUNT; i++) {
 			if (bool(GLOBAL_GET(String("rendering/realism/") + _feature_names[i]))) {
@@ -195,6 +204,9 @@ void Realism::load_settings() {
 				_apply_params(this, p.params);
 				print_line("Realism: project preset " + ps_preset);
 			}
+		}
+		if (!ps_params.is_empty()) {
+			_apply_params(this, ps_params);
 		}
 	}
 	OS *os = OS::get_singleton();
@@ -224,6 +236,9 @@ void Realism::load_settings() {
 			}
 			if (!known) {
 				WARN_PRINT("Realism: unknown preset \"" + preset + "\" (realtime_high, mobile_ultra, mobile_off, none).");
+			}
+			if (!ps_params.is_empty()) {
+				_apply_params(this, ps_params); // The project's own params stay over the env / command-line preset.
 			}
 		}
 		if (os->has_environment("REALISM_FEATURES")) {
