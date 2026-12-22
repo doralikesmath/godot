@@ -1014,6 +1014,11 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 	// ddgi_behind_outdoor = f > 0: the behind-plane fade (ddgi_behind_weight) only applies to "outdoor" probes, whose
 	// fixed rays escape to the sky more than fraction f (above a roof slab, outside a wall); bits 8-15 of misc.w.
 	u.misc[3] |= uint32_t(CLAMP(_p("ddgi_behind_outdoor", 0.0f), 0.0f, 1.0f) * 255.0f + 0.5f) << 8;
+	// gi_backface (bits 16-17; ue-parity A1, default 0): what a GI ray that hits a one-sided surface from behind carries.
+	// 0: nothing (probe rays are left out of the blend; a world-cache cell's cosine ray counts as black). 1: the
+	// world-cache cell leaves such rays out and averages its front hits (as the probe blend does). 2: the hit shades as
+	// two-sided (flipped normal), as Cycles does for every mesh; probe fixed rays still report the backface (relocation).
+	u.misc[3] |= uint32_t(CLAMP(int(_p("gi_backface", 0.0f) + 0.5f), 0, 2)) << 16;
 	// ddgi_unexposed = 1: the volume holds radiance without the camera exposure. The light buffers (sun, local lights)
 	// and the sky's IBL scale carry the camera's exposure normalization, so a volume accumulated over frames in those
 	// units was stale by the exposure ratio for many frames whenever the exposure changed (the hysteresis and the

@@ -733,8 +733,11 @@ void main() {
 	bool backface;
 	vec3 n = gi_hit_normal(rec, prim, dir, backface);
 	if (backface) {
-		imageStore(ddgi_ray_image, out_texel, vec4(0.0, 0.0, 0.0, -t * 0.2)); // Backface: the probe may be inside geometry.
-		return;
+		if (((ddgi.misc.w >> 16u) & 3u) != 2u || ray_i < ddgi.misc.y) {
+			imageStore(ddgi_ray_image, out_texel, vec4(0.0, 0.0, 0.0, -t * 0.2)); // Backface: the probe may be inside geometry.
+			return;
+		}
+		n = -n; // gi_backface 2: shade the back as two-sided (Cycles); fixed rays above still report it for relocation.
 	}
 	vec3 hit = origin + dir * t;
 	if ((ddgi.wc_a.x & WC_FLAG_PROBE_HITS) != 0u) {
@@ -1036,6 +1039,7 @@ void main() {
 				o += to_cam * (min(ddgi.wc_f.w * max(dc / ddgi.wc_c.y, 1.0), 0.5 * dc) / dc);
 			}
 		}
+		uint nskip = 0u;
 		for (uint r = 0u; r < nrays; r++) {
 			vec2 u = fract(vec2((float(r) + 0.5) / float(nrays), float(r) * 0.61803398875) + rot);
 			float cr = sqrt(u.x);
@@ -1054,7 +1058,15 @@ void main() {
 				bool back;
 				vec3 hn = gi_hit_normal(hr, prim, d, back);
 				if (back) {
-					continue; // Inside geometry: no light.
+					uint bfm = (ddgi.misc.w >> 16u) & 3u; // gi_backface
+					if (bfm == 1u) {
+						nskip++; // Left out of the mean (as the probe blend does).
+						continue;
+					}
+					if (bfm != 2u) {
+						continue; // Inside geometry: no light.
+					}
+					hn = -hn; // gi_backface 2: two-sided, as Cycles shades it.
 				}
 				vec3 hp = o + d * t;
 				bool fresh;
@@ -1079,7 +1091,7 @@ void main() {
 			}
 			e += l;
 		}
-		e /= float(nrays);
+		e /= float(max(nrays - nskip, 1u));
 	} else if (ddgi.misc.z > 0u) {
 		e = ddgi_sample_irradiance(p, n, n).rgb * ddgi.trace.y;
 	}
