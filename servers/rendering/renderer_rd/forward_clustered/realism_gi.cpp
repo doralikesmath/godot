@@ -705,7 +705,7 @@ void RealismGI::_update_records(RealismRT *p_rt) {
 		stats.materials_unknown = 0;
 		records_pending = true;
 	}
-	if (_refresh_changed_materials()) {
+	if (_p("ddgi_param_refresh", 1.0f) > 0.5f && _refresh_changed_materials()) { // 0: the old cache (red proof of material_refresh_test)
 		records_pending = true;
 	}
 	const LocalVector<RealismRT::TLASSource> &sources = p_rt->get_tlas_sources();
@@ -1578,6 +1578,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		if (_p("rt_refl_emissive", 0.0f) > 0.5f) {
 			pc.rough_skip |= 0x4000u;
 		}
+		pc.rough_skip |= uint32_t(CLAMP(int(_p("rt_refl_debug", 0.0f)), 0, 3)) << 16; // one-off false colour (trace)
 		const float g = p_in.exposure;
 		memcpy(&pc.last_step, &g, sizeof(float));
 	}

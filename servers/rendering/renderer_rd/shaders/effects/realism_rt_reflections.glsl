@@ -71,7 +71,8 @@ params;
 #define RT_REFL_HASH_NOISE 0x2000u // rough_skip bit 13 (reflections only): rt_refl_hash_noise
 #define RT_REFL_EMISSIVE 0x4000u // rough_skip bit 14 (reflections only): rt_refl_emissive (hits add their glow x 1)
 #define RT_REFL_VIEW 0x8000u // rough_skip bit 15: the reflection trace (not the RT gather); view-only emitters count
-#define RT_REFL_FLAGS (RT_REFL_FIREFLY | RT_REFL_HASH_NOISE | RT_REFL_EMISSIVE | RT_REFL_VIEW)
+#define RT_REFL_DEBUG 0x30000u // rough_skip bits 16-17 (reflection trace): rt_refl_debug 1 / 2, false-colour hit facts (one-off)
+#define RT_REFL_FLAGS (RT_REFL_FIREFLY | RT_REFL_HASH_NOISE | RT_REFL_EMISSIVE | RT_REFL_VIEW | RT_REFL_DEBUG)
 // realism_gi_emission_view_only emitters (record flag 2; the realism addon's emissive_area_lights) share their highlight
 // with their area light by roughness: reflection hits show it below REALISM_EMITTER_SPEC_LO, the light's LTC lobe above
 // REALISM_EMITTER_SPEC_HI (scene_forward_lights_inc.glsl, same constants), crossfaded between.
@@ -510,6 +511,13 @@ void main() {
 		if (add && (rec.emission_rg | rec.emission_b) != 0u) {
 			const float gain = view_only ? uintBitsToFloat(params.pad0) * (1.0 - smoothstep(REALISM_EMITTER_SPEC_LO, REALISM_EMITTER_SPEC_HI, nr.w)) : (refl_emit ? uintBitsToFloat(params.pad0) : ddgi.extra.y / max(ddgi.local.w, 1e-20));
 			radiance += vec3(unpackHalf2x16(rec.emission_rg), unpackHalf2x16(rec.emission_b).x) * gain;
+		}
+		const uint dbg = (params.rough_skip & RT_REFL_DEBUG) >> 16u;
+		if (dbg == 1u) { // R: record flag 2 (view-only), G: emission in the record, B: glow added
+			radiance = vec3(view_only ? 1.0 : 0.0, (rec.emission_rg | rec.emission_b) != 0u ? 1.0 : 0.0, add ? 1.0 : 0.0);
+		} else if (dbg == 2u) { // R: nr.w x 4 (0.08 -> 0.32), G: gain > 0 (gain x 0.5 clamped), B: a cached (world cache) hit
+			const float g2 = view_only ? uintBitsToFloat(params.pad0) * (1.0 - smoothstep(REALISM_EMITTER_SPEC_LO, REALISM_EMITTER_SPEC_HI, nr.w)) : 0.0;
+			radiance = vec3(nr.w * 4.0, clamp(g2 * 0.5, 0.0, 1.0), cached ? 1.0 : 0.0);
 		}
 	}
 	imageStore(out_radiance, tp, vec4(radiance, lin_depth));
