@@ -58,6 +58,7 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 #define OPAQUE_INSTANCE_ID 0x7FFFFFu
 #define NO_NORMALS 0xFFFFFFFFu
 #define RECORD_FLAG_TWO_SIDED 1u
+#define RECORD_FLAG_VIEW_EMISSION 2u // realism_gi_emission_view_only: reflections see the emission, diffuse GI doesn't
 
 layout(set = 0, binding = 0, std140) uniform DDGIParamsBlock {
 	DDGIParamsData data;
@@ -642,7 +643,7 @@ vec3 gi_direct_light(vec3 p_hit, vec3 p_n, uint p_seed, bool p_skip_static) {
 }
 
 vec3 gi_emission(GIRecord p_rec) {
-	if (ddgi.extra.y > 0.0 && (p_rec.emission_rg | p_rec.emission_b) != 0u) {
+	if (ddgi.extra.y > 0.0 && (p_rec.emission_rg | p_rec.emission_b) != 0u && (p_rec.flags & RECORD_FLAG_VIEW_EMISSION) == 0u) {
 		return vec3(unpackHalf2x16(p_rec.emission_rg), unpackHalf2x16(p_rec.emission_b).x) * ddgi.extra.y; // ddgi_emissive
 	}
 	return vec3(0.0);

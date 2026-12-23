@@ -557,6 +557,8 @@ RealismGI::MaterialInfo RealismGI::_material_info(RID p_material) {
 			}
 		}
 		info.emission = Color(MAX(info.emission.r, 0.0f), MAX(info.emission.g, 0.0f), MAX(info.emission.b, 0.0f));
+		const Variant vo = param("realism_gi_emission_view_only");
+		info.view_emission = (vo.get_type() == Variant::BOOL && bool(vo)) || ((vo.get_type() == Variant::INT || vo.get_type() == Variant::FLOAT) && float(vo) > 0.5f);
 	}
 	material_info.insert(p_material, info);
 	stats.materials = material_info.size();
@@ -705,7 +707,7 @@ void RealismGI::_update_records(RealismRT *p_rt) {
 		r.albedo[0] = mi.albedo.r;
 		r.albedo[1] = mi.albedo.g;
 		r.albedo[2] = mi.albedo.b;
-		r.flags = mi.two_sided ? RECORD_FLAG_TWO_SIDED : 0;
+		r.flags = (mi.two_sided ? RECORD_FLAG_TWO_SIDED : 0) | (mi.view_emission ? RECORD_FLAG_VIEW_EMISSION : 0);
 		r.emission_rg = uint32_t(Math::make_half_float(MIN(mi.emission.r, 65000.0f))) | (uint32_t(Math::make_half_float(MIN(mi.emission.g, 65000.0f))) << 16);
 		r.emission_b = uint32_t(Math::make_half_float(MIN(mi.emission.b, 65000.0f)));
 		GeometryNormals *g = geometry_normals.getptr(src.geometry_key);
@@ -1517,12 +1519,15 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	if (!p_gather && _p("rt_refl_hash_noise", 0.0f) > 0.5f) {
 		pc.rough_skip |= 0x2000u;
 	}
-	// rt_refl_emissive = 1: reflection hits add their emission at gain 1 even with ddgi_emissive = 0 (bit 14), so a scene
-	// can light its GI from emitters converted to area lights (addon emissive_area_lights) and still see them in mirrors.
-	if (!p_gather && _p("rt_refl_emissive", 0.0f) > 0.5f) {
-		pc.rough_skip |= 0x4000u;
-		// The trace reads the gain (emission x the camera's exposure, as ddgi_emissive = 1 gives with local.w) from
-		// last_step's bits; the denoise steps set last_step again.
+	// rt_refl_emissive = 1: reflection hits add their emission at gain 1 even with ddgi_emissive = 0 (bit 14).
+	// Bit 15 marks the reflection trace (not the RT gather): hits on view-only emitters (realism_gi_emission_view_only)
+	// add their emission there. Both read the gain (emission x the camera's exposure, as ddgi_emissive = 1 gives with
+	// local.w) from last_step's bits; the denoise steps set last_step again.
+	if (!p_gather) {
+		pc.rough_skip |= 0x8000u;
+		if (_p("rt_refl_emissive", 0.0f) > 0.5f) {
+			pc.rough_skip |= 0x4000u;
+		}
 		const float g = p_in.exposure;
 		memcpy(&pc.last_step, &g, sizeof(float));
 	}

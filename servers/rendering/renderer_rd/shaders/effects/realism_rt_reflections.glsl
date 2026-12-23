@@ -65,7 +65,13 @@ params;
 #define RT_REFL_FIREFLY 0x1000u // rough_skip bit 12 (reflections only): rt_refl_firefly
 #define RT_REFL_HASH_NOISE 0x2000u // rough_skip bit 13 (reflections only): rt_refl_hash_noise
 #define RT_REFL_EMISSIVE 0x4000u // rough_skip bit 14 (reflections only): rt_refl_emissive (hits add their glow x 1)
-#define RT_REFL_FLAGS (RT_REFL_FIREFLY | RT_REFL_HASH_NOISE | RT_REFL_EMISSIVE)
+#define RT_REFL_VIEW 0x8000u // rough_skip bit 15: the reflection trace (not the RT gather); view-only emitters count
+#define RT_REFL_FLAGS (RT_REFL_FIREFLY | RT_REFL_HASH_NOISE | RT_REFL_EMISSIVE | RT_REFL_VIEW)
+// realism_gi_emission_view_only emitters (record flag 2; the realism addon's emissive_area_lights) share their highlight
+// with their area light by roughness: reflection hits show it below REALISM_EMITTER_SPEC_LO, the light's LTC lobe above
+// REALISM_EMITTER_SPEC_HI (scene_forward_lights_inc.glsl, same constants), crossfaded between.
+#define REALISM_EMITTER_SPEC_LO 0.08
+#define REALISM_EMITTER_SPEC_HI 0.2
 
 ivec2 trace_jitter() {
 	if (params.trace_div <= 1u) {
@@ -477,8 +483,13 @@ void main() {
 		if (!cached) {
 			radiance = rec.albedo * light;
 		}
-		if ((cached ? (refl_emit && ddgi.extra.y <= 0.0) : (refl_emit || ddgi.extra.y > 0.0)) && (rec.emission_rg | rec.emission_b) != 0u) {
-			radiance += vec3(unpackHalf2x16(rec.emission_rg), unpackHalf2x16(rec.emission_b).x) * (refl_emit ? uintBitsToFloat(params.pad0) : ddgi.extra.y / max(ddgi.local.w, 1e-20));
+		// View-only emitters: diffuse GI (and so the world cache) leaves them out; the reflection trace adds them, cached hits
+		// too, scaled by the share of the highlight the reflection carries at this pixel's roughness.
+		const bool view_only = (rec.flags & 2u) != 0u;
+		const bool add = view_only ? (params.rough_skip & RT_REFL_VIEW) != 0u : (cached ? (refl_emit && ddgi.extra.y <= 0.0) : (refl_emit || ddgi.extra.y > 0.0));
+		if (add && (rec.emission_rg | rec.emission_b) != 0u) {
+			const float gain = view_only ? uintBitsToFloat(params.pad0) * (1.0 - smoothstep(REALISM_EMITTER_SPEC_LO, REALISM_EMITTER_SPEC_HI, nr.w)) : (refl_emit ? uintBitsToFloat(params.pad0) : ddgi.extra.y / max(ddgi.local.w, 1e-20));
+			radiance += vec3(unpackHalf2x16(rec.emission_rg), unpackHalf2x16(rec.emission_b).x) * gain;
 		}
 	}
 	imageStore(out_radiance, tp, vec4(radiance, lin_depth));

@@ -1216,14 +1216,21 @@ vec3 realism_rt_glass_reflection(vec3 p_world_pos, vec3 p_world_dir, vec3 p_view
 		light += directional_lights.data[i].color * directional_lights.data[i].energy * (ndl * vis / M_PI);
 	}
 	vec3 glow = vec3(0.0);
+	const bool view_only = (rec.flags & 2u) != 0u;
 	if (bool(scene_data_block.data.flags & SCENE_DATA_FLAGS_REALISM_DDGI)) {
 		light += ddgi_sample_irradiance(hit, hn, -p_world_dir).rgb * realism_ddgi_scale();
-		if (realism_ddgi_block.data.extra.y > 0.0 && (rec.emission_rg | rec.emission_b) != 0u) { // ddgi_emissive
+		if (!view_only && realism_ddgi_block.data.extra.y > 0.0 && (rec.emission_rg | rec.emission_b) != 0u) { // ddgi_emissive
 			glow = vec3(unpackHalf2x16(rec.emission_rg), unpackHalf2x16(rec.emission_b).x) * realism_ddgi_block.data.extra.y *
 					(((realism_ddgi_block.data.misc.w & DDGI_FLAG_UNEXPOSED) != 0u) ? scene_data_block.data.emissive_exposure_normalization : 1.0);
 		}
 	} else {
 		light += scene_data_block.data.ambient_light_color_energy.rgb;
+	}
+	if (view_only && (rec.emission_rg | rec.emission_b) != 0u) {
+		// realism_gi_emission_view_only emitters (their light reaches the scene as area lights): the mirror ray always shows
+		// them, at the share of the highlight a mirror-like surface takes (REALISM_EMITTER_SPEC_*; their LTC lobe has the rest).
+		glow = vec3(unpackHalf2x16(rec.emission_rg), unpackHalf2x16(rec.emission_b).x) * scene_data_block.data.emissive_exposure_normalization *
+				(1.0 - smoothstep(REALISM_EMITTER_SPEC_LO, REALISM_EMITTER_SPEC_HI, p_roughness));
 	}
 	return rec.albedo * light + glow;
 }

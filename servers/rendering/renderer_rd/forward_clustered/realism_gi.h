@@ -153,6 +153,10 @@ private:
 		bool valid = false;
 	};
 	static constexpr uint32_t RECORD_FLAG_TWO_SIDED = 1;
+	// realism_gi_emission_view_only (material param, true): the emitter's light reaches the scene another way (the
+	// realism addon's emissive_area_lights rectangles), so diffuse GI (probe / cache rays, RT gather) leaves its emission
+	// out, while RT reflections and the glass ray still see it.
+	static constexpr uint32_t RECORD_FLAG_VIEW_EMISSION = 2;
 	static constexpr uint32_t NO_NORMALS = 0xFFFFFFFF;
 	static constexpr int IRRADIANCE_INTERIOR = 6;
 	static constexpr int DISTANCE_INTERIOR = 14;
@@ -166,6 +170,7 @@ private:
 		Color albedo;
 		Color emission = Color(0, 0, 0); // ddgi_emissive: emitted radiance (linear, before exposure; black = none)
 		bool two_sided = false;
+		bool view_emission = false; // realism_gi_emission_view_only: the emission is seen by reflections only (not diffuse GI)
 		bool known = false;
 	};
 

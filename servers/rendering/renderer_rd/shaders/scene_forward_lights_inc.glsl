@@ -15,6 +15,12 @@
 #define SPEC_CONSTANT_LOOP_ANNOTATION
 #endif
 
+// Realism fork (emissive_area_lights): area lights standing in for emissive meshes (bit 31 of the cull mask clear, set by
+// the realism addon) split their highlight with the RT reflections, which see the mesh: reflection hits below
+// REALISM_EMITTER_SPEC_LO roughness, the LTC lobe above REALISM_EMITTER_SPEC_HI (same constants in
+// realism_rt_reflections.glsl and the glass ray), crossfaded between.
+#define REALISM_EMITTER_SPEC_LO 0.08
+#define REALISM_EMITTER_SPEC_HI 0.2
 #define REALISM_AREA_FAR_RATIO 4.0 // Realism fork (area_far_point): distance / longer side beyond which an area light is a point
 
 half D_GGX(half NoH, half roughness, hvec3 n, hvec3 h) {
@@ -1188,6 +1194,39 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 		}
 	}
 #endif
+	// Realism fork (emissive_area_lights, see REALISM_EMITTER_SPEC_LO): an emitter's rectangle keeps the LTC share of its
+	// highlight, and that lobe gets its own shadow ray toward the point of the rectangle the mirror ray meets (jittered over
+	// the lobe's footprint there, clamped to the rectangle), so what stands in the mirror direction occludes the highlight
+	// (one ray over the whole rectangle let a long strip's highlight shine through a sphere in front of it). The diffuse
+	// keeps the rectangle-wide shadow.
+	bool realism_emitter = (area_lights.data[idx].mask & 0x80000000u) == 0u;
+	half realism_spec_att = light_attenuation_ltc * shadow;
+	if (realism_emitter) {
+		float share = smoothstep(REALISM_EMITTER_SPEC_LO, REALISM_EMITTER_SPEC_HI, float(roughness));
+		half spec_shadow = shadow;
+#if defined(REALISM_RAY_QUERY) && !defined(MODE_RENDER_SDF) && !defined(SHADOWS_DISABLED)
+		if (realism_rt_local && share > 0.0 && light_attenuation_raw > HALF_FLT_MIN) {
+			vec3 lc = area_lights.data[idx].position;
+			vec3 ld = area_lights.data[idx].direction; // emission axis
+			vec3 rv = reflect(-vec3(eye_vec), vec3(normal));
+			float den = dot(rv, ld);
+			float tt = den < -1e-4 ? dot(lc - vertex, ld) / den : -1.0;
+			vec3 hitp = tt > 0.0 ? vertex + rv * tt : lc;
+			vec3 aw = vec3(area_lights.data[idx].area_width);
+			vec3 ah = vec3(area_lights.data[idx].area_height);
+			float al = max(length(aw), 1e-4);
+			float bl = max(length(ah), 1e-4);
+			vec2 lp = vec2(dot(hitp - lc, aw / al), dot(hitp - lc, ah / bl));
+			float g = scene_data_block.data.taa_frame_count;
+			float j1 = fract(52.9829189 * fract(dot(gl_FragCoord.xy + 11.3 * g, vec2(0.06711056, 0.00583715))));
+			float j2 = fract(52.9829189 * fract(dot(gl_FragCoord.yx + 5.9 * g, vec2(0.06711056, 0.00583715))) + 0.38196601125 * g);
+			float fp = float(roughness * roughness) * (tt > 0.0 ? tt : length(lc - vertex));
+			lp = clamp(lp + (vec2(j1, j2) - 0.5) * 2.0 * fp, -0.5 * vec2(al, bl), 0.5 * vec2(al, bl));
+			spec_shadow = half(mix(1.0, realism_rt_local_visibility(vertex, vec3(normal), lc + aw / al * lp.x + ah / bl * lp.y, 0.0, vec3(0.0), vec3(0.0)), area_lights.data[idx].shadow_opacity));
+		}
+#endif
+		realism_spec_att = light_attenuation_ltc * spec_shadow * half(share);
+	}
 	light_attenuation_ltc = light_attenuation_ltc * shadow;
 	half light_attenuation = light_attenuation_raw * shadow;
 	hvec3 color = hvec3(area_lights.data[idx].color);
@@ -1365,7 +1404,7 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	ltc_evaluate_specular(vec3(vertex_normal), vec3(eye_vec), sqrt(mix(0.001, 0.1, float(clearcoat_roughness))), points, area_lights.data[idx].projector_rect, max_mipmap, area_light_atlas, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP, SAMPLER_LINEAR_CLAMP, ltc_lut1, ltc_lut2, cc_specular_ltc, cc_fresnel, cc_specular_tex_color);
 	half Fr = (half(0.04) * max(half(cc_fresnel.x), half(0.0)) + half(1.0 - 0.04) * max(half(cc_fresnel.y), half(0.0))) * clearcoat;
 	cc_attenuation = half(1.0) - Fr;
-	specular_light += half(cc_specular_ltc) * hvec3(cc_specular_tex_color) * Fr * color * light_attenuation_ltc * specular_amount;
+	specular_light += half(cc_specular_ltc) * hvec3(cc_specular_tex_color) * Fr * color * realism_spec_att * specular_amount;
 #endif // LIGHT_CLEARCOAT_USED
 
 	if (metallic < half(1.0)) {
@@ -1404,7 +1443,7 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	// do nothing
 #else
 	hvec3 spec = half(ltc_specular) * hvec3(ltc_specular_tex_color) * color * fresnel_color;
-	specular_light += spec * specular_amount * light_attenuation_ltc * cc_attenuation;
+	specular_light += spec * specular_amount * realism_spec_att * cc_attenuation;
 #endif // SPECULAR_TOON
 
 #endif // LIGHT_CODE_USED
