@@ -1094,6 +1094,16 @@ RID RealismRT::_shadow_mask(bool p_local, const Ref<RenderSceneBuffersRD> &p_rb,
 	// Mobile budget: rt_trace_scale <= 0.75 traces one pixel per 2x2 block (rotated every frame) and the temporal
 	// pass upsamples it with depth weights; 1.0 (default) is the full-resolution trace.
 	pc.trace_div = (realism ? realism->get_param("rt_trace_scale", 1.0f) : 1.0f) <= 0.75f ? 2 : 1;
+	// rt_local_trace_scale (engine-ue 2026-12-24): the many-light trace's own scale; -1 (default) = rt_trace_scale, as
+	// before. A sharp sun at rt_trace_scale 1 then needn't also pay for a full-resolution local trace (+0.6 ms on G1).
+	if (p_local && realism && realism->get_param("rt_local_trace_scale", -1.0f) > 0.0f) {
+		pc.trace_div = realism->get_param("rt_local_trace_scale", -1.0f) <= 0.75f ? 2 : 1;
+	}
+	// rt_shadow_backface_skip = 1 (sun, default 0): pixels whose normal faces away from the sun get visibility 0
+	// without a ray (Godot's lighting gives them no direct sun anyway; not for back-lit transmittance) (bit 8).
+	if (!p_local && realism && realism->get_param("rt_shadow_backface_skip", 0.0f) > 0.5f) {
+		pc.local_flags |= 0x100u;
+	}
 	// Mobile budget for the filter (the 3 a-trous passes cost more than the trace at 720p on the M5: 2.85 vs 1.80 ms):
 	// rt_denoise_taps 25 (5x5, default) or 9 (3x3); rt_denoise_passes 1-3 (steps 1, 2, 4; default 3).
 	pc.denoise_radius = (realism ? realism->get_param("rt_denoise_taps", 25.0f) : 25.0f) <= 9.0f ? 1 : 2;
@@ -1107,6 +1117,10 @@ RID RealismRT::_shadow_mask(bool p_local, const Ref<RenderSceneBuffersRD> &p_rb,
 	}
 	// The local-light ratio (many lights, 1 pick per traced pixel) needs the widest filter: rt_local_denoise_passes (3).
 	const int denoise_passes = p_local ? CLAMP(int(realism ? realism->get_param("rt_local_denoise_passes", 3.0f) : 3.0f), 1, 3) : CLAMP(int(realism ? realism->get_param("rt_denoise_passes", 3.0f) : 3.0f), 1, 3);
+	// rt_shadow_raw = 1 (sun, default 0; engine-ue 2026-12-24): the mask is the trace itself, no temporal or denoise
+	// pass, for a temporal upscaler that accumulates the jittered rays (S1: rt_temporal_alpha 1, MetalFX temporal).
+	// Only at full trace resolution (trace_div 1); otherwise ignored.
+	const bool shadow_raw = !p_local && pc.trace_div == 1 && realism && realism->get_param("rt_shadow_raw", 0.0f) > 0.5f;
 	pc.trace_size[0] = (size.x + pc.trace_div - 1) / pc.trace_div;
 	pc.trace_size[1] = (size.y + pc.trace_div - 1) / pc.trace_div;
 	if (Realism *rs = Realism::get_singleton()) {
@@ -1191,6 +1205,10 @@ RID RealismRT::_shadow_mask(bool p_local, const Ref<RenderSceneBuffersRD> &p_rb,
 		rd->compute_list_add_barrier(cl);
 	}
 	rd->compute_list_end();
+	if (shadow_raw) {
+		RENDER_TIMESTAMP("Realism RT Shadows Raw");
+		return noisy;
+	}
 	RENDER_TIMESTAMP(p_local ? "Realism RT Local Temporal" : "Realism RT Shadows Temporal");
 	cl = rd->compute_list_begin();
 	// 2. Temporal accumulation.

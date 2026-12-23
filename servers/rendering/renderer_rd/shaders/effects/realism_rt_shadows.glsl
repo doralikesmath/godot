@@ -758,7 +758,9 @@ void main() {
 		float hit_t = 0.0;
 		float vis_sum = 0.0; // rt_transmittance: unblocked samples count the light transmissive surfaces let through
 		uint spp = max(params.spp, 1u);
-		for (uint s = 0u; s < spp; s++) {
+		// rt_shadow_backface_skip (local_flags bit 8, sun trace only): facing away from the sun = no direct sun, no ray.
+		const bool back_skip = (params.local_flags & 0x100u) != 0u && dot(n, L) <= 0.0;
+		for (uint s = 0u; s < (back_skip ? 0u : spp); s++) {
 			float g = float(params.frame_index * spp + s);
 			float u1 = fract(ign(vec2(p) + 5.588238 * g) + 0.0);
 			float u2 = fract(ign(vec2(p.yx) + 3.17 * g) + 0.61803398875 * g);
