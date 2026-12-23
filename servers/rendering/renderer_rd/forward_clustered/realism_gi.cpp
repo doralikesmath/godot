@@ -1032,6 +1032,9 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 	if (_p("ddgi_specular_fill", 0.0f) > 0.5f) {
 		u.misc[3] |= 16u; // DDGI_FLAG_SPEC_FILL (scene shader, ddgi_specular)
 	}
+	if (_p("ddgi_area_segments", 0.0f) > 0.5f) {
+		u.misc[3] |= 64u; // DDGI_FLAG_AREA_SEGMENTS (realism_gi.glsl local_light_unshadowed)
+	}
 	u.local[3] = 1.0f;
 	if (_p("ddgi_unexposed", 0.0f) > 0.5f) {
 		const float inv = 1.0f / MAX(p_in.exposure, 1e-6f);

@@ -42,6 +42,7 @@ struct DDGIParamsData {
 #define DDGI_FLAG_UNEXPOSED 8u // ddgi_unexposed: the volume holds radiance without the camera exposure
 #define DDGI_FLAG_LIGHTMAP_HITS 32u // ddgi_lightmap_hits: GI hits on lightmapped surfaces read the lightmap (realism_gi.glsl)
 #define DDGI_FLAG_SPEC_FILL 16u // ddgi_specular_fill: the occluded sky's fill without counting the volume's light twice
+#define DDGI_FLAG_AREA_SEGMENTS 64u // ddgi_area_segments: GI local lights sum a long area light as points along it (realism_gi.glsl)
 
 // A volume sample's scale in a compute pass of the main view (lit with the main camera's exposure): the ambient gain,
 // times the camera exposure when the volume is stored unexposed (local.w = 1 / exposure; 1 otherwise).

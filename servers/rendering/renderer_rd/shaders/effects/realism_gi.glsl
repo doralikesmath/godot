@@ -365,8 +365,40 @@ vec3 sun_visibility(vec3 p_origin, vec3 p_dir) {
 // window x distance^-attenuation, spot cone rim; area lights as a point at their centre with the emitter's cosine,
 // the distance kept above half the rectangle's size). (Clamping omni / spot distances to light_size, a sphere light,
 // cost the test room night 0.140 -> 0.166 and left the house unchanged: not done.)
+vec3 local_light_unshadowed_at(GILocalLight l, vec3 p_pos, vec3 p_n);
+
+// ddgi_area_segments = 1: an area light is summed as up to 8 points along its long side (each with its share of the
+// light and the distance floor of its own piece) instead of one point at its centre. One point puts a long strip's
+// light at its middle: a hotspot there and too little near its ends (ue-parity emis_area2).
 vec3 local_light_unshadowed(uint p_i, vec3 p_pos, vec3 p_n) {
 	GILocalLight l = local_lights.data[p_i];
+	if ((ddgi.misc.w & DDGI_FLAG_AREA_SEGMENTS) == 0u || (l.flags & 3u) != 2u) {
+		return local_light_unshadowed_at(l, p_pos, p_n);
+	}
+	float la = length(l.area_a);
+	float lb = length(l.area_b);
+	vec3 axis = la >= lb ? l.area_a : l.area_b;
+	float ratio = max(la, lb) / max(min(la, lb), 1e-4);
+	uint n = uint(clamp(ceil(ratio), 1.0, 8.0));
+	if (n <= 1u) {
+		return local_light_unshadowed_at(l, p_pos, p_n);
+	}
+	vec3 centre = l.position;
+	l.color /= float(n);
+	if (la >= lb) {
+		l.area_a /= float(n);
+	} else {
+		l.area_b /= float(n);
+	}
+	vec3 sum = vec3(0.0);
+	for (uint k = 0u; k < n; k++) {
+		l.position = centre + axis * ((float(k) + 0.5) / float(n) - 0.5);
+		sum += local_light_unshadowed_at(l, p_pos, p_n);
+	}
+	return sum;
+}
+
+vec3 local_light_unshadowed_at(GILocalLight l, vec3 p_pos, vec3 p_n) {
 	vec3 rel = l.position - p_pos;
 	float d = length(rel);
 	if (d * l.inv_range >= 1.0 || d < 1e-4) {
