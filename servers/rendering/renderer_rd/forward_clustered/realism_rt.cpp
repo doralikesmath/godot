@@ -666,6 +666,16 @@ void RealismRT::_update_scene() {
 	stats.transmissive_surfaces = 0;
 	stats.emissive_surfaces = 0;
 	const bool emissive_gi = Realism::get_singleton()->get_param("ddgi_emissive", 0.0f) > 0.0f;
+	// Non-shadow-casting emitters the reflection / glass rays must see (they cull with MASK_SOLID | MASK_EMISSIVE): all of
+	// them with rt_refl_emissive, view-only ones (realism_gi_emission_view_only) always, whatever ddgi_emissive says.
+	const bool refl_emissive = Realism::get_singleton()->get_param("rt_refl_emissive", 0.0f) > 0.5f;
+	auto view_only = [&](RID p_mat) -> bool {
+		if (p_mat.is_null()) {
+			return false;
+		}
+		const Variant vo = MaterialStorage::get_singleton()->material_get_param(p_mat, StringName("realism_gi_emission_view_only"));
+		return (vo.get_type() == Variant::BOOL && bool(vo)) || ((vo.get_type() == Variant::INT || vo.get_type() == Variant::FLOAT) && float(vo) > 0.5f);
+	};
 	stats.tlas_rebuilt = false;
 	stats.lod_instances = 0;
 	stats.blas_decoded = 0;
@@ -692,7 +702,7 @@ void RealismRT::_update_scene() {
 			MaskedRecord rec;
 			RID mask_tex;
 			SurfaceClass cls = _classify_material(mat, rec, mask_tex);
-			if (!ri.cast_shadows && cls != SURFACE_TRANSMISSIVE && cls != SURFACE_SKIP && emissive_gi && material_may_emit(mat)) {
+			if (!ri.cast_shadows && cls != SURFACE_TRANSMISSIVE && cls != SURFACE_SKIP && (emissive_gi || refl_emissive || view_only(mat)) && material_may_emit(mat)) {
 				cls = SURFACE_EMISSIVE; // ddgi_emissive: a non-shadow-casting emitter (an LED strip, a bulb) for GI rays only
 			}
 			if (cls == SURFACE_SKIP || (!ri.cast_shadows && cls != SURFACE_TRANSMISSIVE && cls != SURFACE_EMISSIVE)) {

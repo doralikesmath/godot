@@ -1173,7 +1173,7 @@ float realism_rt_sun_visibility(vec3 p_world_pos, vec3 p_light_dir_world, float 
 // read the sky radiance. Opaque traversal (masked geometry blocks). World-space ray, view-space sky lookup.
 vec3 realism_rt_glass_reflection(vec3 p_world_pos, vec3 p_world_dir, vec3 p_view_dir, float p_roughness, mat3 p_view_to_world) {
 	rayQueryEXT rq;
-	rayQueryInitializeEXT(rq, realism_tlas, gl_RayFlagsOpaqueEXT, 0x01, p_world_pos + p_world_dir * 0.002, 0.001, p_world_dir, 200.0);
+	rayQueryInitializeEXT(rq, realism_tlas, gl_RayFlagsOpaqueEXT, 0x05, p_world_pos + p_world_dir * 0.002, 0.001, p_world_dir, 200.0); // + MASK_EMISSIVE (emitters in the glass)
 	for (uint rq_guard = 0u; rq_guard < 256u && rayQueryProceedEXT(rq); rq_guard++) {
 	}
 	if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
@@ -1216,7 +1216,11 @@ vec3 realism_rt_glass_reflection(vec3 p_world_pos, vec3 p_world_dir, vec3 p_view
 		light += directional_lights.data[i].color * directional_lights.data[i].energy * (ndl * vis / M_PI);
 	}
 	vec3 glow = vec3(0.0);
+#ifdef REALISM_NO_VIEW_GLOW // compile-time A/B (param emis_v3_glass_glow=0 at startup)
+	const bool view_only = false;
+#else
 	const bool view_only = (rec.flags & 2u) != 0u;
+#endif
 	if (bool(scene_data_block.data.flags & SCENE_DATA_FLAGS_REALISM_DDGI)) {
 		light += ddgi_sample_irradiance(hit, hn, -p_world_dir).rgb * realism_ddgi_scale();
 		if (!view_only && realism_ddgi_block.data.extra.y > 0.0 && (rec.emission_rg | rec.emission_b) != 0u) { // ddgi_emissive
@@ -1226,12 +1230,14 @@ vec3 realism_rt_glass_reflection(vec3 p_world_pos, vec3 p_world_dir, vec3 p_view
 	} else {
 		light += scene_data_block.data.ambient_light_color_energy.rgb;
 	}
+#ifndef REALISM_NO_VIEW_GLOW
 	if (view_only && (rec.emission_rg | rec.emission_b) != 0u) {
 		// realism_gi_emission_view_only emitters (their light reaches the scene as area lights): the mirror ray always shows
 		// them, at the share of the highlight a mirror-like surface takes (REALISM_EMITTER_SPEC_*; their LTC lobe has the rest).
 		glow = vec3(unpackHalf2x16(rec.emission_rg), unpackHalf2x16(rec.emission_b).x) * scene_data_block.data.emissive_exposure_normalization *
 				(1.0 - smoothstep(REALISM_EMITTER_SPEC_LO, REALISM_EMITTER_SPEC_HI, p_roughness));
 	}
+#endif
 	return rec.albedo * light + glow;
 }
 #endif

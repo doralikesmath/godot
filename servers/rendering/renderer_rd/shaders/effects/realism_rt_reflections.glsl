@@ -421,7 +421,11 @@ void main() {
 	vec3 origin = world_pos + n * (frame.misc.y * (1.0 + 0.02 * lin_depth));
 
 	rayQueryEXT rq;
+#ifdef GATHER
 	rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0x01, origin, 0.0005, dir, tmax);
+#else
+	rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0x05, origin, 0.0005, dir, tmax); // MASK_SOLID | MASK_EMISSIVE: emitters show in mirrors (their shadow rays keep 0x01)
+#endif
 	TRACE_QUERY(rq);
 	vec3 radiance;
 	float hit_len = tmax; // a miss: the far field (sky) counts as the ray's full length

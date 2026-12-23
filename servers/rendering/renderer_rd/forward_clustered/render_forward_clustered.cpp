@@ -2787,6 +2787,14 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	if (realism_local_rq) {
 		p_render_data->scene_data->realism_flags |= RenderSceneDataRD::REALISM_FLAG_RT_LOCAL_SHADOWS;
 	}
+	// emitter_spec_ray (default 0 = old behaviour): the emissive_area_lights highlight ray (what stands in the mirror
+	// direction hides an emitter's LTC highlight) also runs when the shadows themselves come from rt_local_stochastic,
+	// which otherwise left it dead code (opaque pass only).
+	const bool realism_emitter_rq = realism_scene_rq && !is_reflection_probe && realism_rt != nullptr && realism_rt->get_tlas().is_valid() &&
+			Realism::get_singleton() && Realism::get_singleton()->get_param("emitter_spec_ray", 0.0f) > 0.5f;
+	if (realism_emitter_rq) {
+		p_render_data->scene_data->realism_flags |= RenderSceneDataRD::REALISM_FLAG_EMITTER_SPEC_RAY;
+	}
 	if (realism_rt_local_mask.is_valid()) {
 		// rt_local_stochastic: shadowed local lights x the ratio mask (opaque pass); it takes precedence over the per-light
 		// ray queries of rt_local_shadows.
@@ -2798,7 +2806,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	const bool realism_rq_spec = Realism::get_singleton() == nullptr || Realism::get_singleton()->get_param("scene_rq_spec", 1.0f) > 0.5f;
 	SceneShaderForwardClustered::ShaderSpecialization realism_opaque_specialization = base_specialization;
 	realism_opaque_specialization.realism_rq_sun = realism_scene_rq && (!realism_rq_spec || (p_render_data->scene_data->realism_flags & RenderSceneDataRD::REALISM_FLAG_RT_ALPHA_SHADOW));
-	realism_opaque_specialization.realism_rq_local = realism_scene_rq && (!realism_rq_spec || realism_local_rq);
+	realism_opaque_specialization.realism_rq_local = realism_scene_rq && (!realism_rq_spec || realism_local_rq || realism_emitter_rq);
 	realism_opaque_specialization.realism_rq_glass = realism_scene_rq && !realism_rq_spec;
 	uint32_t opaque_pass_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, true, using_motion_pass);
 	p_render_data->scene_data->realism_flags = 0; // Transparent / other passes keep the shadow map.
@@ -5961,6 +5969,19 @@ RenderForwardClustered::RenderForwardClustered() {
 			}
 		}
 
+		{
+			// Realism fork: compile-time A/B of the emissive_area_lights v3 forward code (hang bisect; a run-time switch
+			// would leave the code compiled). Both default 1 = current behaviour; 0 removes the code from the shader.
+			const Realism *realism = Realism::get_singleton();
+			if (realism != nullptr && realism->get_param("emis_v3_split", 1.0f) < 0.5f) {
+				defines += "\n#define REALISM_NO_EMITTER_SPLIT\n";
+				print_line("Realism: Forward+ scene shader without the emitter highlight split (REALISM_NO_EMITTER_SPLIT).");
+			}
+			if (realism != nullptr && realism->get_param("emis_v3_glass_glow", 1.0f) < 0.5f) {
+				defines += "\n#define REALISM_NO_VIEW_GLOW\n";
+				print_line("Realism: Forward+ scene shader without the view-only glass glow (REALISM_NO_VIEW_GLOW).");
+			}
+		}
 		scene_shader.init(defines);
 		if (realism_scene_rq) {
 			// Build the fallback TLAS now (setup command buffer), not in the middle of a frame.

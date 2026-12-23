@@ -1009,7 +1009,7 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 }
 
 // implementation of area lights with Linearly Transformed Cosines (LTC): https://eheitzresearch.wordpress.com/415-2/
-#if defined(REALISM_RAY_QUERY) && !defined(MODE_RENDER_SDF) && !defined(SHADOWS_DISABLED)
+#if defined(REALISM_RAY_QUERY) && !defined(MODE_RENDER_SDF) && !defined(SHADOWS_DISABLED) && !defined(REALISM_NO_EMITTER_SPLIT)
 // Realism fork (emissive_area_lights): visibility of the point where the mirror ray (about p_normal, view space) meets
 // emitter idx's rectangle, jittered over the lobe's footprint there (GGX alpha x distance) and clamped to the rectangle,
 // so what stands in the mirror direction occludes the highlight. One ray (realism_rt_local_visibility).
@@ -1233,6 +1233,7 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 #ifdef LIGHT_CLEARCOAT_USED
 	half realism_cc_att = realism_spec_att;
 #endif
+#ifndef REALISM_NO_EMITTER_SPLIT // compile-time A/B (param emis_v3_split=0 at startup): the code is really gone
 	if (realism_emitter) {
 		float share = smoothstep(REALISM_EMITTER_SPEC_LO, REALISM_EMITTER_SPEC_HI, float(roughness));
 		half spec_shadow = shadow;
@@ -1242,7 +1243,7 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 		half cc_shadow = shadow;
 #endif
 #if defined(REALISM_RAY_QUERY) && !defined(MODE_RENDER_SDF) && !defined(SHADOWS_DISABLED)
-		if (realism_rt_local && light_attenuation_raw > HALF_FLT_MIN) {
+		if ((realism_rt_local || (sc_realism_rq_local() && bool(scene_data_block.data.flags & SCENE_DATA_FLAGS_REALISM_EMITTER_SPEC_RAY) && area_lights.data[idx].shadow_opacity > 0.001)) && light_attenuation_raw > HALF_FLT_MIN) {
 			if (share > 0.0) {
 				spec_shadow = half(mix(1.0, realism_emitter_spec_visibility(idx, vertex, vec3(eye_vec), vec3(normal), float(roughness * roughness)), area_lights.data[idx].shadow_opacity));
 			}
@@ -1258,6 +1259,7 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 		realism_cc_att = light_attenuation_ltc * cc_shadow * half(cc_share);
 #endif
 	}
+#endif // REALISM_NO_EMITTER_SPLIT
 	light_attenuation_ltc = light_attenuation_ltc * shadow;
 	half light_attenuation = light_attenuation_raw * shadow;
 	hvec3 color = hvec3(area_lights.data[idx].color);
