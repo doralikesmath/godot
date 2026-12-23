@@ -72,13 +72,15 @@ void GLTFLight::set_cone_inner_attenuation_conversion_expressions(Ref<GLTFObject
 	Ref<Expression> gltf_to_godot_expr;
 	gltf_to_godot_expr.instantiate();
 	PackedStringArray gltf_to_godot_args = { "inner_cone_angle" };
-	gltf_to_godot_expr->parse("1.0 / (0.2 / (1.0 - inner_cone_angle / deg_to_rad(spot_angle)) - 0.1)", gltf_to_godot_args);
+	// Flux match of the KHR_lights_punctual cone falloff (see GLTFLight::to_node()).
+	gltf_to_godot_expr->parse("2.0 * (1.0 - clampf((1.0 - cos(inner_cone_angle)) / (1.0 - cos(deg_to_rad(spot_angle))), 0.0, 1.0)) / (1.0 + 2.0 * clampf((1.0 - cos(inner_cone_angle)) / (1.0 - cos(deg_to_rad(spot_angle))), 0.0, 1.0))", gltf_to_godot_args);
 	r_obj_model_prop->set_gltf_to_godot_expression(gltf_to_godot_expr);
 	// Expression to convert Godot spot_angle_attenuation to glTF innerConeAngle.
 	Ref<Expression> godot_to_gltf_expr;
 	godot_to_gltf_expr.instantiate();
 	PackedStringArray godot_to_gltf_args = { "godot_spot_angle_att" };
-	godot_to_gltf_expr->parse("deg_to_rad(spot_angle) * minf(0.999999, maxf(0.0, 1.0 - (0.2 / (0.1 + 1.0 / godot_spot_angle_att))))", godot_to_gltf_args);
+	// Inverse of the import expression.
+	godot_to_gltf_expr->parse("acos(1.0 - clampf((2.0 - godot_spot_angle_att) / (2.0 + 2.0 * maxf(0.0, godot_spot_angle_att)), 0.0, 0.999999) * (1.0 - cos(deg_to_rad(spot_angle))))", godot_to_gltf_args);
 	r_obj_model_prop->set_godot_to_gltf_expression(godot_to_gltf_expr);
 }
 
@@ -152,12 +154,13 @@ Ref<GLTFLight> GLTFLight::from_node(const Light3D *p_light) {
 		l->intensity = light->get_param(SpotLight3D::PARAM_ENERGY);
 		l->outer_cone_angle = Math::deg_to_rad(light->get_param(SpotLight3D::PARAM_SPOT_ANGLE));
 		l->inner_cone_angle = l->outer_cone_angle * 0.999999f; // Upper limit for inner cone angle.
-		// This equation is the inverse of the import equation (which has a desmos link).
+		// Inverse of the import conversion in to_node(): the inner cone whose glTF falloff carries the same flux.
+		// Attenuation 0 (hard edge) keeps the upper limit; attenuation >= 2 is softer than any glTF cone (inner 0).
 		float angle_attenuation = light->get_param(SpotLight3D::PARAM_SPOT_ATTENUATION);
-		if (angle_attenuation != 0.0f) {
-			float angle_ratio = 1.0f - (0.2f / (0.1f + 1.0f / angle_attenuation));
-			angle_ratio = MAX(0.0f, angle_ratio);
-			l->inner_cone_angle = MIN(l->outer_cone_angle * angle_ratio, l->inner_cone_angle);
+		if (angle_attenuation > 0.0f) {
+			float x_inner = CLAMP((2.0f - angle_attenuation) / (2.0f + 2.0f * angle_attenuation), 0.0f, 0.999999f);
+			float cos_outer = Math::cos(l->outer_cone_angle);
+			l->inner_cone_angle = MIN((float)Math::acos(1.0f - x_inner * (1.0f - cos_outer)), l->inner_cone_angle);
 		}
 	}
 	return l;
@@ -182,10 +185,14 @@ Light3D *GLTFLight::to_node() const {
 		if (inner_cone_angle >= outer_cone_angle) {
 			spot_light->set_param(SpotLight3D::PARAM_SPOT_ATTENUATION, 0.0f);
 		} else {
-			float angle_ratio = inner_cone_angle / outer_cone_angle;
-			// Line of best fit derived from guessing, see https://www.desmos.com/calculator/biiflubp8b
-			// The points in desmos are not exact, except for (1, infinity).
-			float angle_attenuation = 1.0f / (0.2f / (1.0f - angle_ratio) - 0.1f);
+			// KHR_lights_punctual cone falloff: t = (cos a - cos outer) / (cos inner - cos outer), intensity t^2 (UE's spot
+			// falloff is the same form). Godot's is 1 - x^(1/attenuation) with x = (1 - cos a) / (1 - cos outer), so with
+			// x_inner = (1 - cos inner) / (1 - cos outer) the glTF cone keeps (1 + 2 x_inner) / 3 of a hard cone's flux and
+			// Godot's keeps 1 / (1 + attenuation). Equal flux: attenuation = 2 (1 - x_inner) / (1 + 2 x_inner).
+			// (The fit used before inverted the exponent: inner/outer 0.2 gave 6.67, i.e. 0.13 of the flux instead of 0.36.)
+			float cos_outer = Math::cos(outer_cone_angle);
+			float x_inner = CLAMP((1.0f - Math::cos(inner_cone_angle)) / MAX(1e-6f, 1.0f - cos_outer), 0.0f, 1.0f);
+			float angle_attenuation = 2.0f * (1.0f - x_inner) / (1.0f + 2.0f * x_inner);
 			spot_light->set_param(SpotLight3D::PARAM_SPOT_ATTENUATION, angle_attenuation);
 		}
 		light = spot_light;
