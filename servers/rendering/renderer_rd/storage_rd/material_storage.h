@@ -301,6 +301,7 @@ private:
 		int32_t priority = 0;
 		RID next_pass;
 		SelfList<Material> update_element;
+		uint64_t params_version = 0; // Realism fork: material_params_version when its params / shader last changed
 
 		Dependency dependency;
 
@@ -313,6 +314,7 @@ private:
 	Material *get_material(RID p_rid) { return material_owner.get_or_null(p_rid); }
 
 	SelfList<Material>::List material_update_list;
+	uint64_t material_params_version = 0; // Realism fork: bumped by every material_set_param / material_set_shader
 	Mutex material_update_list_mutex;
 
 	static void _material_uniform_set_erased(void *p_material);
@@ -497,6 +499,11 @@ public:
 
 	virtual void material_set_param(RID p_material, const StringName &p_param, const Variant &p_value) override;
 	virtual Variant material_get_param(RID p_material, const StringName &p_param) const override;
+	// Realism fork: change tracking for caches that read material parameters (RealismGI's material info): the global
+	// counter moves whenever any material's parameters or shader change; a material's own version is the counter's
+	// value at its last change (0 = never changed, or no such material).
+	uint64_t get_material_params_version() const { return material_params_version; }
+	uint64_t material_get_params_version(RID p_material) const;
 
 	virtual void material_set_next_pass(RID p_material, RID p_next_material) override;
 	virtual void material_set_render_priority(RID p_material, int priority) override;

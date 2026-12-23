@@ -91,6 +91,8 @@ public:
 		uint32_t probes_near = 0; // Updated this frame for being within ddgi_near_radius of the camera.
 		uint32_t rays = 0;
 		uint32_t records = 0;
+		uint32_t records_view_emission = 0; // records with RECORD_FLAG_VIEW_EMISSION (realism_gi_emission_view_only)
+		uint32_t materials_refreshed = 0; // material infos re-read after their parameters changed (total)
 		uint32_t triangles = 0;
 		uint32_t geometries = 0;
 		uint32_t readbacks = 0; // Surfaces read back this frame (triangle normals).
@@ -172,6 +174,10 @@ private:
 		bool two_sided = false;
 		bool view_emission = false; // realism_gi_emission_view_only: the emission is seen by reflections only (not diffuse GI)
 		bool known = false;
+		uint64_t version = 0; // MaterialStorage::material_get_params_version when read
+		bool same_as(const MaterialInfo &p_o) const {
+			return albedo == p_o.albedo && emission == p_o.emission && two_sided == p_o.two_sided && view_emission == p_o.view_emission && known == p_o.known;
+		}
 	};
 
 	RealismGiShaderRD shader;
@@ -245,6 +251,8 @@ private:
 	uint64_t normal_agree_count = 0;
 	uint64_t normal_check_count = 0;
 	HashMap<RID, MaterialInfo> material_info;
+	uint64_t material_params_seen = 0; // MaterialStorage::get_material_params_version at the last check
+	bool _refresh_changed_materials(); // re-reads the cached infos of materials changed since; true if one differs
 	HashMap<RID, Color> texture_mean;
 	LocalVector<GIRecord> records;
 	uint64_t records_hash = 0;
@@ -279,6 +287,7 @@ private:
 		float sky[4];
 		float misc[4];
 		float ambient[4];
+		float refl_ext[4]; // rt_refl_clip_k, rt_refl_clip_roughness, rt_refl_hit_radius, pixel angle (realism_rt_reflections.glsl)
 	};
 	RealismRtReflectionsShaderRD refl_shader;
 	RID refl_version;

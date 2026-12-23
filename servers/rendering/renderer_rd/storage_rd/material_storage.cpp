@@ -2515,6 +2515,7 @@ void MaterialStorage::material_free(RID p_rid) {
 void MaterialStorage::material_set_shader(RID p_material, RID p_shader) {
 	Material *material = material_owner.get_or_null(p_material);
 	ERR_FAIL_NULL(material);
+	material->params_version = ++material_params_version;
 
 	if (material->data) {
 		memdelete(material->data);
@@ -2581,6 +2582,7 @@ void MaterialStorage::material_set_param(RID p_material, const StringName &p_par
 		ERR_FAIL_COND(p_value.get_type() == Variant::OBJECT); //object not allowed
 		material->params[p_param] = p_value;
 	}
+	material->params_version = ++material_params_version;
 
 	if (material->shader && material->shader->data) { //shader is valid
 		bool is_texture = material->shader->data->is_parameter_texture(p_param);
@@ -2588,6 +2590,11 @@ void MaterialStorage::material_set_param(RID p_material, const StringName &p_par
 	} else {
 		_material_queue_update(material, true, true);
 	}
+}
+
+uint64_t MaterialStorage::material_get_params_version(RID p_material) const {
+	const Material *material = material_owner.get_or_null(p_material);
+	return material ? material->params_version : 0;
 }
 
 Variant MaterialStorage::material_get_param(RID p_material, const StringName &p_param) const {

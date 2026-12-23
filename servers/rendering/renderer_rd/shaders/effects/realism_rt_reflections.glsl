@@ -45,6 +45,11 @@ layout(set = 0, binding = 2, std140) uniform Frame {
 	vec4 sky; // x: border size, y: IBL exposure, z: max lod, w: 1 = radiance valid
 	vec4 misc; // x: directional light count, y: normal bias, z: max distance, w: 1 = DDGI valid
 	vec4 ambient; // rgb: miss radiance when there is no sky
+	// x: rt_refl_clip_k (history range of rough pixels: 0 = the neighbourhood's min / max, > 0 = mean +- k sigma
+	// (variance clipping), < 0 = unclamped); y: rt_refl_clip_roughness (the roughness from which x applies);
+	// z: rt_refl_hit_radius (0 = off: the denoise radius follows roughness only; > 0 = it also grows with the hit
+	// distance, x this gain); w: tan(vertical fov / 2) / (render height / 2), the angle of one pixel.
+	vec4 refl_ext;
 }
 frame;
 
@@ -225,6 +230,9 @@ ddgi_block;
 #define WC_BINDING_KEYS 0
 #define WC_BINDING_CELLS 1
 #include "../realism_wc_inc.glsl"
+#ifndef GATHER
+layout(r16f, set = 1, binding = 16) uniform restrict writeonly image2D out_hit_dist; // ray length (m); 0 = not traced
+#endif
 #endif // MODE_TRACE
 
 #ifdef MODE_TEMPORAL
@@ -236,6 +244,9 @@ layout(rgba16f, set = 1, binding = 2) uniform restrict writeonly image2D history
 #ifdef MODE_DENOISE
 layout(set = 1, binding = 0) uniform sampler2D denoise_in;
 layout(rgba16f, set = 1, binding = 1) uniform restrict writeonly image2D denoise_out;
+#ifndef GATHER
+layout(set = 1, binding = 2) uniform sampler2D hit_dist_in; // the trace's ray lengths (trace resolution)
+#endif
 #endif
 
 #ifdef MODE_TRACE
@@ -327,6 +338,9 @@ void main() {
 	if (sky || nr.w > params.max_roughness) {
 #endif
 		imageStore(out_radiance, tp, vec4(0.0, 0.0, 0.0, -1.0)); // Sky / too rough: not traced.
+#ifndef GATHER
+		imageStore(out_hit_dist, tp, vec4(0.0));
+#endif
 		return;
 	}
 	vec3 world_pos = (frame.cam_to_world * vec4(view_pos, 1.0)).xyz;
@@ -410,6 +424,7 @@ void main() {
 	rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0x01, origin, 0.0005, dir, tmax);
 	TRACE_QUERY(rq);
 	vec3 radiance;
+	float hit_len = tmax; // a miss: the far field (sky) counts as the ray's full length
 	if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
 #ifdef GATHER
 		// Far field from the world cache: the volume's irradiance at the ray's end, facing along the ray, is the
@@ -420,6 +435,7 @@ void main() {
 #endif
 	} else {
 		float t = rayQueryGetIntersectionTEXT(rq, true);
+		hit_len = t;
 		uint inst = uint(rayQueryGetIntersectionInstanceIdEXT(rq, true));
 		GIRecord rec = gi_records.data[inst];
 		uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
@@ -493,6 +509,9 @@ void main() {
 		}
 	}
 	imageStore(out_radiance, tp, vec4(radiance, lin_depth));
+#ifndef GATHER
+	imageStore(out_hit_dist, tp, vec4(hit_len));
+#endif
 #endif // MODE_TRACE
 
 #ifdef MODE_TEMPORAL
@@ -511,6 +530,9 @@ void main() {
 	vec3 cur = vec3(0.0);
 	vec3 mn = vec3(1e9);
 	vec3 mx = vec3(-1e9);
+	vec3 m1 = vec3(0.0);
+	vec3 m2 = vec3(0.0);
+	float mcount = 0.0;
 	{
 		vec2 f = vec2(p - trace_jitter()) / float(params.trace_div);
 		ivec2 b = ivec2(floor(f));
@@ -557,6 +579,9 @@ void main() {
 				if (dw > 0.1 && !(geo && inner4)) { // (geo: the four bilinear texels join the clamp range below, by their geometric weight)
 #else
 				if (dw > 0.1) {
+					m1 += s.rgb; // rt_refl_clip_k > 0: moments for variance clipping
+					m2 += s.rgb * s.rgb;
+					mcount += 1.0;
 #endif
 					mn = min(mn, s.rgb);
 					mx = max(mx, s.rgb);
@@ -653,6 +678,21 @@ void main() {
 				float a = mix(0.5, params.temporal_alpha, clamp(nr.w / 0.3, 0.0, 1.0));
 #endif
 				vec3 h = clamp(hist.rgb, mn, mx);
+#ifndef GATHER
+				// rt_refl_clip_k (default 0 = off): rough lobes traced at 1 spp hit a small bright source (a window)
+				// in few texels; the 4x4 min / max then drops it wherever none of them hit this frame, which cuts the
+				// glow's tails to a hard core (hl_windows floor). k > 0: the range is the neighbourhood's mean +- k sigma;
+				// k < 0: no clamp (ghosting risk, for A/B), both from rt_refl_clip_roughness up.
+				if (frame.refl_ext.x != 0.0 && nr.w >= frame.refl_ext.y) {
+					if (frame.refl_ext.x < 0.0) {
+						h = hist.rgb;
+					} else if (mcount > 0.0) {
+						vec3 mu = m1 / mcount;
+						vec3 sd = sqrt(max(m2 / mcount - mu * mu, vec3(0.0)));
+						h = clamp(hist.rgb, mu - frame.refl_ext.x * sd, mu + frame.refl_ext.x * sd);
+					}
+				}
+#endif
 				result = mix(h, cur, a);
 			}
 		}
@@ -672,6 +712,16 @@ void main() {
 	float out_a = params.pad0 == 1u ? wgt : (sky ? 0.0 : lin_depth);
 	// Footprint ~ roughness: rougher lobes blur more (in pixels at step 1); mirrors are left sharp.
 	float radius_px = nr.w * 8.0 * params.denoise_scale;
+#ifndef GATHER
+	if (frame.refl_ext.z > 0.0 && !sky) {
+		// rt_refl_hit_radius (default 0 = off): the lobe blurs the reflected image by ~ alpha x the hit distance, which
+		// seen from the camera through the surface subtends alpha x hit / (hit + depth); in pixels that can be far wider
+		// than the roughness-only radius for distant hits (a window across the room).
+		float hd = texelFetch(hit_dist_in, min(p / int(params.trace_div), params.trace_size - 1), 0).r;
+		float ang = nr.w * nr.w * hd / (hd + lin_depth);
+		radius_px = max(radius_px, min(frame.refl_ext.z * ang / max(frame.refl_ext.w, 1e-6), 64.0));
+	}
+#endif
 #ifdef GATHER
 	if (sky || params.denoise_scale <= 0.0) {
 #else

@@ -560,6 +560,7 @@ RealismGI::MaterialInfo RealismGI::_material_info(RID p_material) {
 		const Variant vo = param("realism_gi_emission_view_only");
 		info.view_emission = (vo.get_type() == Variant::BOOL && bool(vo)) || ((vo.get_type() == Variant::INT || vo.get_type() == Variant::FLOAT) && float(vo) > 0.5f);
 	}
+	info.version = p_material.is_valid() ? mst->material_get_params_version(p_material) : 0;
 	material_info.insert(p_material, info);
 	stats.materials = material_info.size();
 	if (!info.known) {
@@ -663,6 +664,36 @@ bool RealismGI::_build_lm_geometry(const RealismRT::TLASSource &p_src, const Ren
 	return true;
 }
 
+bool RealismGI::_refresh_changed_materials() {
+	// A material whose parameters changed after its first use (an app or addon setting realism_gi_emission_view_only, a
+	// re-tinted material, an emission switched on) is re-read here; the records are rebuilt only when what the GI reads
+	// from it changed, so materials animated every frame for other reasons cost a re-read, not a rebuild.
+	const MaterialStorage *mst = MaterialStorage::get_singleton();
+	const uint64_t v = mst->get_material_params_version();
+	if (v == material_params_seen) {
+		return false;
+	}
+	material_params_seen = v;
+	LocalVector<RID> changed;
+	for (const KeyValue<RID, MaterialInfo> &kv : material_info) {
+		if (kv.key.is_valid() && mst->material_get_params_version(kv.key) != kv.value.version) {
+			changed.push_back(kv.key);
+		}
+	}
+	bool differs = false;
+	for (const RID &m : changed) {
+		const MaterialInfo old = material_info[m];
+		material_info.erase(m);
+		if (!old.known && stats.materials_unknown > 0) {
+			stats.materials_unknown--; // _material_info counts it again if it is still unknown
+		}
+		const MaterialInfo now = _material_info(m);
+		stats.materials_refreshed++;
+		differs = differs || !now.same_as(old);
+	}
+	return differs;
+}
+
 void RealismGI::_update_records(RealismRT *p_rt) {
 	const uint64_t h = p_rt->get_tlas_hash();
 	stats.readbacks = 0;
@@ -672,6 +703,9 @@ void RealismGI::_update_records(RealismRT *p_rt) {
 	if (refresh > 0 && frame > 0 && (frame % refresh) == 0) {
 		material_info.clear();
 		stats.materials_unknown = 0;
+		records_pending = true;
+	}
+	if (_refresh_changed_materials()) {
 		records_pending = true;
 	}
 	const LocalVector<RealismRT::TLASSource> &sources = p_rt->get_tlas_sources();
@@ -700,6 +734,7 @@ void RealismGI::_update_records(RealismRT *p_rt) {
 	stats.lightmapped = 0;
 	records_pending = false;
 	stats.pending = 0;
+	stats.records_view_emission = 0;
 	for (uint32_t i = 0; i < sources.size(); i++) {
 		const RealismRT::TLASSource &src = sources[i];
 		GIRecord r;
@@ -708,6 +743,7 @@ void RealismGI::_update_records(RealismRT *p_rt) {
 		r.albedo[1] = mi.albedo.g;
 		r.albedo[2] = mi.albedo.b;
 		r.flags = (mi.two_sided ? RECORD_FLAG_TWO_SIDED : 0) | (mi.view_emission ? RECORD_FLAG_VIEW_EMISSION : 0);
+		stats.records_view_emission += mi.view_emission ? 1 : 0;
 		r.emission_rg = uint32_t(Math::make_half_float(MIN(mi.emission.r, 65000.0f))) | (uint32_t(Math::make_half_float(MIN(mi.emission.g, 65000.0f))) << 16);
 		r.emission_b = uint32_t(Math::make_half_float(MIN(mi.emission.b, 65000.0f)));
 		GeometryNormals *g = geometry_normals.getptr(src.geometry_key);
@@ -1319,6 +1355,8 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 		rs->set_stat("gi_probes_near", stats.probes_near);
 		rs->set_stat("gi_rays", stats.rays);
 		rs->set_stat("gi_records", stats.records);
+		rs->set_stat("gi_records_view_emission", stats.records_view_emission);
+		rs->set_stat("gi_materials_refreshed", stats.materials_refreshed);
 		rs->set_stat("gi_lightmapped", stats.lightmapped); // ddgi_lightmap_hits: instances whose hits read their lightmap
 		rs->set_stat("gi_geometries", stats.geometries);
 		rs->set_stat("gi_triangles", stats.triangles);
@@ -1466,6 +1504,10 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
 		RID n = p_rb->create_texture(scope, SNAME("noisy"), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, tsize, 1, 1, true);
 		rd->texture_clear(n, Color(0, 0, 0, 0), 0, 1, 0, 1);
+		if (!p_gather) { // rt_refl_hit_radius: the trace's ray lengths
+			RID hd = p_rb->create_texture(scope, SNAME("hitd"), RD::DATA_FORMAT_R16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, tsize, 1, 1, true);
+			rd->texture_clear(hd, Color(0, 0, 0, 0), 0, 1, 0, 1);
+		}
 		for (const char *name : { "history_a", "history_b", "denoise_a", "denoise_b" }) {
 			RID t = p_rb->create_texture(scope, StringName(name), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size, 1, 1, true);
 			rd->texture_clear(t, Color(0, 0, 0, 0), 0, 1, 0, 1);
@@ -1492,6 +1534,14 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	ubo.ambient[2] = p_in.ambient_color.b;
 	if (p_gather) {
 		ubo.misc[1] = _p("rt_gather_normal_bias", 0.01f);
+	} else {
+		// rt_refl_clip_k (0 = min / max clamp, > 0 = variance clipping mean +- k sigma, < 0 = unclamped) from
+		// rt_refl_clip_roughness (0.3) up; rt_refl_hit_radius (0 = off) widens the denoise radius with the hit distance.
+		ubo.refl_ext[0] = CLAMP(_p("rt_refl_clip_k", 0.0f), -1.0f, 8.0f);
+		ubo.refl_ext[1] = _p("rt_refl_clip_roughness", 0.3f);
+		ubo.refl_ext[2] = CLAMP(_p("rt_refl_hit_radius", 0.0f), 0.0f, 8.0f);
+		const float tan_half = p_projection.columns[1][1] != 0.0f ? 1.0f / Math::abs(p_projection.columns[1][1]) : 1.0f;
+		ubo.refl_ext[3] = tan_half / MAX(0.5f * float(size.y), 1.0f);
 	}
 	rd->buffer_update(frame_ubo, 0, sizeof(ReflFrameUBO), &ubo);
 
@@ -1611,7 +1661,12 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 			RD::Uniform u_frame(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 2, frame_ubo);
 			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 0, u_depth, u_nr, u_frame), 0);
 		}
-		rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi), 1);
+		if (p_gather) {
+			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi), 1);
+		} else {
+			RD::Uniform u_hd(RD::UNIFORM_TYPE_IMAGE, 16, p_rb->get_texture(scope, SNAME("hitd")));
+			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi, u_hd), 1);
+		}
 		rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 2, u_wkeys, u_wcells), 2);
 		rd->compute_list_set_push_constant(cl, &pc, sizeof(ReflPushConstant));
 		rd->compute_list_dispatch_threads(cl, tsize.x, tsize.y, 1);
@@ -1662,7 +1717,12 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 			RD::Uniform u_out(RD::UNIFORM_TYPE_IMAGE, 1, dst[i]);
 			pc.step_size = steps[i];
 			pc.last_step = i == nsteps - 1 ? 1u : 0u;
-			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_in, u_out), 1);
+			if (p_gather) {
+				rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_in, u_out), 1);
+			} else {
+				RD::Uniform u_hd(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ nearest, p_rb->get_texture(scope, SNAME("hitd")) }));
+				rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_in, u_out, u_hd), 1);
+			}
 			rd->compute_list_set_push_constant(cl, &pc, sizeof(ReflPushConstant));
 			rd->compute_list_dispatch_threads(cl, size.x, size.y, 1);
 			rd->compute_list_add_barrier(cl);
