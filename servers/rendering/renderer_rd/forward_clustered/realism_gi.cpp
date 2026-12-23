@@ -1509,6 +1509,11 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	if (!p_gather && _p("rt_refl_firefly", 0.0f) > 0.5f) {
 		pc.rough_skip |= 0x1000u;
 	}
+	// rt_refl_hash_noise = 1: the trace draws its GGX sample from a PCG hash instead of two correlated IGN dimensions
+	// (bit 13; diagonal streaks on rough floors at rt_refl_max_roughness 0.8, ue-parity rrs08 sheets).
+	if (!p_gather && _p("rt_refl_hash_noise", 0.0f) > 0.5f) {
+		pc.rough_skip |= 0x2000u;
+	}
 	if (p_gather) {
 		// rt_gather_upsample = 1: the gather's temporal pass upsamples the half-resolution trace (or the world cache's
 		// screen pass) with tangent-plane distance weights (positions from the trace's stored depth), plus normal weights
@@ -1626,10 +1631,12 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		RID sh = refl_shader.version_get_shader(refl_version, mode_base + REFL_DENOISE);
 		// Reflections: 2 steps (1, 2). The gather: 3 (1, 2, 4), ending in den_a; the cache's screen pass wc_screen_denoise
 		// (1; 1-3).
-		const int nsteps = p_gather ? (wc_screen_active() && _p("wc_screen", 0.0f) > 0.5f ? CLAMP(int(_p("wc_screen_denoise", 1.0f)), 1, 3) : 3) : 2;
-		const int steps[3] = { 1, 2, 4 };
-		RID src[3] = { hist_cur, den_a, den_b };
-		RID dst[3] = { den_a, den_b, den_a };
+		// rt_refl_denoise_steps (reflections, 2 default; 3-4 add steps 4 and 8): wider footprints for rough lobes (each
+		// pixel still stops at a step above 1.5 x its roughness radius, so glossy and mirror pixels keep their 1-2 steps).
+		const int nsteps = p_gather ? (wc_screen_active() && _p("wc_screen", 0.0f) > 0.5f ? CLAMP(int(_p("wc_screen_denoise", 1.0f)), 1, 3) : 3) : CLAMP(int(_p("rt_refl_denoise_steps", 2.0f)), 1, 4);
+		const int steps[4] = { 1, 2, 4, 8 };
+		RID src[4] = { hist_cur, den_a, den_b, den_a };
+		RID dst[4] = { den_a, den_b, den_a, den_b };
 		result = dst[nsteps - 1];
 		rd->compute_list_bind_compute_pipeline(cl, pipelines[REFL_DENOISE]);
 		rd->compute_list_bind_uniform_set(cl, set0(REFL_DENOISE), 0);

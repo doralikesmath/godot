@@ -63,6 +63,8 @@ layout(push_constant, std430) uniform Params {
 params;
 
 #define RT_REFL_FIREFLY 0x1000u // rough_skip bit 12 (reflections only): rt_refl_firefly
+#define RT_REFL_HASH_NOISE 0x2000u // rough_skip bit 13 (reflections only): rt_refl_hash_noise
+#define RT_REFL_FLAGS (RT_REFL_FIREFLY | RT_REFL_HASH_NOISE)
 
 ivec2 trace_jitter() {
 	if (params.trace_div <= 1u) {
@@ -364,6 +366,21 @@ void main() {
 	float alpha = max(nr.w * nr.w, 0.001);
 	float g = float(params.frame_index);
 	vec2 u = vec2(fract(ign(vec2(p) + 5.588238 * g)), fract(ign(vec2(p.yx) + 3.17 * g) + 0.61803398875 * g));
+#ifndef GATHER
+	if ((params.rough_skip & RT_REFL_HASH_NOISE) != 0u) {
+		// rt_refl_hash_noise: the two IGN dimensions are correlated (both diagonal gradients of the pixel position), so
+		// a 1-sample GGX lobe draws directions in diagonal bands: streaks on rough floors that the temporal clamp keeps.
+		// A PCG hash per pixel and frame gives independent dimensions.
+		uint hs = uint(p.x) * 1973u + uint(p.y) * 9277u + uint(params.frame_index) * 26699u;
+		hs = hs * 747796405u + 2891336453u;
+		uint h1 = ((hs >> ((hs >> 28u) + 4u)) ^ hs) * 277803737u;
+		h1 = (h1 >> 22u) ^ h1;
+		uint h2 = h1 * 747796405u + 2891336453u;
+		h2 = ((h2 >> ((h2 >> 28u) + 4u)) ^ h2) * 277803737u;
+		h2 = (h2 >> 22u) ^ h2;
+		u = vec2(float(h1 >> 8u), float(h2 >> 8u)) * (1.0 / 16777216.0);
+	}
+#endif
 	vec3 vt = vec3(dot(v, tx), dot(v, ty), dot(v, n));
 #ifdef GATHER
 	// Cosine-weighted direction: the mean of the samples' radiance is irradiance / pi.
@@ -642,7 +659,7 @@ void main() {
 #ifdef GATHER
 	if (sky || params.denoise_scale <= 0.0) {
 #else
-	if (sky || params.denoise_scale <= 0.0 || nr.w < 0.05 || float(params.step_size) > radius_px * 1.5 || ((params.rough_skip & ~RT_REFL_FIREFLY) != 0u && wgt <= 0.0)) {
+	if (sky || params.denoise_scale <= 0.0 || nr.w < 0.05 || float(params.step_size) > radius_px * 1.5 || ((params.rough_skip & ~RT_REFL_FLAGS) != 0u && wgt <= 0.0)) {
 #endif
 		imageStore(denoise_out, p, vec4(c.rgb, out_a));
 		return;
