@@ -1514,6 +1514,15 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	if (!p_gather && _p("rt_refl_hash_noise", 0.0f) > 0.5f) {
 		pc.rough_skip |= 0x2000u;
 	}
+	// rt_refl_emissive = 1: reflection hits add their emission at gain 1 even with ddgi_emissive = 0 (bit 14), so a scene
+	// can light its GI from emitters converted to area lights (addon emissive_area_lights) and still see them in mirrors.
+	if (!p_gather && _p("rt_refl_emissive", 0.0f) > 0.5f) {
+		pc.rough_skip |= 0x4000u;
+		// The trace reads the gain (emission x the camera's exposure, as ddgi_emissive = 1 gives with local.w) from
+		// last_step's bits; the denoise steps set last_step again.
+		const float g = p_in.exposure;
+		memcpy(&pc.last_step, &g, sizeof(float));
+	}
 	if (p_gather) {
 		// rt_gather_upsample = 1: the gather's temporal pass upsamples the half-resolution trace (or the world cache's
 		// screen pass) with tangent-plane distance weights (positions from the trace's stored depth), plus normal weights

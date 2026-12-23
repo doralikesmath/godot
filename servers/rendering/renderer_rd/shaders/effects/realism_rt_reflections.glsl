@@ -64,7 +64,8 @@ params;
 
 #define RT_REFL_FIREFLY 0x1000u // rough_skip bit 12 (reflections only): rt_refl_firefly
 #define RT_REFL_HASH_NOISE 0x2000u // rough_skip bit 13 (reflections only): rt_refl_hash_noise
-#define RT_REFL_FLAGS (RT_REFL_FIREFLY | RT_REFL_HASH_NOISE)
+#define RT_REFL_EMISSIVE 0x4000u // rough_skip bit 14 (reflections only): rt_refl_emissive (hits add their glow x 1)
+#define RT_REFL_FLAGS (RT_REFL_FIREFLY | RT_REFL_HASH_NOISE | RT_REFL_EMISSIVE)
 
 ivec2 trace_jitter() {
 	if (params.trace_div <= 1u) {
@@ -469,11 +470,15 @@ void main() {
 		} else {
 			light += sky_radiance(hn, frame.sky.z); // No volume: the sky's (blurred) light from above the hit.
 		}
+		// ddgi_emissive: the hit's own glow (the world cache's radiance already has it). rt_refl_emissive: reflections add it at
+		// gain 1 (x exposure, pad0's bits) whatever ddgi_emissive is, cached hits too when the cache has none, so emitters
+		// whose light reaches the GI as area lights (addon emissive_area_lights) still show in mirrors (ue-parity emis_area2)
+		const bool refl_emit = (params.rough_skip & RT_REFL_EMISSIVE) != 0u;
 		if (!cached) {
 			radiance = rec.albedo * light;
-			if (ddgi.extra.y > 0.0 && (rec.emission_rg | rec.emission_b) != 0u) { // ddgi_emissive: the hit's own glow
-				radiance += vec3(unpackHalf2x16(rec.emission_rg), unpackHalf2x16(rec.emission_b).x) * (ddgi.extra.y / max(ddgi.local.w, 1e-20));
-			}
+		}
+		if ((cached ? (refl_emit && ddgi.extra.y <= 0.0) : (refl_emit || ddgi.extra.y > 0.0)) && (rec.emission_rg | rec.emission_b) != 0u) {
+			radiance += vec3(unpackHalf2x16(rec.emission_rg), unpackHalf2x16(rec.emission_b).x) * (refl_emit ? uintBitsToFloat(params.pad0) : ddgi.extra.y / max(ddgi.local.w, 1e-20));
 		}
 	}
 	imageStore(out_radiance, tp, vec4(radiance, lin_depth));
