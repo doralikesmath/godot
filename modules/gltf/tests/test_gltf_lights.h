@@ -36,6 +36,8 @@
 #include "modules/gltf/extensions/gltf_light.h"
 #include "scene/3d/light_3d.h"
 
+// [SceneTree]: Light3D nodes need the rendering server, which the runner only starts for SceneTree cases.
+
 namespace TestGltfLights {
 
 // KHR_lights_punctual spot cone (t^2 with t linear in cos between outer and inner) and Godot's 1 - x^(1/att) carry
@@ -54,7 +56,7 @@ static Ref<GLTFLight> make_spot(float p_inner, float p_outer) {
 	return l;
 }
 
-TEST_CASE("[GLTF] Spot cone edge: import keeps the glTF cone's light") {
+TEST_CASE("[SceneTree][GLTF] Spot cone edge: import keeps the glTF cone's light") {
 	const float outer = Math::deg_to_rad(55.0f);
 	// Blender exports inner = outer * (1 - blend): blend 0.8 at 110 degrees.
 	Ref<GLTFLight> l = make_spot(outer * 0.2f, outer);
@@ -73,7 +75,7 @@ TEST_CASE("[GLTF] Spot cone edge: import keeps the glTF cone's light") {
 	memdelete(s);
 }
 
-TEST_CASE("[GLTF] Spot cone edge: export inverts import") {
+TEST_CASE("[SceneTree][GLTF] Spot cone edge: export inverts import") {
 	const float outer = Math::deg_to_rad(35.0f);
 	for (float ratio : { 0.1f, 0.4f, 0.8f }) {
 		SpotLight3D *s = Object::cast_to<SpotLight3D>(make_spot(outer * ratio, outer)->to_node());
