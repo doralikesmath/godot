@@ -1504,6 +1504,11 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	// (roughness above rt_refl_max_roughness: walls, ceilings) instead of filtering their empty history; the composite
 	// gives them weight 0 either way.
 	pc.rough_skip = (!p_gather && _p("rt_refl_rough_skip", 0.0f) > 0.5f) ? 1u : 0u;
+	// rt_refl_firefly = 1: the temporal pass averages the traced samples with 1 / (1 + luminance) weights (bit 12), so a
+	// rare hit on a small bright emitter doesn't sparkle on glossy metal; 0 (default) = plain weights.
+	if (!p_gather && _p("rt_refl_firefly", 0.0f) > 0.5f) {
+		pc.rough_skip |= 0x1000u;
+	}
 	if (p_gather) {
 		// rt_gather_upsample = 1: the gather's temporal pass upsamples the half-resolution trace (or the world cache's
 		// screen pass) with tangent-plane distance weights (positions from the trace's stored depth), plus normal weights

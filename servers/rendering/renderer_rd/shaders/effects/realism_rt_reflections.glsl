@@ -62,6 +62,8 @@ layout(push_constant, std430) uniform Params {
 }
 params;
 
+#define RT_REFL_FIREFLY 0x1000u // rough_skip bit 12 (reflections only): rt_refl_firefly
+
 ivec2 trace_jitter() {
 	if (params.trace_div <= 1u) {
 		return ivec2(0);
@@ -467,7 +469,7 @@ void main() {
 	}
 	vec4 nr = normal_roughness_at(p);
 #ifndef GATHER
-	if (params.rough_skip != 0u && blend_weight(nr.w) <= 0.0) {
+	if ((params.rough_skip & 1u) != 0u && blend_weight(nr.w) <= 0.0) {
 		imageStore(history_out, p, vec4(0.0)); // rt_refl_rough_skip: too rough to be traced or composited
 		return;
 	}
@@ -531,6 +533,15 @@ void main() {
 				}
 				float wb = (x == 0 ? 1.0 - w.x : w.x) * (y == 0 ? 1.0 - w.y : w.y);
 				float ww = (wb + 1e-3) * dw;
+#ifndef GATHER
+				if ((params.rough_skip & RT_REFL_FIREFLY) != 0u) {
+					// rt_refl_firefly: luminance-weighted (1 / (1 + Y)) average of the traced samples, as in Karis's
+					// TAA. A sample that hit a small bright emitter (an LED strip seen in a glossy metal) counts at
+					// most as much as a sample of luminance ~1 instead of spreading as a sparkle; a uniform patch
+					// (all samples alike) averages to its own value, so bright reflections keep their level.
+					ww /= 1.0 + dot(s.rgb, vec3(0.2126, 0.7152, 0.0722));
+				}
+#endif
 				cur += s.rgb * ww;
 				wsum += ww;
 			}
@@ -631,7 +642,7 @@ void main() {
 #ifdef GATHER
 	if (sky || params.denoise_scale <= 0.0) {
 #else
-	if (sky || params.denoise_scale <= 0.0 || nr.w < 0.05 || float(params.step_size) > radius_px * 1.5 || (params.rough_skip != 0u && wgt <= 0.0)) {
+	if (sky || params.denoise_scale <= 0.0 || nr.w < 0.05 || float(params.step_size) > radius_px * 1.5 || ((params.rough_skip & ~RT_REFL_FIREFLY) != 0u && wgt <= 0.0)) {
 #endif
 		imageStore(denoise_out, p, vec4(c.rgb, out_a));
 		return;
