@@ -923,7 +923,7 @@ void RealismGI::_update_records(RealismRT *p_rt) {
 		lm_hash = lmh;
 		records_pending = true;
 	}
-	const bool hm_on = _p("rt_ref_mode", 0.0f) > 0.5f; // reference paths read the full material at every hit
+	const bool hm_on = _p("rt_ref_mode", 0.0f) > 0.5f || _p("rt_spec_rt", 0.0f) > 0.5f; // reference paths (and rt_spec_rt) read the full material at every hit
 	if (hm_on != hm_on_built) {
 		records_pending = true;
 	}
@@ -1837,7 +1837,8 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	// M0 gx arm P (gx_mode 1): half resolution (gx_rays_level 0) or quarter (1), whatever rt_gather_trace_scale is.
 	const int gx = p_gather ? gx_mode() : 0;
 	// The reference estimator's dispatch (realism_rt_reflections.glsl REF_PT): rt_ref_mode's running mean at full
-	// resolution.
+	// resolution, or rt_spec_rt's per-frame specular samples at the trace resolution (p_out = the noisy texture, p_accum =
+	// the first ray lengths).
 	auto ref_dispatch = [&](RID p_out, RID p_accum, const ReflPushConstant &p_pc, const Size2i &p_threads) {
 		RID mask_sampler = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED);
 		RID nearest = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
@@ -2031,11 +2032,16 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	// probe instead (8 x 8 at 0, 4 x 4 at 1). One probe per 16 x 16 tile.
 	const uint32_t div = gx == 1 ? (_p("gx_rays_level", 0.0f) > 0.5f ? 4u : 2u) : (gx == 2 ? 2u : (scale <= 0.75f ? 2u : 1u));
 	const Size2i tsize((size.x + int(div) - 1) / int(div), (size.y + int(div) - 1) / int(div));
+	// rt_spec_rt 1 (default 0): the real-time specular signal traced by the reference estimator (design rev 3): a GGX VNDF
+	// ray at every roughness (blend weight 1 at all roughnesses), the hit shaded with its full material (textures,
+	// roughness, metal), the sun with a shadow ray, the local lights and the hit's emission, the DDGI volume for the light
+	// beyond the hit; then the reflections' own temporal and denoise passes. The gather keeps its own path.
+	const bool spec_rt = !p_gather && ref_pipeline.is_valid() && _p("rt_spec_rt", 0.0f) > 0.5f;
 	const int sp_r = _p("gx_rays_level", 0.0f) > 0.5f ? 4 : 8;
 	const Size2i sp_grid((size.x + 15) / 16, (size.y + 15) / 16);
 	const Size2i sp_atlas_size(sp_grid.x * sp_r, sp_grid.y * sp_r);
 	const bool sp_atlas_stale = gx == 2 && (!p_rb->has_texture(scope, SNAME("sp_atlas")) || p_rb->get_texture_format(scope, SNAME("sp_atlas")).width != uint32_t(sp_atlas_size.x) || p_rb->get_texture_format(scope, SNAME("sp_atlas")).height != uint32_t(sp_atlas_size.y));
-	if (sp_atlas_stale || !p_rb->has_texture(scope, SNAME("noisy")) || p_rb->get_texture_format(scope, SNAME("noisy")).width != uint32_t(tsize.x)) {
+	if (sp_atlas_stale || !p_rb->has_texture(scope, SNAME("noisy")) || p_rb->get_texture_format(scope, SNAME("noisy")).width != uint32_t(tsize.x) || (spec_rt && !p_rb->has_texture(scope, SNAME("hitd32")))) {
 		p_rb->clear_context(scope);
 		const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
 		RID n = p_rb->create_texture(scope, SNAME("noisy"), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, tsize, 1, 1, true);
@@ -2043,6 +2049,10 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		if (!p_gather) { // rt_refl_hit_radius: the trace's ray lengths
 			RID hd = p_rb->create_texture(scope, SNAME("hitd"), RD::DATA_FORMAT_R16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, tsize, 1, 1, true);
 			rd->texture_clear(hd, Color(0, 0, 0, 0), 0, 1, 0, 1);
+			if (spec_rt) { // the reference estimator's ray lengths (its rgba32f image slot)
+				RID hd32 = p_rb->create_texture(scope, SNAME("hitd32"), RD::DATA_FORMAT_R32G32B32A32_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, tsize, 1, 1, true);
+				rd->texture_clear(hd32, Color(0, 0, 0, 0), 0, 1, 0, 1);
+			}
 		}
 		if (gx == 2) {
 			RID a = p_rb->create_texture(scope, SNAME("sp_atlas"), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, sp_atlas_size, 1, 1, true);
@@ -2088,6 +2098,10 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		ubo.refl_ext[2] = CLAMP(_p("rt_refl_hit_radius", 0.0f), 0.0f, 8.0f);
 		const float tan_half = p_projection.columns[1][1] != 0.0f ? 1.0f / Math::abs(p_projection.columns[1][1]) : 1.0f;
 		ubo.refl_ext[3] = tan_half / MAX(0.5f * float(size.y), 1.0f);
+		if (spec_rt && _p("gx_hit_local", 1.0f) > 0.5f) {
+			ubo.gx_ext[0] = gx_local_count; // rt_spec_rt: shaded hits take the local lights (as the reference's do)
+			ubo.gx_ext[1] = gx_local_mode;
+		}
 	}
 	rd->buffer_update(frame_ubo, 0, sizeof(ReflFrameUBO), &ubo);
 
@@ -2099,6 +2113,9 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	pc.frame_index = uint32_t(pass_frame & 0xFFFF);
 	pc.trace_div = div;
 	pc.max_roughness = CLAMP(_p("rt_refl_max_roughness", 0.5f), 0.05f, 1.0f);
+	if (spec_rt) {
+		pc.max_roughness = 2.0f; // every roughness traced and composited (blend weight 1 up to roughness 1)
+	}
 	pc.temporal_alpha = CLAMP(_p("rt_refl_temporal_alpha", 0.12f), 0.01f, 1.0f);
 	pc.denoise_scale = CLAMP(_p("rt_refl_denoise_scale", 1.0f), 0.0f, 8.0f);
 	// rt_refl_rough_skip = 1: the temporal and denoise passes write zero for pixels too rough to be traced or composited
@@ -2267,10 +2284,25 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	} else if (p_gather) {
 		RENDER_TIMESTAMP("Realism RT Gather Trace");
 	} else {
-		RENDER_TIMESTAMP("Realism RT Reflections Trace");
+		RENDER_TIMESTAMP(spec_rt ? "Realism RT Specular Trace" : "Realism RT Reflections Trace");
 	}
-	RD::ComputeListID cl = gx == 2 ? RD::ComputeListID() : rd->compute_list_begin();
-	if (gx != 2) {
+	if (spec_rt) {
+		// One sample per trace texel: spp 1, one bounce, the DDGI volume beyond the hit (rt_ref_far's path), the redrawn VNDF
+		// form (prefiltered radiance; the scene shader applies the split-sum factor as for every reflection).
+		ReflPushConstant spc = pc;
+		spc.max_roughness = MAX(_p("rt_spec_ray_length", _p("rt_refl_max_distance", 100.0f)), 1.0f);
+		spc.step_size = int32_t(uint32_t(CLAMP(int(_p("rt_spec_spp", 1.0f)), 1, 4)) | (1u << 8) | (1u << 16) | (1u << 24) | (1u << 27) | (_p("rt_spec_far", 1.0f) > 0.5f ? (1u << 30) : 0u) |
+				(_p("rt_ref_cycles_side", 0.0f) > 0.5f ? (1u << 29) : 0u));
+		spc.rough_skip = 0x40000u; // GX_ON with hits H0: shaded hits with the local lights
+		spc.rough_skip |= _p("rt_ref_ng_strict", 1.0f) > 0.5f ? 0u : 0x2000000u;
+		spc.rough_skip |= _p("rt_ref_layered", 1.0f) > 0.5f ? 0u : 0x4000000u;
+		spc.rough_skip |= _p("rt_ref_emission_texel", 1.0f) > 0.5f ? 0u : 0x8000000u;
+		const float g = p_in.exposure;
+		memcpy(&spc.last_step, &g, sizeof(float));
+		ref_dispatch(noisy, p_rb->get_texture(scope, SNAME("hitd32")), spc, tsize);
+	}
+	RD::ComputeListID cl = (gx == 2 || spec_rt) ? RD::ComputeListID() : rd->compute_list_begin();
+	if (gx != 2 && !spec_rt) {
 		const int trace_mode = wc_screen ? 2 * int(REFL_MAX) : mode_base + REFL_TRACE;
 		RID sh = refl_shader.version_get_shader(refl_version, trace_mode);
 		RD::Uniform u_tlas(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, tlas);
@@ -2367,7 +2399,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 			if (p_gather) {
 				rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_in, u_out), 1);
 			} else {
-				RD::Uniform u_hd(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ nearest, p_rb->get_texture(scope, SNAME("hitd")) }));
+				RD::Uniform u_hd(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ nearest, p_rb->get_texture(scope, spec_rt ? SNAME("hitd32") : SNAME("hitd")) }));
 				rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_in, u_out, u_hd), 1);
 			}
 			rd->compute_list_set_push_constant(cl, &pc, sizeof(ReflPushConstant));

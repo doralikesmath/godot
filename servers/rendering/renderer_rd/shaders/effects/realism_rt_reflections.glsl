@@ -571,8 +571,18 @@ vec3 ref_ggx(vec3 n, vec3 v, vec3 l, float alpha, vec3 f0) {
 }
 
 void ref_main() {
-	const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-	if (any(greaterThanEqual(p, params.size))) {
+	// rt_spec_rt (step_size bit 27): the real-time specular signal from this same estimator (one sample per traced pixel
+	// and frame at the reflection trace's resolution, no running mean): out_radiance = radiance + linear depth at the
+	// trace texel, ref_accum.r = the first ray's length, for the reflections' own temporal and denoise passes.
+	const bool rt = ((uint(params.step_size) >> 27u) & 1u) != 0u;
+	const ivec2 tp = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 p = tp;
+	if (rt) {
+		if (any(greaterThanEqual(tp, params.trace_size))) {
+			return;
+		}
+		p = min(tp * int(params.trace_div) + trace_jitter(), params.size - 1);
+	} else if (any(greaterThanEqual(p, params.size))) {
 		return;
 	}
 	vec2 uv = (vec2(p) + 0.5) / vec2(params.size);
@@ -581,10 +591,10 @@ void ref_main() {
 		// Sky this frame. The running mean keeps its samples (alpha = this pixel's own count): with TAA / MetalFX jitter a
 		// silhouette pixel is sky on some frames, and restarting it there left dotted black outlines along frames and
 		// chairs against windows and strips at the image border (rt_ref_pixel_count 0: the earlier restart).
-		if (params.frame_index == 0u || (params.rough_skip & 0x10000000u) != 0u) {
-			imageStore(ref_accum, p, vec4(0.0));
+		if (rt || params.frame_index == 0u || (params.rough_skip & 0x10000000u) != 0u) {
+			imageStore(ref_accum, tp, vec4(0.0));
 		}
-		imageStore(out_radiance, p, vec4(0.0));
+		imageStore(out_radiance, tp, rt ? vec4(0.0, 0.0, 0.0, -1.0) : vec4(0.0));
 		return;
 	}
 	vec3 view_pos = view_from_depth(uv, depth);
@@ -677,6 +687,7 @@ void ref_main() {
 	const float tmax = params.max_roughness;
 	const float gain = uintBitsToFloat(params.pad0); // emission x the camera's exposure
 	vec3 sum = vec3(0.0);
+	float first_t = 0.0; // rt_spec_rt: the first rays' mean length (a miss counts as tmax)
 	for (uint s = 0u; s < spp; s++) {
 		uint seed = ref_hash(uint(p.x) * 1973u + uint(p.y) * 9277u + (params.frame_index * 4u + s) * 26699u + (spec ? 0x51ed27u : 0u));
 		vec3 dir;
@@ -758,9 +769,11 @@ void ref_main() {
 			TRACE_QUERY(rq);
 			if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
 				L += T * ref_sky(dir);
+				first_t += b == 0u ? tmax : 0.0;
 				break;
 			}
 			float t = rayQueryGetIntersectionTEXT(rq, true);
+			first_t += b == 0u ? t : 0.0;
 			uint inst = uint(rayQueryGetIntersectionInstanceIdEXT(rq, true));
 			uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
 			vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
@@ -884,6 +897,11 @@ void ref_main() {
 	vec3 smp = sum / float(spp);
 	if (any(isnan(smp)) || any(isinf(smp))) {
 		smp = vec3(0.0);
+	}
+	if (rt) {
+		imageStore(out_radiance, tp, vec4(smp, lin_depth));
+		imageStore(ref_accum, tp, vec4(first_t / float(spp), 0.0, 0.0, 0.0));
+		return;
 	}
 	const uint dbg = (uint(params.step_size) >> 25u) & 3u; // rt_ref_debug: 1 = constant 0.5, 2 = 0 / 1 on alternate frames (the mean must read 0.5)
 	if (dbg == 1u) {
