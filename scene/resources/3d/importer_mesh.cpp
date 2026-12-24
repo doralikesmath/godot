@@ -1221,7 +1221,7 @@ void ImporterMesh::generate_lods(float p_normal_merge_angle, Array p_bone_transf
 					// take the triangles from other parts; if that goes on, keep all borders in place.
 					if (lost > total_area * 0.001) {
 						step_repeats++;
-						if (step_repeats > 4) {
+						if (step_repeats > 32) {
 							move_borders = false;
 						}
 						allow_prune = true;
