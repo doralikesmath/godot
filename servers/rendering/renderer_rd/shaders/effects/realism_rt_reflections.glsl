@@ -578,6 +578,24 @@ void ref_main() {
 	vec4 nr = normal_roughness_at(p);
 	vec3 n = normalize(mat3(frame.cam_to_world) * nr.xyz);
 	vec3 v = normalize(frame.cam_to_world[3].xyz - world_pos);
+	// The surface's geometric normal from the depth buffer (the neighbours on the nearer side in x and y): ray origins
+	// are offset along it and first directions kept above its plane (the shading normal can be normal-mapped).
+	vec3 ng = n;
+	{
+		ivec2 sz = params.size - 1;
+		vec3 c0 = view_pos;
+		vec3 px0 = view_from_depth((vec2(clamp(p + ivec2(1, 0), ivec2(0), sz)) + 0.5) / vec2(params.size), texelFetch(source_depth, clamp(p + ivec2(1, 0), ivec2(0), sz), 0).r);
+		vec3 px1 = view_from_depth((vec2(clamp(p - ivec2(1, 0), ivec2(0), sz)) + 0.5) / vec2(params.size), texelFetch(source_depth, clamp(p - ivec2(1, 0), ivec2(0), sz), 0).r);
+		vec3 py0 = view_from_depth((vec2(clamp(p + ivec2(0, 1), ivec2(0), sz)) + 0.5) / vec2(params.size), texelFetch(source_depth, clamp(p + ivec2(0, 1), ivec2(0), sz), 0).r);
+		vec3 py1 = view_from_depth((vec2(clamp(p - ivec2(0, 1), ivec2(0), sz)) + 0.5) / vec2(params.size), texelFetch(source_depth, clamp(p - ivec2(0, 1), ivec2(0), sz), 0).r);
+		vec3 dx = abs(px0.z - c0.z) < abs(px1.z - c0.z) ? px0 - c0 : c0 - px1;
+		vec3 dy = abs(py0.z - c0.z) < abs(py1.z - c0.z) ? py0 - c0 : c0 - py1;
+		vec3 gv = cross(dy, dx);
+		if (dot(gv, gv) > 1e-20) {
+			gv = normalize(mat3(frame.cam_to_world) * gv);
+			ng = dot(gv, v) < 0.0 ? -gv : gv;
+		}
+	}
 	const uint spp = clamp(uint(params.step_size) & 0xFFu, 1u, 4u);
 	const uint bounces = clamp((uint(params.step_size) >> 8u) & 0xFFu, 1u, 16u);
 	const uint max_b = clamp((uint(params.step_size) >> 16u) & 0xFFu, bounces, 16u);
@@ -594,19 +612,29 @@ void ref_main() {
 			vec3 ty = cross(n, tx);
 			vec3 vt = vec3(dot(v, tx), dot(v, ty), dot(v, n));
 			float alpha = max(nr.w * nr.w, 0.001);
-			vec2 u = vec2(ref_rand(seed), ref_rand(seed));
-			vec3 h = sample_ggx_vndf(vt, alpha, u);
-			h = normalize(tx * h.x + ty * h.y + n * h.z);
-			dir = reflect(-v, h);
-			if (dot(dir, n) <= 0.0) {
-				dir = reflect(-v, n);
+			// VNDF samples that leave below the surface are redrawn (at most 8 draws): the prefiltered radiance the
+			// split-sum BRDF multiplies is the mean over the lobe's directions above the horizon. (Replacing them by the
+			// mirror direction put sharp mirror images on rough floors seen at grazing angles.)
+			dir = reflect(-v, n);
+			for (uint k = 0u; k < 8u; k++) {
+				vec2 u = vec2(ref_rand(seed), ref_rand(seed));
+				vec3 h = sample_ggx_vndf(vt, alpha, u);
+				h = normalize(tx * h.x + ty * h.y + n * h.z);
+				vec3 d = reflect(-v, h);
+				if (dot(d, n) > 0.0 && dot(d, ng) > 0.0) {
+					dir = d;
+					break;
+				}
 			}
 			spread = max(alpha, 0.002);
 		} else {
 			dir = ref_cosine(n, seed);
+			if (dot(dir, ng) <= 0.0) {
+				dir = dir - 2.0 * dot(dir, ng) * ng; // mirrored above the geometric plane
+			}
 			spread = 0.5;
 		}
-		vec3 origin = world_pos + n * (frame.misc.y * (1.0 + 0.02 * lin_depth));
+		vec3 origin = world_pos + ng * (frame.misc.y * (1.0 + 0.02 * lin_depth));
 		vec3 T = vec3(1.0);
 		vec3 L = vec3(0.0);
 		float width = lin_depth * 0.002; // the camera pixel's footprint at the first surface
@@ -688,14 +716,14 @@ void ref_main() {
 				nd = reflect(dir, h);
 				float ndl = dot(ns, nd);
 				if (ndl <= 0.0 || dot(gn, nd) <= 0.0) {
-					break;
+					break; // below the surface: the masking term (G2 / G1 = 0), the path ends
 				}
 				T *= ref_fresnel(f0, dot(vv, h)) * ref_g1(ndl, alpha * alpha) / ps;
 				spread = max(spread, alpha);
 			} else {
 				nd = ref_cosine(ns, seed);
 				if (dot(gn, nd) <= 0.0) {
-					break;
+					nd = nd - 2.0 * dot(nd, gn) * gn; // a shading-normal sample below the geometric plane, mirrored above it
 				}
 				T *= cd / (1.0 - ps);
 				spread = 0.5;
