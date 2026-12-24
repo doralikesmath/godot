@@ -96,6 +96,8 @@ public:
 		uint32_t triangles = 0;
 		uint32_t geometries = 0;
 		uint32_t readbacks = 0; // Surfaces read back this frame (triangle normals).
+		uint32_t hm_textures_over = 0; // rt_ref_mode: textures past MAX_HIT_TEXTURES (their factor alone)
+		uint32_t hm_records = 0; // rt_ref_mode: records with a hit material
 		uint32_t lightmapped = 0; // ddgi_lightmap_hits: TLAS instances whose hits read their lightmap
 		uint32_t pending = 0; // TLAS instances still waiting for their normals.
 		uint32_t materials = 0;
@@ -150,6 +152,29 @@ private:
 		float uv_scale[4] = { 0, 0, 1, 1 }; // xy: offset, zw: scale of UV2 into the atlas (as the scene shader)
 	};
 	static constexpr uint32_t MAX_LIGHTMAP_TEXTURES = 8;
+	// rt_ref_mode hit materials: one per TLAS instance (std430, 96 bytes; mirrors HMRecord in realism_rt_reflections.glsl
+	// REF_PT): the surface's base colour, roughness and metallic as the scene shader reads them (StandardMaterial3D /
+	// ORMMaterial3D parameters and textures), so reference paths shade every hit with the full material.
+	struct HMRecord {
+		uint32_t tri_offset = 0xFFFFFFFF; // first triangle in hm_tris (HM_TRI_UINTS each); 0xFFFFFFFF = none (the GI record's albedo)
+		uint32_t albedo_tex = 0xFFFFFFFF; // hm texture slots (sRGB view for the albedo); 0xFFFFFFFF = none
+		uint32_t rough_tex = 0xFFFFFFFF;
+		uint32_t metal_tex = 0xFFFFFFFF;
+		float albedo[4] = { 1, 1, 1, 1 }; // linear base colour factor
+		float uv[4] = { 1, 1, 0, 0 }; // uv1_scale xy, uv1_offset xy
+		float rough_ch[4] = { 1, 0, 0, 0 }; // the texture channel dot vectors (ORM: g / b)
+		float metal_ch[4] = { 1, 0, 0, 0 };
+		float roughness = 1.0f;
+		float metallic = 0.0f;
+		float specular = 0.5f;
+		uint32_t flags = 0; // 1: roughness from the texture's channel x factor, 2: metallic likewise
+	};
+	static constexpr uint32_t MAX_HIT_TEXTURES = 256;
+	static constexpr uint32_t HM_TRI_UINTS = 10; // 3 UVs (6 floats), 3 object-space vertex normals (oct snorm16x2), UV density (texels per metre at 1x1)
+	struct HMGeometry {
+		uint32_t offset = 0xFFFFFFFF;
+		bool valid = false;
+	};
 	struct LMGeometry {
 		uint32_t offset = 0xFFFFFFFF; // first triangle in lm_tris (3 uints each: the vertices' UV2, unorm16x2)
 		bool valid = false;
@@ -202,6 +227,22 @@ private:
 	bool lm_tris_dirty = false;
 	uint64_t lm_hash = 0; // the instances' lightmaps (and the switch) at the last records build
 	bool _build_lm_geometry(const RealismRT::TLASSource &p_src, const RendererSceneRender::RealismRTInstance &p_inst, LMGeometry &r_geometry);
+	// rt_ref_mode hit materials (HMRecord): per-record material, per-triangle UVs / normals of the geometries, textures.
+	LocalVector<HMRecord> hm_records;
+	LocalVector<uint32_t> hm_tris;
+	HashMap<uint64_t, HMGeometry> hm_geometry;
+	LocalVector<RID> hm_textures; // RenderingServer texture RIDs in slot order
+	LocalVector<bool> hm_textures_srgb;
+	RID hm_records_buffer;
+	uint32_t hm_records_capacity = 0;
+	RID hm_tris_buffer;
+	uint32_t hm_tris_capacity = 0;
+	bool hm_tris_dirty = false;
+	bool hm_on_built = false; // the records were built with hit materials (rt_ref_mode)
+	uint64_t hm_serial = 0; // bumped on every records build with hit materials (the reference restarts its mean)
+	bool _build_hm_geometry(const RealismRT::TLASSource &p_src, const RendererSceneRender::RealismRTInstance &p_inst, HMGeometry &r_geometry);
+	uint32_t _hm_texture_slot(RID p_texture, bool p_srgb);
+	void _hm_material(RID p_material, HMRecord &r_rec);
 	RID normals_buffer;
 	uint32_t normals_capacity = 0;
 	RID irradiance_atlas;
@@ -326,6 +367,7 @@ private:
 		uint64_t serial = ~0ull;
 		uint64_t tlas_hash = 0;
 		uint32_t count = 0;
+		uint64_t hm_serial = 0;
 	};
 	HashMap<uint64_t, RefState> ref_states;
 	uint32_t ref_resets[4] = { 0, 0, 0, 0 };

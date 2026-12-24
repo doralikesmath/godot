@@ -287,6 +287,32 @@ void gx_count(uint p_slot, uint p_n) {
 #ifdef REF_PT
 // rt_ref_mode: the reference path tracer's running mean (32-bit float, full internal resolution).
 layout(rgba32f, set = 1, binding = 19) uniform restrict image2D ref_accum;
+// Hit materials (realism_gi.h HMRecord / hm_tris): base colour, roughness, metallic and smooth normals at every hit.
+struct HMRecord {
+	uint tri_offset; // 0xFFFFFFFF: no material (the GI record's mean albedo, rough, dielectric); 0xFFFFFFFE: factors only
+	uint albedo_tex;
+	uint rough_tex;
+	uint metal_tex;
+	vec4 albedo;
+	vec4 uv; // scale xy, offset zw
+	vec4 rough_ch;
+	vec4 metal_ch;
+	float roughness;
+	float metallic;
+	float specular;
+	uint flags;
+};
+layout(set = 1, binding = 20, std430) restrict readonly buffer HMRecords {
+	HMRecord data[];
+}
+hm_records;
+layout(set = 1, binding = 21, std430) restrict readonly buffer HMTris {
+	uint data[];
+}
+hm_tris;
+#define MAX_HIT_TEXTURES 256
+#define HM_TRI_UINTS 10u
+layout(set = 1, binding = 22) uniform texture2D hm_textures[MAX_HIT_TEXTURES];
 #endif
 #if defined(SP_TRACE) || defined(SP_INTEGRATE) || defined(SP_RESOLVE)
 #define SP_ANY
@@ -453,6 +479,87 @@ vec3 ref_sky(vec3 p_dir) {
 	return sky_radiance(p_dir, 0.0);
 }
 
+struct RefMat {
+	vec3 base;
+	float rough;
+	float metal;
+	float specular;
+	vec3 n; // shading normal (world, not yet flipped to the ray's side)
+};
+
+vec4 ref_tex(uint p_slot, vec2 p_uv, float p_width, float p_dens) {
+	// The texture's mip from the ray cone's footprint (p_width, m) times the UV density (UV units per metre).
+	vec2 sz = vec2(textureSize(sampler2D(hm_textures[nonuniformEXT(p_slot)], mask_sampler), 0));
+	float lod = log2(max(p_width * p_dens * max(sz.x, sz.y), 1.0));
+	return textureLod(sampler2D(hm_textures[nonuniformEXT(p_slot)], mask_sampler), p_uv, lod);
+}
+
+RefMat ref_material(uint inst, uint prim, vec2 bary, float p_width, GIRecord rec, vec3 p_geo_n) {
+	RefMat m;
+	m.base = rec.albedo;
+	m.rough = 1.0;
+	m.metal = 0.0;
+	m.specular = 0.5;
+	m.n = p_geo_n;
+	HMRecord h = hm_records.data[inst];
+	if (h.tri_offset == 0xFFFFFFFFu) {
+		return m;
+	}
+	m.base = h.albedo.rgb;
+	m.rough = h.roughness;
+	m.metal = h.metallic;
+	m.specular = h.specular;
+	if (h.tri_offset == 0xFFFFFFFEu) {
+		return m;
+	}
+	uint base = (h.tri_offset + prim) * HM_TRI_UINTS;
+	vec3 w = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
+	vec2 uv = vec2(uintBitsToFloat(hm_tris.data[base + 0u]), uintBitsToFloat(hm_tris.data[base + 1u])) * w.x +
+			vec2(uintBitsToFloat(hm_tris.data[base + 2u]), uintBitsToFloat(hm_tris.data[base + 3u])) * w.y +
+			vec2(uintBitsToFloat(hm_tris.data[base + 4u]), uintBitsToFloat(hm_tris.data[base + 5u])) * w.z;
+	vec3 no = oct_to_vec3(unpackSnorm2x16(hm_tris.data[base + 6u])) * w.x + oct_to_vec3(unpackSnorm2x16(hm_tris.data[base + 7u])) * w.y +
+			oct_to_vec3(unpackSnorm2x16(hm_tris.data[base + 8u])) * w.z;
+	vec3 nw = vec3(dot(rec.nx, no), dot(rec.ny, no), dot(rec.nz, no));
+	if (dot(nw, nw) > 1e-12) {
+		m.n = normalize(nw);
+	}
+	float dens = uintBitsToFloat(hm_tris.data[base + 9u]) * length(rec.nx);
+	uv = uv * h.uv.xy + h.uv.zw;
+	if (h.albedo_tex != 0xFFFFFFFFu) {
+		m.base *= ref_tex(h.albedo_tex, uv, p_width, dens).rgb;
+	}
+	if (h.rough_tex != 0xFFFFFFFFu) {
+		m.rough *= dot(ref_tex(h.rough_tex, uv, p_width, dens), h.rough_ch);
+	}
+	if (h.metal_tex != 0xFFFFFFFFu) {
+		m.metal *= dot(ref_tex(h.metal_tex, uv, p_width, dens), h.metal_ch);
+	}
+	m.base = clamp(m.base, vec3(0.0), vec3(1.0));
+	m.rough = clamp(m.rough, 0.0, 1.0);
+	m.metal = clamp(m.metal, 0.0, 1.0);
+	return m;
+}
+
+vec3 ref_fresnel(vec3 f0, float c) {
+	float k = pow(1.0 - clamp(c, 0.0, 1.0), 5.0);
+	return f0 + (vec3(1.0) - f0) * k;
+}
+
+float ref_g1(float ndx, float a2) {
+	return 2.0 * ndx / (ndx + sqrt(a2 + (1.0 - a2) * ndx * ndx));
+}
+
+// GGX specular BRDF x cos (Smith height-correlated approximation by the separable form), for a light direction l.
+vec3 ref_ggx(vec3 n, vec3 v, vec3 l, float alpha, vec3 f0) {
+	vec3 h = normalize(v + l);
+	float ndl = max(dot(n, l), 0.0), ndv = max(dot(n, v), 1e-4), ndh = max(dot(n, h), 0.0);
+	float a2 = alpha * alpha;
+	float d = ndh * ndh * (a2 - 1.0) + 1.0;
+	float D = a2 / (M_PI * d * d);
+	float G = ref_g1(ndl, a2) * ref_g1(ndv, a2);
+	return ref_fresnel(f0, dot(v, h)) * (D * G / (4.0 * ndv)); // x ndl / ndl: the 1 / (4 ndl ndv) and the cosine cancel
+}
+
 void ref_main() {
 	const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 	if (any(greaterThanEqual(p, params.size))) {
@@ -476,10 +583,12 @@ void ref_main() {
 	const uint max_b = clamp((uint(params.step_size) >> 16u) & 0xFFu, bounces, 16u);
 	const bool spec = ((uint(params.step_size) >> 24u) & 1u) != 0u;
 	const float tmax = params.max_roughness;
+	const float gain = uintBitsToFloat(params.pad0); // emission x the camera's exposure
 	vec3 sum = vec3(0.0);
 	for (uint s = 0u; s < spp; s++) {
 		uint seed = ref_hash(uint(p.x) * 1973u + uint(p.y) * 9277u + (params.frame_index * 4u + s) * 26699u + (spec ? 0x51ed27u : 0u));
 		vec3 dir;
+		float spread; // the ray cone's spread (radians) for the texture LOD
 		if (spec) {
 			vec3 tx = normalize(abs(n.y) < 0.99 ? cross(n, vec3(0.0, 1.0, 0.0)) : cross(n, vec3(1.0, 0.0, 0.0)));
 			vec3 ty = cross(n, tx);
@@ -492,12 +601,15 @@ void ref_main() {
 			if (dot(dir, n) <= 0.0) {
 				dir = reflect(-v, n);
 			}
+			spread = max(alpha, 0.002);
 		} else {
 			dir = ref_cosine(n, seed);
+			spread = 0.5;
 		}
 		vec3 origin = world_pos + n * (frame.misc.y * (1.0 + 0.02 * lin_depth));
 		vec3 T = vec3(1.0);
 		vec3 L = vec3(0.0);
+		float width = lin_depth * 0.002; // the camera pixel's footprint at the first surface
 		for (uint b = 0u; b < max_b; b++) {
 			rayQueryEXT rq;
 			rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0x05, origin, 0.0005, dir, tmax); // solid + emissive
@@ -509,28 +621,94 @@ void ref_main() {
 			float t = rayQueryGetIntersectionTEXT(rq, true);
 			uint inst = uint(rayQueryGetIntersectionInstanceIdEXT(rq, true));
 			uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
-			bool cached;
-			uint shadow_rays;
-			L += T * realism_shade_hit(origin, dir, t, inst, prim, ivec2(int(ref_hash(seed) & 0xFFFFu), int(b * 977u + s)), 1.0, cached, shadow_rays);
+			vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
 			GIRecord rec = gi_records.data[inst];
-			vec3 hn = -dir;
+			vec3 hit = origin + dir * t;
+			vec3 vv = -dir;
+			vec3 gn = vv;
 			if (rec.tri_offset != NO_NORMALS) {
 				vec3 no = oct_to_vec3(unpackSnorm2x16(tri_normals.data[rec.tri_offset + prim]));
-				hn = normalize(vec3(dot(rec.nx, no), dot(rec.ny, no), dot(rec.nz, no)));
+				gn = normalize(vec3(dot(rec.nx, no), dot(rec.ny, no), dot(rec.nz, no)));
 			}
-			if (dot(hn, dir) > 0.0) {
-				hn = -hn;
+			width += spread * t;
+			RefMat m = ref_material(inst, prim, bary, width, rec, gn);
+			vec3 ns = m.n;
+			if (dot(gn, vv) < 0.0) { // the side the ray arrives on (one-sided meshes are seen from both sides, as in Cycles)
+				gn = -gn;
+				ns = -ns;
 			}
-			T *= rec.albedo;
+			if (dot(ns, vv) <= 0.0) {
+				ns = gn;
+			}
+			const vec3 cd = m.base * (1.0 - m.metal);
+			const vec3 f0 = mix(vec3(0.16 * m.specular * m.specular), m.base, m.metal);
+			const float alpha = max(m.rough * m.rough, 0.002);
+			// The hit's own emission (emitters are found by the path's rays; no light sampling for them yet).
+			if ((rec.emission_rg | rec.emission_b) != 0u) {
+				L += T * vec3(unpackHalf2x16(rec.emission_rg), unpackHalf2x16(rec.emission_b).x) * gain;
+			}
+			// Next-event estimation: directional lights with a shadow ray, full BRDF (diffuse + GGX).
+			vec3 lo = hit + gn * 0.01;
+			for (uint i = 0u; i < min(uint(frame.misc.x), uint(MAX_DIRECTIONAL_LIGHTS)); i++) {
+				vec3 Ld = normalize(mat3(frame.cam_to_world) * directional_lights.data[i].direction);
+				float ndl = dot(ns, Ld);
+				if (ndl <= 0.0 || dot(gn, Ld) <= 0.0) {
+					continue;
+				}
+				float vis = 1.0;
+				if (directional_lights.data[i].shadow_opacity > 0.001) {
+					rayQueryEXT sq;
+					rayQueryInitializeEXT(sq, tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0x01, lo, 0.0005, Ld, 2000.0);
+					TRACE_QUERY(sq);
+					vis = rayQueryGetIntersectionTypeEXT(sq, true) != gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 - directional_lights.data[i].shadow_opacity : 1.0;
+				}
+				vec3 f = cd * (ndl / M_PI) + ref_ggx(ns, vv, Ld, alpha, f0) * ndl;
+				L += T * directional_lights.data[i].color * directional_lights.data[i].energy * f * vis;
+			}
+			// Local lights (the engine's list with its shadow rays): diffuse lobe.
+			if (frame.gx_ext.x > 0u) {
+				gx_local_shadow_rays = 0u;
+				L += T * cd * local_lights_radiance(hit, ns, ref_hash(seed ^ 0x68bc21ebu), false);
+			}
+			// Continue: GGX (VNDF) with probability ~ the Fresnel share, else cosine-weighted diffuse.
+			vec3 fv = ref_fresnel(f0, dot(ns, vv));
+			float ls = dot(fv, vec3(0.2126, 0.7152, 0.0722));
+			float ld = dot(cd, vec3(0.2126, 0.7152, 0.0722));
+			float ps = clamp(ls / max(ls + ld, 1e-4), 0.05, 0.95);
+			if (ld <= 1e-4) {
+				ps = 1.0;
+			}
+			vec3 nd;
+			if (ref_rand(seed) < ps) {
+				vec3 tx = normalize(abs(ns.y) < 0.99 ? cross(ns, vec3(0.0, 1.0, 0.0)) : cross(ns, vec3(1.0, 0.0, 0.0)));
+				vec3 ty = cross(ns, tx);
+				vec3 vt = vec3(dot(vv, tx), dot(vv, ty), dot(vv, ns));
+				vec3 h = sample_ggx_vndf(vt, alpha, vec2(ref_rand(seed), ref_rand(seed)));
+				h = normalize(tx * h.x + ty * h.y + ns * h.z);
+				nd = reflect(dir, h);
+				float ndl = dot(ns, nd);
+				if (ndl <= 0.0 || dot(gn, nd) <= 0.0) {
+					break;
+				}
+				T *= ref_fresnel(f0, dot(vv, h)) * ref_g1(ndl, alpha * alpha) / ps;
+				spread = max(spread, alpha);
+			} else {
+				nd = ref_cosine(ns, seed);
+				if (dot(gn, nd) <= 0.0) {
+					break;
+				}
+				T *= cd / (1.0 - ps);
+				spread = 0.5;
+			}
 			if (b + 1u >= bounces) {
-				float q = clamp(max(T.r, max(T.g, T.b)), 0.05, 1.0);
+				float q = clamp(max(T.r, max(T.g, T.b)), 0.05, 0.95);
 				if (ref_rand(seed) > q) {
 					break;
 				}
 				T /= q;
 			}
-			origin = origin + dir * t + hn * 0.01;
-			dir = ref_cosine(hn, seed);
+			origin = lo;
+			dir = nd;
 		}
 		sum += L;
 	}

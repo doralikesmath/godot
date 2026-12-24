@@ -103,6 +103,17 @@ bool RealismGI::is_supported() {
 		memset(lt.ptrw(), 0, lt.size());
 		lm_tris_buffer = rd->storage_buffer_create(lt.size(), lt);
 		lm_tris_capacity = 4;
+		HMRecord hnone; // rt_ref_mode hit-material stand-ins
+		Vector<uint8_t> hr;
+		hr.resize(sizeof(HMRecord));
+		memcpy(hr.ptrw(), &hnone, sizeof(HMRecord));
+		hm_records_buffer = rd->storage_buffer_create(hr.size(), hr);
+		hm_records_capacity = 1;
+		Vector<uint8_t> ht;
+		ht.resize(HM_TRI_UINTS * 4);
+		memset(ht.ptrw(), 0, ht.size());
+		hm_tris_buffer = rd->storage_buffer_create(ht.size(), ht);
+		hm_tris_capacity = HM_TRI_UINTS;
 	}
 	_wc_buffers(8, 1, 1); // World cache stand-ins (one bucket) until wc_enable.
 	print_line("Realism GI: DDGI probe volume ready (ray query).");
@@ -112,7 +123,7 @@ bool RealismGI::is_supported() {
 RealismGI::~RealismGI() {
 	RD *rd = RD::get_singleton();
 	_free_volume();
-	for (RID b : { params_ubo, records_buffer, normals_buffer, local_lights_buffer, wc_keys, wc_cells, wc_list, wc_count, lm_records_buffer, lm_tris_buffer }) {
+	for (RID b : { params_ubo, records_buffer, normals_buffer, local_lights_buffer, wc_keys, wc_cells, wc_list, wc_count, lm_records_buffer, lm_tris_buffer, hm_records_buffer, hm_tris_buffer }) {
 		if (b.is_valid()) {
 			rd->free_rid(b);
 		}
@@ -671,6 +682,172 @@ bool RealismGI::_build_lm_geometry(const RealismRT::TLASSource &p_src, const Ren
 	return true;
 }
 
+bool RealismGI::_build_hm_geometry(const RealismRT::TLASSource &p_src, const RendererSceneRender::RealismRTInstance &p_inst, HMGeometry &r_geometry) {
+	// rt_ref_mode: per triangle (in the BLAS's index order, so primitive ids match) its vertices' UV1, their object-space
+	// normals and the UV density sqrt(uv area / object area) for the texture LOD.
+	r_geometry = HMGeometry();
+	LocalVector<Vector3> pos;
+	LocalVector<uint32_t> idx;
+	if (!p_inst.mesh.is_valid() || !RealismRT::read_surface_geometry(p_src.surface_ptr, pos, idx, p_src.lod)) {
+		return false;
+	}
+	const MeshStorage *cms = MeshStorage::get_singleton();
+	RenderingServerTypes::SurfaceData sd = cms->mesh_get_surface(p_inst.mesh, int(p_src.surface));
+	Array arrays = RenderingServer::get_singleton()->mesh_create_arrays_from_surface_data(sd);
+	if (arrays.size() != RSE::ARRAY_MAX || arrays[RSE::ARRAY_TEX_UV].get_type() != Variant::PACKED_VECTOR2_ARRAY) {
+		return false;
+	}
+	PackedVector2Array uv = arrays[RSE::ARRAY_TEX_UV];
+	PackedVector3Array vn;
+	if (arrays[RSE::ARRAY_NORMAL].get_type() == Variant::PACKED_VECTOR3_ARRAY) {
+		vn = arrays[RSE::ARRAY_NORMAL];
+	}
+	if (uint32_t(uv.size()) != pos.size() || pos.size() == 0) {
+		return false;
+	}
+	const bool has_n = uint32_t(vn.size()) == pos.size();
+	auto oct = [](Vector3 n) -> uint32_t {
+		n = n.length_squared() > 1e-12f ? n.normalized() : Vector3(0, 0, 1);
+		const float l1 = Math::abs(n.x) + Math::abs(n.y) + Math::abs(n.z);
+		Vector2 o(n.x / l1, n.y / l1);
+		if (n.z < 0.0f) {
+			o = Vector2((1.0f - Math::abs(o.y)) * (o.x >= 0.0f ? 1.0f : -1.0f), (1.0f - Math::abs(o.x)) * (o.y >= 0.0f ? 1.0f : -1.0f));
+		}
+		const int32_t x = int32_t(Math::round(CLAMP(o.x, -1.0f, 1.0f) * 32767.0f));
+		const int32_t y = int32_t(Math::round(CLAMP(o.y, -1.0f, 1.0f) * 32767.0f));
+		return (uint32_t(x) & 0xFFFFu) | ((uint32_t(y) & 0xFFFFu) << 16);
+	};
+	auto bits = [](float f) -> uint32_t {
+		uint32_t u;
+		memcpy(&u, &f, 4);
+		return u;
+	};
+	const uint32_t tris = idx.size() / 3;
+	r_geometry.offset = hm_tris.size() / HM_TRI_UINTS;
+	for (uint32_t t = 0; t < tris; t++) {
+		uint32_t i3[3];
+		for (uint32_t k = 0; k < 3; k++) {
+			i3[k] = MIN(idx[t * 3 + k], pos.size() - 1);
+		}
+		for (uint32_t k = 0; k < 3; k++) {
+			const Vector2 u = uv[i3[k]];
+			hm_tris.push_back(bits(u.x));
+			hm_tris.push_back(bits(u.y));
+		}
+		const Vector3 e1 = pos[i3[1]] - pos[i3[0]], e2 = pos[i3[2]] - pos[i3[0]];
+		const Vector3 fn = e1.cross(e2);
+		for (uint32_t k = 0; k < 3; k++) {
+			hm_tris.push_back(oct(has_n ? vn[i3[k]] : fn));
+		}
+		const Vector2 f1 = uv[i3[1]] - uv[i3[0]], f2 = uv[i3[2]] - uv[i3[0]];
+		const float a_uv = Math::abs(f1.x * f2.y - f1.y * f2.x);
+		const float a_obj = fn.length();
+		hm_tris.push_back(bits(a_obj > 1e-14f ? Math::sqrt(a_uv / a_obj) : 0.0f));
+	}
+	r_geometry.valid = true;
+	hm_tris_dirty = true;
+	return true;
+}
+
+uint32_t RealismGI::_hm_texture_slot(RID p_texture, bool p_srgb) {
+	if (p_texture.is_null()) {
+		return 0xFFFFFFFF;
+	}
+	for (uint32_t i = 0; i < hm_textures.size(); i++) {
+		if (hm_textures[i] == p_texture && hm_textures_srgb[i] == p_srgb) {
+			return i;
+		}
+	}
+	if (hm_textures.size() >= MAX_HIT_TEXTURES) {
+		stats.hm_textures_over++;
+		return 0xFFFFFFFF; // Out of slots: the factor alone (counted in ref_hm_textures_over).
+	}
+	hm_textures.push_back(p_texture);
+	hm_textures_srgb.push_back(p_srgb);
+	return hm_textures.size() - 1;
+}
+
+void RealismGI::_hm_material(RID p_material, HMRecord &r_rec) {
+	// StandardMaterial3D / ORMMaterial3D (and any shader with the same uniform names): albedo x texture_albedo,
+	// roughness x dot(texture_roughness, roughness_texture_channel) (ORM: texture_orm.g), metallic likewise (ORM: .b),
+	// specular, uv1_scale / uv1_offset. Other shaders keep the record's mean albedo (tri_offset stays "none").
+	MaterialStorage *mst = MaterialStorage::get_singleton();
+	using RendererSceneRenderImplementation::SceneShaderForwardClustered;
+	MaterialStorage::MaterialData *md = p_material.is_valid() ? mst->material_get_data(p_material, MaterialStorage::SHADER_TYPE_3D) : nullptr;
+	const SceneShaderForwardClustered::ShaderData *sd = md ? static_cast<SceneShaderForwardClustered::MaterialData *>(md)->shader_data : nullptr;
+	if (!sd || !sd->uniforms.has(StringName("albedo"))) {
+		r_rec.tri_offset = 0xFFFFFFFF;
+		return;
+	}
+	auto param = [&](const char *p_name) -> Variant {
+		Variant v = mst->material_get_param(p_material, StringName(p_name));
+		return v.get_type() == Variant::NIL && sd->uniforms.has(StringName(p_name)) ? sd->get_default_parameter(StringName(p_name)) : v;
+	};
+	auto tex = [&](const char *p_name) -> RID {
+		Variant v = param(p_name);
+		return v.get_type() == Variant::RID ? RID(v) : RID();
+	};
+	auto num = [&](const char *p_name, float p_def) -> float {
+		Variant v = param(p_name);
+		return (v.get_type() == Variant::FLOAT || v.get_type() == Variant::INT) ? float(v) : p_def;
+	};
+	Variant a = param("albedo");
+	if (a.get_type() == Variant::COLOR) {
+		const Color c = Color(a).srgb_to_linear();
+		r_rec.albedo[0] = c.r;
+		r_rec.albedo[1] = c.g;
+		r_rec.albedo[2] = c.b;
+		r_rec.albedo[3] = Color(a).a;
+	}
+	r_rec.albedo_tex = _hm_texture_slot(tex("texture_albedo"), true);
+	r_rec.roughness = num("roughness", 1.0f);
+	r_rec.metallic = num("metallic", 0.0f);
+	r_rec.specular = num("specular", 0.5f);
+	auto chan = [&](const char *p_name, float *r_ch) {
+		Variant v = param(p_name);
+		if (v.get_type() == Variant::PLANE) {
+			const Plane p = v;
+			r_ch[0] = p.normal.x;
+			r_ch[1] = p.normal.y;
+			r_ch[2] = p.normal.z;
+			r_ch[3] = p.d;
+		} else if (v.get_type() == Variant::VECTOR4) {
+			const Vector4 p = v;
+			r_ch[0] = p.x;
+			r_ch[1] = p.y;
+			r_ch[2] = p.z;
+			r_ch[3] = p.w;
+		} else if (v.get_type() == Variant::COLOR) {
+			const Color p = v;
+			r_ch[0] = p.r;
+			r_ch[1] = p.g;
+			r_ch[2] = p.b;
+			r_ch[3] = p.a;
+		}
+	};
+	const RID orm = tex("texture_orm");
+	if (orm.is_valid()) {
+		r_rec.rough_tex = r_rec.metal_tex = _hm_texture_slot(orm, false);
+		const float g[4] = { 0, 1, 0, 0 }, b[4] = { 0, 0, 1, 0 };
+		memcpy(r_rec.rough_ch, g, sizeof(g));
+		memcpy(r_rec.metal_ch, b, sizeof(b));
+	} else {
+		r_rec.rough_tex = _hm_texture_slot(tex("texture_roughness"), false);
+		r_rec.metal_tex = _hm_texture_slot(tex("texture_metallic"), false);
+		chan("roughness_texture_channel", r_rec.rough_ch);
+		chan("metallic_texture_channel", r_rec.metal_ch);
+	}
+	Variant us = param("uv1_scale"), uo = param("uv1_offset");
+	if (us.get_type() == Variant::VECTOR3) {
+		r_rec.uv[0] = Vector3(us).x;
+		r_rec.uv[1] = Vector3(us).y;
+	}
+	if (uo.get_type() == Variant::VECTOR3) {
+		r_rec.uv[2] = Vector3(uo).x;
+		r_rec.uv[3] = Vector3(uo).y;
+	}
+}
+
 bool RealismGI::_refresh_changed_materials() {
 	// A material whose parameters changed after its first use (an app or addon setting realism_gi_emission_view_only, a
 	// re-tinted material, an emission switched on) is re-read here; the records are rebuilt only when what the GI reads
@@ -730,6 +907,10 @@ void RealismGI::_update_records(RealismRT *p_rt) {
 		lm_hash = lmh;
 		records_pending = true;
 	}
+	const bool hm_on = _p("rt_ref_mode", 0.0f) > 0.5f; // reference paths read the full material at every hit
+	if (hm_on != hm_on_built) {
+		records_pending = true;
+	}
 	if (h == records_hash && !records_pending && !records.is_empty()) {
 		return;
 	}
@@ -737,6 +918,11 @@ void RealismGI::_update_records(RealismRT *p_rt) {
 	records.resize(sources.size());
 	lm_records.resize(sources.size());
 	lm_textures.clear();
+	hm_records.resize(hm_on ? sources.size() : 0);
+	hm_textures.clear();
+	hm_textures_srgb.clear();
+	stats.hm_textures_over = 0;
+	stats.hm_records = 0;
 	const LightStorage *lst = LightStorage::get_singleton();
 	stats.lightmapped = 0;
 	records_pending = false;
@@ -812,6 +998,40 @@ void RealismGI::_update_records(RealismRT *p_rt) {
 			}
 		}
 		lm_records[i] = lr;
+		if (hm_on) {
+			HMRecord hr;
+			_hm_material(src.material, hr);
+			if (hr.albedo_tex != 0xFFFFFFFF || hr.rough_tex != 0xFFFFFFFF || hr.metal_tex != 0xFFFFFFFF || src.material.is_valid()) {
+				HMGeometry *hg = nullptr;
+				if (src.instance < insts.size()) {
+					const uint64_t hk = src.geometry_key * 31u + src.lod;
+					hg = hm_geometry.getptr(hk);
+					if (hg == nullptr) {
+						if (stats.readbacks < budget) {
+							stats.readbacks++;
+							HMGeometry ng;
+							_build_hm_geometry(src, insts[src.instance], ng);
+							hm_geometry.insert(hk, ng);
+							hg = hm_geometry.getptr(hk);
+						} else {
+							records_pending = true;
+							stats.pending++;
+						}
+					}
+				}
+				// Without UVs the record keeps its factors (no textures) and its flat triangle normals.
+				hr.tri_offset = hg && hg->valid ? hg->offset : 0xFFFFFFFE;
+				if (hr.tri_offset == 0xFFFFFFFE) {
+					hr.albedo_tex = hr.rough_tex = hr.metal_tex = 0xFFFFFFFF;
+				}
+				stats.hm_records++;
+			}
+			hm_records[i] = hr;
+		}
+	}
+	hm_on_built = hm_on;
+	if (hm_on) {
+		hm_serial++;
 	}
 	records_hash = h;
 	stats.records = records.size();
@@ -832,6 +1052,23 @@ void RealismGI::_update_records(RealismRT *p_rt) {
 			lm_records_buffer = rd->storage_buffer_create(lm_records_capacity * sizeof(LMRecord));
 		}
 		rd->buffer_update(lm_records_buffer, 0, lm_records.size() * sizeof(LMRecord), lm_records.ptr());
+	}
+	if (!hm_records.is_empty()) {
+		if (hm_records.size() > hm_records_capacity) {
+			rd->free_rid(hm_records_buffer);
+			hm_records_capacity = Math::next_power_of_2(hm_records.size());
+			hm_records_buffer = rd->storage_buffer_create(hm_records_capacity * sizeof(HMRecord));
+		}
+		rd->buffer_update(hm_records_buffer, 0, hm_records.size() * sizeof(HMRecord), hm_records.ptr());
+	}
+	if (hm_tris_dirty && !hm_tris.is_empty()) {
+		if (hm_tris.size() > hm_tris_capacity) {
+			rd->free_rid(hm_tris_buffer);
+			hm_tris_capacity = Math::next_power_of_2(hm_tris.size());
+			hm_tris_buffer = rd->storage_buffer_create(hm_tris_capacity * 4);
+		}
+		rd->buffer_update(hm_tris_buffer, 0, hm_tris.size() * 4, hm_tris.ptr());
+		hm_tris_dirty = false;
 	}
 	if (lm_tris_dirty && !lm_tris.is_empty()) {
 		if (lm_tris.size() > lm_tris_capacity) {
@@ -1614,7 +1851,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 				}
 			}
 		}
-		const bool r_cam = !(p_in.cam_transform == st.cam), r_par = serial != st.serial, r_tlas = th != st.tlas_hash;
+		const bool r_cam = !(p_in.cam_transform == st.cam), r_par = serial != st.serial, r_tlas = th != st.tlas_hash || hm_serial != st.hm_serial;
 		if (r_cam || !proj_same || r_par || r_tlas) {
 			ref_resets[0] += r_cam ? 1 : 0; // which change restarted the mean (stats ref_resets_*)
 			ref_resets[1] += proj_same ? 0 : 1;
@@ -1625,6 +1862,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 			st.proj = p_projection;
 			st.serial = serial;
 			st.tlas_hash = th;
+			st.hm_serial = hm_serial;
 		}
 		ReflFrameUBO ubo = {};
 		MaterialStorage::store_camera(p_projection.inverse(), ubo.inv_projection);
@@ -1693,6 +1931,17 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		const RID ies = p_rt->get_ies_atlas();
 		RD::Uniform u_ies(RD::UNIFORM_TYPE_TEXTURE, 18, ies.is_valid() ? ies : ts->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE));
 		RD::Uniform u_acc(RD::UNIFORM_TYPE_IMAGE, 19, accum);
+		RD::Uniform u_hmrec(RD::UNIFORM_TYPE_STORAGE_BUFFER, 20, hm_records_buffer);
+		RD::Uniform u_hmtri(RD::UNIFORM_TYPE_STORAGE_BUFFER, 21, hm_tris_buffer);
+		Vector<RID> hm_tex_rd;
+		{
+			RID white = ts->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
+			for (uint32_t i = 0; i < MAX_HIT_TEXTURES; i++) {
+				RID t = i < hm_textures.size() ? ts->texture_get_rd_texture(hm_textures[i], hm_textures_srgb[i]) : RID();
+				hm_tex_rd.push_back(t.is_valid() ? t : white);
+			}
+		}
+		RD::Uniform u_hmtex(RD::UNIFORM_TYPE_TEXTURE, 22, hm_tex_rd);
 		RD::Uniform u_wkeys(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, wc_keys);
 		RD::Uniform u_wcells(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, wc_cells);
 		rd->compute_list_bind_compute_pipeline(rcl, ref_pipeline);
@@ -1702,7 +1951,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 			RD::Uniform u_frame(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 2, frame_ubo);
 			rd->compute_list_bind_uniform_set(rcl, cache->get_cache(sh, 0, u_depth, u_nr, u_frame), 0);
 		}
-		rd->compute_list_bind_uniform_set(rcl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi, u_gxc, u_local, u_ies, u_acc), 1);
+		rd->compute_list_bind_uniform_set(rcl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi, u_gxc, u_local, u_ies, u_acc, u_hmrec, u_hmtri, u_hmtex), 1);
 		rd->compute_list_bind_uniform_set(rcl, cache->get_cache(sh, 2, u_wkeys, u_wcells), 2);
 		rd->compute_list_set_push_constant(rcl, &pc, sizeof(ReflPushConstant));
 		rd->compute_list_dispatch_threads(rcl, size.x, size.y, 1);
@@ -1714,6 +1963,10 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 			rs->set_stat("ref_resets_proj", ref_resets[1]);
 			rs->set_stat("ref_resets_params", ref_resets[2]);
 			rs->set_stat("ref_resets_tlas", ref_resets[3]);
+			rs->set_stat("ref_hm_records", stats.hm_records);
+			rs->set_stat("ref_hm_textures", hm_textures.size());
+			rs->set_stat("ref_hm_textures_over", stats.hm_textures_over);
+			rs->set_stat("ref_hm_tris_mb", double(hm_tris.size()) * 4.0 / 1048576.0);
 		}
 		return out;
 	}
