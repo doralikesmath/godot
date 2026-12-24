@@ -31,6 +31,12 @@
 			If [code]true[/code], generate vertex tangents using [url=http://www.mikktspace.com/]Mikktspace[/url] if the source mesh doesn't have tangent data. When possible, it's recommended to let the 3D modeling software generate tangents on export instead of relying on this option. Tangents are required for correct display of normal and height maps, along with any material/shader features that require tangents.
 			If you don't need material features that require tangents, disabling this can reduce output file size and speed up importing if the source 3D file doesn't contain tangents.
 		</member>
+		<member name="lod_borders" type="int" setter="" getter="" default="0">
+			How LOD generation treats the open edges of a mesh.
+			[b]Auto:[/b] Open edges are simplified like the rest of the mesh, except where another piece may meet them: edges shared with another surface or another mesh in the same file, and edges along a side of the mesh's bounding box (such as those of a terrain tile). A step that would lose more than a quarter of the surface, such as on leaves, keeps the open edges in place instead.
+			[b]Locked:[/b] Open edges never move. Use this if pieces that meet are in separate files and were not cut along the X, Y or Z axis, as small gaps can appear between them with [b]Auto[/b]. Meshes with many open edges, such as 3D scans, keep many triangles even when far away.
+			[b]Free:[/b] All open edges can move, except in a step that would lose more than a quarter of the surface.
+		</member>
 		<member name="offset_mesh" type="Vector3" setter="" getter="" default="Vector3(0, 0, 0)">
 			Offsets the mesh's data by the specified value. This can be used to work around misaligned meshes without having to modify the source file.
 		</member>

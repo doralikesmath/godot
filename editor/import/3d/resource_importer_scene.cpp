@@ -2360,6 +2360,7 @@ void ResourceImporterScene::get_internal_import_options(InternalImportCategory p
 			r_options->push_back(ImportOption(PropertyInfo(Variant::INT, "generate/lightmap_uv", PROPERTY_HINT_ENUM, "Default,Enable,Disable"), 0));
 			r_options->push_back(ImportOption(PropertyInfo(Variant::INT, "generate/lods", PROPERTY_HINT_ENUM, "Default,Enable,Disable"), 0));
 			r_options->push_back(ImportOption(PropertyInfo(Variant::FLOAT, "lods/normal_merge_angle", PROPERTY_HINT_RANGE, "0,180,1,degrees"), 20.0f));
+			r_options->push_back(ImportOption(PropertyInfo(Variant::INT, "lods/borders", PROPERTY_HINT_ENUM, "Default,Auto,Locked,Free"), 0));
 		} break;
 		case INTERNAL_IMPORT_CATEGORY_MATERIAL: {
 			r_options->push_back(ImportOption(PropertyInfo(Variant::BOOL, "use_external/enabled", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_DEFAULT | PROPERTY_USAGE_UPDATE_ALL_IF_MODIFIED), false));
@@ -2709,6 +2710,7 @@ void ResourceImporterScene::get_import_options(const String &p_path, List<Import
 	r_options->push_back(ImportOption(PropertyInfo(Variant::BOOL, "nodes/use_node_type_suffixes"), true));
 	r_options->push_back(ImportOption(PropertyInfo(Variant::BOOL, "meshes/ensure_tangents"), true));
 	r_options->push_back(ImportOption(PropertyInfo(Variant::BOOL, "meshes/generate_lods"), true));
+	r_options->push_back(ImportOption(PropertyInfo(Variant::INT, "meshes/lod_borders", PROPERTY_HINT_ENUM, "Auto,Locked,Free"), 0));
 	r_options->push_back(ImportOption(PropertyInfo(Variant::BOOL, "meshes/create_shadow_meshes"), true));
 	r_options->push_back(ImportOption(PropertyInfo(Variant::INT, "meshes/light_baking", PROPERTY_HINT_ENUM, "Disabled,Static,Static Lightmaps,Dynamic", PROPERTY_USAGE_DEFAULT | PROPERTY_USAGE_UPDATE_ALL_IF_MODIFIED), 1));
 	r_options->push_back(ImportOption(PropertyInfo(Variant::FLOAT, "meshes/lightmap_texel_size", PROPERTY_HINT_RANGE, "0.001,100,0.001"), 0.2));
@@ -2785,7 +2787,30 @@ Array ResourceImporterScene::_get_skinned_pose_transforms(ImporterMeshInstance3D
 	return skin_pose_transform_array;
 }
 
-Node *ResourceImporterScene::_generate_meshes(Node *p_node, const Dictionary &p_mesh_data, bool p_generate_lods, bool p_create_shadow_meshes, LightBakeMode p_light_bake_mode, float p_lightmap_texel_size, const Vector<uint8_t> &p_src_lightmap_cache, Vector<Vector<uint8_t>> &r_lightmap_caches) {
+static ImporterMesh::LODBorderMode scene_lod_border_mode(int p_option) {
+	switch (p_option) {
+		case 1:
+			return ImporterMesh::LOD_BORDER_LOCKED;
+		case 2:
+			return ImporterMesh::LOD_BORDER_FREE;
+		default:
+			return ImporterMesh::LOD_BORDER_AUTO;
+	}
+}
+
+static void collect_importer_meshes(Node *p_node, const Transform3D &p_parent, LocalVector<Pair<Ref<ImporterMesh>, Transform3D>> &r_instances) {
+	const Node3D *node_3d = Object::cast_to<Node3D>(p_node);
+	const Transform3D transform = node_3d ? p_parent * node_3d->get_transform() : p_parent;
+	const ImporterMeshInstance3D *mesh_node = Object::cast_to<ImporterMeshInstance3D>(p_node);
+	if (mesh_node && mesh_node->get_mesh().is_valid()) {
+		r_instances.push_back(Pair<Ref<ImporterMesh>, Transform3D>(mesh_node->get_mesh(), transform));
+	}
+	for (int i = 0; i < p_node->get_child_count(); i++) {
+		collect_importer_meshes(p_node->get_child(i), transform, r_instances);
+	}
+}
+
+Node *ResourceImporterScene::_generate_meshes(Node *p_node, const Dictionary &p_mesh_data, bool p_generate_lods, ImporterMesh::LODBorderMode p_lod_border_mode, bool p_create_shadow_meshes, LightBakeMode p_light_bake_mode, float p_lightmap_texel_size, const Vector<uint8_t> &p_src_lightmap_cache, Vector<Vector<uint8_t>> &r_lightmap_caches) {
 	ImporterMeshInstance3D *src_mesh_node = Object::cast_to<ImporterMeshInstance3D>(p_node);
 	if (src_mesh_node) {
 		//is mesh
@@ -2803,6 +2828,7 @@ Node *ResourceImporterScene::_generate_meshes(Node *p_node, const Dictionary &p_
 				//do mesh processing
 
 				bool generate_lods = p_generate_lods;
+				ImporterMesh::LODBorderMode lod_border_mode = p_lod_border_mode;
 				float merge_angle = 20.0f;
 				bool create_shadow_meshes = p_create_shadow_meshes;
 				bool bake_lightmaps = p_light_bake_mode == LIGHT_BAKE_STATIC_LIGHTMAPS;
@@ -2848,6 +2874,10 @@ Node *ResourceImporterScene::_generate_meshes(Node *p_node, const Dictionary &p_
 						} else if (lods == MESH_OVERRIDE_DISABLE) {
 							generate_lods = false;
 						}
+					}
+
+					if (mesh_settings.has("lods/borders") && int(mesh_settings["lods/borders"]) > 0) {
+						lod_border_mode = scene_lod_border_mode(int(mesh_settings["lods/borders"]) - 1);
 					}
 
 					if (mesh_settings.has("lods/normal_merge_angle")) {
@@ -2903,6 +2933,7 @@ Node *ResourceImporterScene::_generate_meshes(Node *p_node, const Dictionary &p_
 
 				if (generate_lods) {
 					Array skin_pose_transform_array = _get_skinned_pose_transforms(src_mesh_node);
+					importer_mesh->set_lod_border_mode(lod_border_mode);
 					importer_mesh->generate_lods(merge_angle, skin_pose_transform_array);
 				}
 
@@ -2980,7 +3011,7 @@ Node *ResourceImporterScene::_generate_meshes(Node *p_node, const Dictionary &p_
 	}
 
 	for (int i = 0; i < p_node->get_child_count(); i++) {
-		_generate_meshes(p_node->get_child(i), p_mesh_data, p_generate_lods, p_create_shadow_meshes, p_light_bake_mode, p_lightmap_texel_size, p_src_lightmap_cache, r_lightmap_caches);
+		_generate_meshes(p_node->get_child(i), p_mesh_data, p_generate_lods, p_lod_border_mode, p_create_shadow_meshes, p_light_bake_mode, p_lightmap_texel_size, p_src_lightmap_cache, r_lightmap_caches);
 	}
 
 	return p_node;
@@ -3444,7 +3475,14 @@ Error ResourceImporterScene::import(ResourceUID::ID p_source_id, const String &p
 		}
 	}
 
-	scene = _generate_meshes(scene, mesh_data, gen_lods, create_shadow_meshes, LightBakeMode(light_bake_mode), lightmap_texel_size, src_lightmap_cache, mesh_lightmap_caches);
+	const ImporterMesh::LODBorderMode lod_border_mode = scene_lod_border_mode(int(p_options.has("meshes/lod_borders") ? p_options["meshes/lod_borders"] : Variant(0)));
+	if ((gen_lods && lod_border_mode == ImporterMesh::LOD_BORDER_AUTO) || !mesh_data.is_empty()) {
+		LocalVector<Pair<Ref<ImporterMesh>, Transform3D>> instances;
+		collect_importer_meshes(scene, Transform3D(), instances);
+		ImporterMesh::find_shared_lod_borders(instances);
+	}
+
+	scene = _generate_meshes(scene, mesh_data, gen_lods, lod_border_mode, create_shadow_meshes, LightBakeMode(light_bake_mode), lightmap_texel_size, src_lightmap_cache, mesh_lightmap_caches);
 
 	if (mesh_lightmap_caches.size()) {
 		Ref<FileAccess> f = FileAccess::open(p_source_file + ".unwrap_cache", FileAccess::WRITE);

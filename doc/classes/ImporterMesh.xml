@@ -87,6 +87,12 @@
 				Returns the size hint of this mesh for lightmap-unwrapping in UV-space.
 			</description>
 		</method>
+		<method name="get_lod_border_mode" qualifiers="const">
+			<return type="int" enum="ImporterMesh.LODBorderMode" />
+			<description>
+				Returns how [method generate_lods] treats open edges.
+			</description>
+		</method>
 		<method name="get_mesh">
 			<return type="ArrayMesh" />
 			<param index="0" name="base_mesh" type="ArrayMesh" default="null" />
@@ -193,6 +199,13 @@
 				Sets the size hint of this mesh for lightmap-unwrapping in UV-space.
 			</description>
 		</method>
+		<method name="set_lod_border_mode">
+			<return type="void" />
+			<param index="0" name="mode" type="int" enum="ImporterMesh.LODBorderMode" />
+			<description>
+				Sets how [method generate_lods] treats open edges (edges used by a single triangle). The default is [constant LOD_BORDER_LOCKED].
+			</description>
+		</method>
 		<method name="set_surface_material">
 			<return type="void" />
 			<param index="0" name="surface_idx" type="int" />
@@ -210,4 +223,15 @@
 			</description>
 		</method>
 	</methods>
+	<constants>
+		<constant name="LOD_BORDER_LOCKED" value="0" enum="LODBorderMode">
+			Open edges never move. Separately simplified meshes that meet stay closed, but meshes with many open edges keep many triangles at every LOD.
+		</constant>
+		<constant name="LOD_BORDER_AUTO" value="1" enum="LODBorderMode">
+			Open edges move, except those shared between surfaces of this mesh and those along a side of its bounding box. A step that would lose more than a quarter of the surface keeps them in place. The scene importer also keeps edges shared with other meshes in the same file.
+		</constant>
+		<constant name="LOD_BORDER_FREE" value="2" enum="LODBorderMode">
+			All open edges move, except in a step that would lose more than a quarter of the surface.
+		</constant>
+	</constants>
 </class>

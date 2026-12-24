@@ -33,6 +33,7 @@
 #include "core/io/marshalls.h"
 #include "core/math/random_pcg.h"
 #include "core/object/class_db.h"
+#include "core/templates/a_hash_map.h"
 #include "scene/resources/surface_tool.h"
 
 #ifndef PHYSICS_3D_DISABLED
@@ -567,6 +568,253 @@ void ImporterMesh::optimize_indices() {
 	} \
 	write_array[vert_idx] = transformed_vert;
 
+// Finds the edges used by exactly one triangle. r_open gets one entry per index: 1 if the edge from that corner to the next one is open.
+void ImporterMesh::_find_open_edges(const int *p_position_ids, uint32_t p_position_count, const int *p_indices, uint32_t p_index_count, LocalVector<uint8_t> &r_open) {
+	// Edges grouped by their lower position id.
+	LocalVector<uint32_t> offsets;
+	offsets.resize_initialized(p_position_count + 1);
+	LocalVector<int> others;
+	others.resize(p_index_count);
+
+	const auto edge = [&](uint32_t p_corner, int &r_low, int &r_high) {
+		int a = p_position_ids[p_indices[p_corner]];
+		int b = p_position_ids[p_indices[p_corner % 3 == 2 ? p_corner - 2 : p_corner + 1]];
+		r_low = MIN(a, b);
+		r_high = MAX(a, b);
+	};
+
+	int low, high;
+	for (uint32_t i = 0; i < p_index_count; i++) {
+		edge(i, low, high);
+		offsets[low + 1]++;
+	}
+	for (uint32_t i = 0; i < p_position_count; i++) {
+		offsets[i + 1] += offsets[i];
+	}
+	{
+		LocalVector<uint32_t> cursor(offsets);
+		for (uint32_t i = 0; i < p_index_count; i++) {
+			edge(i, low, high);
+			others[cursor[low]++] = high;
+		}
+	}
+	r_open.resize(p_index_count);
+	for (uint32_t i = 0; i < p_index_count; i++) {
+		edge(i, low, high);
+		uint32_t uses = 0;
+		for (uint32_t j = offsets[low]; j < offsets[low + 1] && uses < 2; j++) {
+			uses += others[j] == high;
+		}
+		r_open[i] = low != high && uses == 1;
+	}
+}
+
+AABB ImporterMesh::_get_triangles_aabb(int p_surface) const {
+	AABB aabb;
+	bool first = true;
+	for (int i = 0; i < surfaces.size(); i++) {
+		if (surfaces[i].primitive != Mesh::PRIMITIVE_TRIANGLES || (p_surface >= 0 && p_surface != i)) {
+			continue;
+		}
+		const Vector<Vector3> vertices = surfaces[i].arrays[RSE::ARRAY_VERTEX];
+		for (const Vector3 &v : vertices) {
+			if (first) {
+				aabb.position = v;
+				first = false;
+			} else {
+				aabb.expand_to(v);
+			}
+		}
+	}
+	return aabb;
+}
+
+void ImporterMesh::find_shared_lod_borders(const LocalVector<Pair<Ref<ImporterMesh>, Transform3D>> &p_instances) {
+	struct Piece {
+		uint32_t instance = 0;
+		int surface = 0;
+		AABB aabb;
+		bool touches = false;
+
+		bool operator<(const Piece &p_other) const { return aabb.position.x < p_other.aabb.position.x; }
+	};
+	LocalVector<Piece> pieces;
+	AABB total;
+	HashMap<ImporterMesh *, LocalVector<AABB>> local_aabbs;
+	for (uint32_t i = 0; i < p_instances.size(); i++) {
+		ImporterMesh *mesh = p_instances[i].first.ptr();
+		if (!mesh) {
+			continue;
+		}
+		if (!local_aabbs.has(mesh)) {
+			LocalVector<AABB> aabbs;
+			mesh->lod_shared_borders.clear();
+			mesh->lod_shared_borders.resize(mesh->surfaces.size());
+			mesh->lod_shared_borders_valid = true;
+			for (int j = 0; j < mesh->surfaces.size(); j++) {
+				aabbs.push_back(mesh->_get_triangles_aabb(j));
+			}
+			local_aabbs[mesh] = aabbs;
+		}
+		const LocalVector<AABB> &aabbs = local_aabbs[mesh];
+		for (int j = 0; j < mesh->surfaces.size(); j++) {
+			if (mesh->surfaces[j].primitive != Mesh::PRIMITIVE_TRIANGLES) {
+				continue;
+			}
+			Piece piece;
+			piece.instance = i;
+			piece.surface = j;
+			piece.aabb = p_instances[i].second.xform(aabbs[j]);
+			total = pieces.is_empty() ? piece.aabb : total.merge(piece.aabb);
+			pieces.push_back(piece);
+		}
+	}
+	if (pieces.size() < 2) {
+		return;
+	}
+
+	// Positions closer than this count as the same point: room for the rounding of the transforms, far below the size of a triangle.
+	const real_t tolerance = MAX(total.get_longest_axis_size() * real_t(1e-5), real_t(1e-6));
+
+	// Only pieces with touching bounding boxes can share a border.
+	pieces.sort();
+	for (uint32_t i = 0; i < pieces.size(); i++) {
+		const AABB grown = pieces[i].aabb.grow(tolerance);
+		for (uint32_t j = i + 1; j < pieces.size() && pieces[j].aabb.position.x <= grown.position.x + grown.size.x; j++) {
+			if (!(pieces[i].touches && pieces[j].touches) && grown.intersects_inclusive(pieces[j].aabb)) {
+				pieces[i].touches = true;
+				pieces[j].touches = true;
+			}
+		}
+	}
+
+	// The open border of each surface: position id per vertex, and one vertex per position on the border.
+	struct Border {
+		LocalVector<int> position_ids;
+		LocalVector<Pair<int, Vector3>> points;
+		LocalVector<uint8_t> shared; // Per position id.
+	};
+	HashMap<Pair<ImporterMesh *, int>, Border> borders;
+	uint64_t point_count = 0;
+	for (const Piece &piece : pieces) {
+		if (!piece.touches) {
+			continue;
+		}
+		ImporterMesh *mesh = p_instances[piece.instance].first.ptr();
+		const Pair<ImporterMesh *, int> key(mesh, piece.surface);
+		if (!borders.has(key)) {
+			Border &border = borders[key];
+			const Vector<Vector3> vertices = mesh->surfaces[piece.surface].arrays[RSE::ARRAY_VERTEX];
+			const Vector<int> indices = mesh->surfaces[piece.surface].arrays[RSE::ARRAY_INDEX];
+			if (!indices.is_empty() && indices.size() % 3 == 0) {
+				AHashMap<Vector3, int> positions;
+				border.position_ids.resize(vertices.size());
+				for (int i = 0; i < vertices.size(); i++) {
+					AHashMap<Vector3, int>::Iterator E = positions.find(vertices[i]);
+					if (!E) {
+						E = positions.insert(vertices[i], positions.size());
+					}
+					border.position_ids[i] = E->value;
+				}
+				LocalVector<uint8_t> open;
+				_find_open_edges(border.position_ids.ptr(), positions.size(), indices.ptr(), indices.size(), open);
+				LocalVector<uint8_t> added;
+				added.resize_initialized(positions.size());
+				for (int i = 0; i < indices.size(); i++) {
+					if (!open[i]) {
+						continue;
+					}
+					for (int corner : { i, i % 3 == 2 ? i - 2 : i + 1 }) {
+						const int id = border.position_ids[indices[corner]];
+						if (!added[id]) {
+							added[id] = 1;
+							border.points.push_back(Pair<int, Vector3>(id, vertices[indices[corner]]));
+						}
+					}
+				}
+				border.shared.resize_initialized(positions.size());
+			}
+		}
+		point_count += borders[key].points.size();
+	}
+
+	// Many large open pieces inside each other's bounding boxes would need too much memory: treat all their borders as shared, which is always safe.
+	const uint64_t max_points = 32 * 1024 * 1024;
+	if (point_count > max_points) {
+		print_verbose("LOD borders: too many open vertices to compare (" + itos(point_count) + "), keeping them all in place.");
+		for (KeyValue<Pair<ImporterMesh *, int>, Border> &E : borders) {
+			for (uint8_t &shared : E.value.shared) {
+				shared = 1;
+			}
+		}
+	} else {
+		const real_t cell_size = tolerance * 4;
+		const auto cell_of = [&](const Vector3 &p_point) {
+			return Vector3i(((p_point - total.position) / cell_size).floor());
+		};
+		const uint32_t several = UINT32_MAX;
+		AHashMap<Vector3i, uint32_t> cells; // The piece with a border point in the cell, or `several`.
+		cells.reserve(point_count);
+		for (uint32_t i = 0; i < pieces.size(); i++) {
+			if (!pieces[i].touches) {
+				continue;
+			}
+			const Transform3D &transform = p_instances[pieces[i].instance].second;
+			const Border &border = borders[Pair<ImporterMesh *, int>(p_instances[pieces[i].instance].first.ptr(), pieces[i].surface)];
+			for (const Pair<int, Vector3> &point : border.points) {
+				const Vector3i cell = cell_of(transform.xform(point.second));
+				AHashMap<Vector3i, uint32_t>::Iterator E = cells.find(cell);
+				if (!E) {
+					cells.insert(cell, i);
+				} else if (E->value != i) {
+					E->value = several;
+				}
+			}
+		}
+		for (uint32_t i = 0; i < pieces.size(); i++) {
+			if (!pieces[i].touches) {
+				continue;
+			}
+			const Transform3D &transform = p_instances[pieces[i].instance].second;
+			Border &border = borders[Pair<ImporterMesh *, int>(p_instances[pieces[i].instance].first.ptr(), pieces[i].surface)];
+			for (const Pair<int, Vector3> &point : border.points) {
+				if (border.shared[point.first]) {
+					continue;
+				}
+				const Vector3 world = transform.xform(point.second);
+				const Vector3i from = cell_of(world - Vector3(tolerance, tolerance, tolerance));
+				const Vector3i to = cell_of(world + Vector3(tolerance, tolerance, tolerance));
+				for (int x = from.x; x <= to.x; x++) {
+					for (int y = from.y; y <= to.y; y++) {
+						for (int z = from.z; z <= to.z; z++) {
+							AHashMap<Vector3i, uint32_t>::Iterator E = cells.find(Vector3i(x, y, z));
+							if (E && E->value != i) {
+								border.shared[point.first] = 1;
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	for (const KeyValue<Pair<ImporterMesh *, int>, Border> &E : borders) {
+		LocalVector<uint8_t> &shared = E.key.first->lod_shared_borders[E.key.second];
+		shared.resize(E.value.position_ids.size());
+		for (uint32_t i = 0; i < shared.size(); i++) {
+			shared[i] = E.value.shared[E.value.position_ids[i]];
+		}
+	}
+}
+
+void ImporterMesh::set_lod_border_mode(LODBorderMode p_mode) {
+	lod_border_mode = p_mode;
+}
+
+ImporterMesh::LODBorderMode ImporterMesh::get_lod_border_mode() const {
+	return lod_border_mode;
+}
+
 void ImporterMesh::generate_lods(float p_normal_merge_angle, Array p_bone_transform_array) {
 	if (!SurfaceTool::simplify_scale_func) {
 		return;
@@ -579,6 +827,17 @@ void ImporterMesh::generate_lods(float p_normal_merge_angle, Array p_bone_transf
 	for (int i = 0; i < p_bone_transform_array.size(); i++) {
 		ERR_FAIL_COND(p_bone_transform_array[i].get_type() != Variant::TRANSFORM3D);
 		bone_transform_vector.push_back(p_bone_transform_array[i]);
+	}
+
+	AABB mesh_aabb;
+	if (lod_border_mode == LOD_BORDER_AUTO) {
+		if (!lod_shared_borders_valid) {
+			// Nobody told us about other meshes; compare the surfaces of this one.
+			LocalVector<Pair<Ref<ImporterMesh>, Transform3D>> self;
+			self.push_back(Pair<Ref<ImporterMesh>, Transform3D>(Ref<ImporterMesh>(this), Transform3D()));
+			find_shared_lod_borders(self);
+		}
+		mesh_aabb = _get_triangles_aabb();
 	}
 
 	for (int i = 0; i < surfaces.size(); i++) {
@@ -650,6 +909,7 @@ void ImporterMesh::generate_lods(float p_normal_merge_angle, Array p_bone_transf
 		LocalVector<Vector3> merged_vertices;
 		LocalVector<Vector3> merged_normals;
 		LocalVector<int> merged_normals_counts;
+		LocalVector<int> merged_position_ids; // First merged vertex at the same position.
 		const Vector2 *uvs_ptr = uvs.ptr();
 		const Vector2 *uv2s_ptr = uv2s.ptr();
 		const float *tangents_ptr = tangents.ptr();
@@ -686,6 +946,7 @@ void ImporterMesh::generate_lods(float p_normal_merge_angle, Array p_bone_transf
 					unique_vertices[v].push_back(Pair<int, int>(vcount, j));
 					vertex_inverse_remap.push_back(j);
 					merged_vertices.push_back(v);
+					merged_position_ids.push_back(close_verts[0].first);
 					vertex_remap.push_back(vcount);
 					merged_normals.push_back(normals_ptr[j]);
 					merged_normals_counts.push_back(1);
@@ -696,6 +957,7 @@ void ImporterMesh::generate_lods(float p_normal_merge_angle, Array p_bone_transf
 				unique_vertices[v].push_back(Pair<int, int>(vcount, j));
 				vertex_inverse_remap.push_back(j);
 				merged_vertices.push_back(v);
+				merged_position_ids.push_back(vcount);
 				vertex_remap.push_back(vcount);
 				merged_normals.push_back(normals_ptr[j]);
 				merged_normals_counts.push_back(1);
@@ -756,6 +1018,64 @@ void ImporterMesh::generate_lods(float p_normal_merge_angle, Array p_bone_transf
 
 		print_verbose("LOD Generation: Triangles " + itos(index_count / 3) + ", vertices " + itos(vertex_count) + " (merged " + itos(merged_vertex_count) + ")" + (deformable ? ", deformable" : ""));
 
+		// Open borders. If they cannot move, the simplifier runs out of edges to collapse once mostly borders are left, however far away the
+		// mesh is. If they all move, separately simplified pieces come apart. So keep only the ones another piece may meet.
+		LocalVector<uint8_t> vertex_lock;
+		bool move_borders = false;
+		if (lod_border_mode != LOD_BORDER_LOCKED) {
+			LocalVector<uint8_t> open;
+			_find_open_edges(merged_position_ids.ptr(), merged_vertex_count, merged_indices.ptr(), index_count, open);
+			vertex_lock.resize_initialized(merged_vertex_count);
+
+			if (lod_border_mode == LOD_BORDER_AUTO) {
+				const Vector<Vector3> source_vertices = surfaces[i].arrays[RSE::ARRAY_VERTEX]; // Without the bone transforms, like the bounding box.
+				const LocalVector<uint8_t> &shared = lod_shared_borders[i];
+				const real_t side_tolerance = mesh_aabb.get_longest_axis_size() * real_t(1e-5);
+				const Vector3 aabb_end = mesh_aabb.get_end();
+
+				for (unsigned int j = 0; j < index_count; j++) {
+					if (!open[j]) {
+						continue;
+					}
+					const int a = merged_indices[j];
+					const int b = merged_indices[j % 3 == 2 ? j - 2 : j + 1];
+					const Vector3 &va = source_vertices[vertex_inverse_remap[a]];
+					const Vector3 &vb = source_vertices[vertex_inverse_remap[b]];
+
+					// An edge along a side of the bounding box may be where a larger surface was cut, with the neighbor in another file.
+					bool on_side = false;
+					for (int axis = 0; axis < 3; axis++) {
+						if (mesh_aabb.size[axis] <= side_tolerance * 2) {
+							continue; // Flat along this axis: every edge is on this side.
+						}
+						on_side = on_side || MAX(va[axis], vb[axis]) <= mesh_aabb.position[axis] + side_tolerance || MIN(va[axis], vb[axis]) >= aabb_end[axis] - side_tolerance;
+					}
+					for (int v : { a, b }) {
+						if (on_side || (!shared.is_empty() && shared[vertex_inverse_remap[v]])) {
+							vertex_lock[v] = 1; // meshopt_SimplifyVertex_Lock
+						}
+					}
+				}
+				// Vertices at one position move together; collect their locks on the first one.
+				for (unsigned int j = 0; j < merged_vertex_count; j++) {
+					vertex_lock[merged_position_ids[j]] |= vertex_lock[j];
+				}
+			}
+			for (unsigned int j = 0; j < index_count && !move_borders; j++) {
+				move_borders = open[j] && !vertex_lock[merged_position_ids[merged_indices[j]]];
+			}
+		}
+
+		const auto surface_area = [&](const int *p_indices, unsigned int p_count) {
+			double area = 0.0;
+			for (unsigned int j = 0; j < p_count; j += 3) {
+				const Vector3 &v0 = merged_vertices_ptr[p_indices[j]];
+				area += (merged_vertices_ptr[p_indices[j + 1]] - v0).cross(merged_vertices_ptr[p_indices[j + 2]] - v0).length();
+			}
+			return area;
+		};
+		double current_area = move_borders ? surface_area(merged_indices.ptr(), index_count) : 0.0;
+
 		const float max_mesh_error = 1.0f; // We only need LODs that can be selected by error threshold.
 		const unsigned min_target_indices = 12;
 
@@ -772,8 +1092,10 @@ void ImporterMesh::generate_lods(float p_normal_merge_angle, Array p_bone_transf
 
 			int simplify_options = SurfaceTool::SIMPLIFY_SPARSE; // Does not change appearance, but speeds up subsequent iterations.
 
-			// Lock geometric boundary in case the mesh is composed of multiple material subsets.
-			simplify_options |= SurfaceTool::SIMPLIFY_LOCK_BORDER;
+			if (!move_borders) {
+				// Lock geometric boundary in case the mesh is composed of multiple material subsets.
+				simplify_options |= SurfaceTool::SIMPLIFY_LOCK_BORDER;
+			}
 
 			if (allow_prune) {
 				// Remove small disconnected components.
@@ -794,7 +1116,7 @@ void ImporterMesh::generate_lods(float p_normal_merge_angle, Array p_bone_transf
 					merged_attribs_ptr,
 					sizeof(float) * attrib_count, // Attribute stride
 					attrib_weights, attrib_count,
-					nullptr, // Vertex lock
+					move_borders ? vertex_lock.ptr() : nullptr, // Vertex lock
 					target_index_count,
 					max_mesh_error,
 					simplify_options,
@@ -807,6 +1129,19 @@ void ImporterMesh::generate_lods(float p_normal_merge_angle, Array p_bone_transf
 				// to get one more slightly lower level if we retry without pruning.
 				allow_prune = false;
 				continue;
+			}
+
+			if (move_borders) {
+				// Leaves and other small open parts can shrink to nothing within the error limit, which makes a plant see-through from afar.
+				// If a step loses that much surface, do it again with the borders in place, and keep them there.
+				const double new_area = surface_area(new_indices.ptr(), new_index_count);
+				if (new_area < current_area * 0.75) {
+					print_verbose("  LOD borders locked: a step would keep only " + rtos(100.0 * new_area / current_area) + "% of the surface");
+					move_borders = false;
+					allow_prune = true;
+					continue;
+				}
+				current_area = new_area;
 			}
 
 			// Accumulate error over iterations. Usually, it's correct to use step_error as is; however, on coarse LODs, we may start
@@ -845,6 +1180,9 @@ void ImporterMesh::generate_lods(float p_normal_merge_angle, Array p_bone_transf
 
 		surfaces.write[i].lods.sort_custom<Surface::LODComparator>();
 	}
+
+	lod_shared_borders.clear();
+	lod_shared_borders_valid = false;
 }
 
 void ImporterMesh::_generate_lods_bind(float p_normal_merge_angle, float p_normal_split_angle, Array p_skin_pose_transform_array) {
@@ -1570,6 +1908,8 @@ void ImporterMesh::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_surface_material", "surface_idx", "material"), &ImporterMesh::set_surface_material);
 
 	ClassDB::bind_method(D_METHOD("generate_lods", "normal_merge_angle", "normal_split_angle", "bone_transform_array"), &ImporterMesh::_generate_lods_bind);
+	ClassDB::bind_method(D_METHOD("set_lod_border_mode", "mode"), &ImporterMesh::set_lod_border_mode);
+	ClassDB::bind_method(D_METHOD("get_lod_border_mode"), &ImporterMesh::get_lod_border_mode);
 	ClassDB::bind_method(D_METHOD("get_mesh", "base_mesh"), &ImporterMesh::get_mesh, DEFVAL(Ref<ArrayMesh>()));
 	ClassDB::bind_static_method("ImporterMesh", D_METHOD("from_mesh", "mesh"), &ImporterMesh::from_mesh);
 	ClassDB::bind_method(D_METHOD("clear"), &ImporterMesh::clear);
@@ -1581,4 +1921,8 @@ void ImporterMesh::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_lightmap_size_hint"), &ImporterMesh::get_lightmap_size_hint);
 
 	ADD_PROPERTY(PropertyInfo(Variant::DICTIONARY, "_data", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_NO_EDITOR | PROPERTY_USAGE_INTERNAL), "_set_data", "_get_data");
+
+	BIND_ENUM_CONSTANT(LOD_BORDER_LOCKED);
+	BIND_ENUM_CONSTANT(LOD_BORDER_AUTO);
+	BIND_ENUM_CONSTANT(LOD_BORDER_FREE);
 }
