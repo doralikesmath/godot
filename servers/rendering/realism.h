@@ -57,6 +57,7 @@ private:
 	std::atomic<int32_t> debug_view{ DEBUG_VIEW_NONE };
 	mutable Mutex params_mutex;
 	HashMap<StringName, float> params;
+	std::atomic<uint64_t> params_serial{ 0 }; // bumped by every set_param that changes a value and every clear_param
 	mutable Mutex stats_mutex;
 	HashMap<StringName, double> stats_values; // Written by the renderer each frame (e.g. RT scene stats).
 
@@ -90,6 +91,7 @@ public:
 
 	void set_param(const StringName &p_name, float p_value);
 	void clear_param(const StringName &p_name); // Back to the default (tools that undo a set_param).
+	uint64_t get_params_serial() const { return params_serial.load(); } // rt_ref_mode: restart the accumulation on any change
 	float get_param(const StringName &p_name, float p_default = 0.0f) const;
 
 	String get_status() const; // One line, for logs.

@@ -314,6 +314,15 @@ private:
 		SP_PASS_MAX
 	};
 	RID sp_pipelines[SP_PASS_MAX];
+	// rt_ref_mode (reference path tracer): the reflection shader's REF_PT variant (shader mode 2 * REFL_MAX + 4); per signal
+	// (0 = diffuse / the gather slot, 1 = specular / the reflection slot) the accumulation's camera, params serial and
+	// frame count.
+	RID ref_pipeline;
+	Transform3D ref_cam[2];
+	Projection ref_proj[2];
+	uint64_t ref_serial[2] = { ~0ull, ~0ull };
+	uint64_t ref_tlas_hash[2] = { 0, 0 };
+	uint32_t ref_count[2] = { 0, 0 };
 	RID sp_probe_buffer;
 	uint32_t sp_probe_capacity = 0;
 	uint32_t gx_local_count = 0; // ddgi_local_lights' lights in local_lights_buffer this frame, and their mode bits

@@ -2734,7 +2734,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	}
 
 	if (realism_gi_ready && !is_reflection_probe && rb_data.is_valid() && rb_data->has_normal_roughness() && Realism::get_singleton() &&
-			(Realism::get_singleton()->get_param("ddgi_gather", 0.0f) > 0.5f || (realism_gi->wc_screen_active() && Realism::get_singleton()->get_param("wc_screen", 0.0f) > 0.5f) || realism_gi->gx_mode() > 0)) {
+			(Realism::get_singleton()->get_param("ddgi_gather", 0.0f) > 0.5f || (realism_gi->wc_screen_active() && Realism::get_singleton()->get_param("wc_screen", 0.0f) > 0.5f) || realism_gi->gx_mode() > 0 || Realism::get_singleton()->get_param("rt_ref_mode", 0.0f) > 0.5f)) {
 		// Realism fork: RT final gather on top of the DDGI volume (plan #18 first version), or the world radiance
 		// cache's screen pass (wc_screen: per-pixel cache lookups through the same temporal / denoise passes).
 		RENDER_TIMESTAMP("Realism RT Gather");

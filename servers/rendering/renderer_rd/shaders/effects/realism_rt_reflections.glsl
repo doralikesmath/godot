@@ -284,6 +284,10 @@ void gx_count(uint p_slot, uint p_n) {
 	}
 }
 
+#ifdef REF_PT
+// rt_ref_mode: the reference path tracer's running mean (32-bit float, full internal resolution).
+layout(rgba32f, set = 1, binding = 19) uniform restrict image2D ref_accum;
+#endif
 #if defined(SP_TRACE) || defined(SP_INTEGRATE) || defined(SP_RESOLVE)
 #define SP_ANY
 // M0 arm S (gx_mode 2, screen probes): per probe SP_STRIDE vec4: 0 = world position + linear depth, 1 = normal + valid
@@ -399,6 +403,150 @@ uint gx_local_shadow_rays = 0u; // shadow rays of local lights at this invocatio
 #endif
 
 #include "realism_hit_inc.glsl"
+
+#ifdef REF_PT
+// ---- rt_ref_mode: reference path tracer (design ue-parity research/2026-12-24-specular-emitter-design.md, rev 3) ----
+// One dispatch per signal and frame at full internal resolution: the diffuse signal (the gather slot: irradiance / pi,
+// replacing the ambient) starts each path with a cosine direction around the pixel normal, the specular signal (the
+// reflection slot, blend weight 1 at every roughness) with a GGX VNDF sample of the pixel's lobe. The forward pass
+// applies the first surface's own (textured) BRDF and its analytic direct light as usual. Along the path every hit is
+// shaded by realism_shade_hit without any cache or volume (sun with a shadow ray, the local lights, the hit's emission),
+// the path continues with a cosine bounce weighted by the hit's albedo, Russian roulette after `bounces` bounces, at
+// most `max bounces`; misses read the sky with the sun's disc masked out (the sun is sampled at every hit). Emitters
+// are found by the path's rays (BRDF sampling only, unbiased, no MIS in this version). Fixed counts and guarded loops:
+// spp <= 4, bounces <= 16 per sample.
+// push constants: frame_index = frames since the accumulation reset (running mean), step_size = spp | bounces << 8 |
+// max bounces << 16 | specular << 24, max_roughness = ray length (m).
+uint ref_hash(uint x) {
+	x ^= x >> 16u;
+	x *= 0x7feb352du;
+	x ^= x >> 15u;
+	x *= 0x846ca68bu;
+	x ^= x >> 16u;
+	return x;
+}
+
+float ref_rand(inout uint s) {
+	s = ref_hash(s + 0x9e3779b9u);
+	return float(s >> 8u) * (1.0 / 16777216.0);
+}
+
+vec3 ref_cosine(vec3 n, inout uint s) {
+	vec3 tx = normalize(abs(n.y) < 0.99 ? cross(n, vec3(0.0, 1.0, 0.0)) : cross(n, vec3(1.0, 0.0, 0.0)));
+	vec3 ty = cross(n, tx);
+	float u1 = ref_rand(s);
+	float u2 = ref_rand(s);
+	float r = sqrt(u1);
+	float phi = 2.0 * M_PI * u2;
+	return normalize(tx * (r * cos(phi)) + ty * (r * sin(phi)) + n * sqrt(max(0.0, 1.0 - u1)));
+}
+
+// The sky in direction p_dir without the discs of the directional lights (they are sampled at every hit).
+vec3 ref_sky(vec3 p_dir) {
+	for (uint i = 0u; i < min(uint(frame.misc.x), uint(MAX_DIRECTIONAL_LIGHTS)); i++) {
+		vec3 L = normalize(mat3(frame.cam_to_world) * directional_lights.data[i].direction);
+		float half_angle = max(directional_lights.data[i].size, 0.53) * 0.5 * (M_PI / 180.0) * 1.5; // the drawn disc, with a margin
+		if (dot(p_dir, L) > cos(half_angle)) {
+			return vec3(0.0);
+		}
+	}
+	return sky_radiance(p_dir, 0.0);
+}
+
+void ref_main() {
+	const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(p, params.size))) {
+		return;
+	}
+	vec2 uv = (vec2(p) + 0.5) / vec2(params.size);
+	float depth = texelFetch(source_depth, p, 0).r;
+	if (depth <= 0.0) {
+		imageStore(ref_accum, p, vec4(0.0));
+		imageStore(out_radiance, p, vec4(0.0));
+		return;
+	}
+	vec3 view_pos = view_from_depth(uv, depth);
+	float lin_depth = -view_pos.z;
+	vec3 world_pos = (frame.cam_to_world * vec4(view_pos, 1.0)).xyz;
+	vec4 nr = normal_roughness_at(p);
+	vec3 n = normalize(mat3(frame.cam_to_world) * nr.xyz);
+	vec3 v = normalize(frame.cam_to_world[3].xyz - world_pos);
+	const uint spp = clamp(uint(params.step_size) & 0xFFu, 1u, 4u);
+	const uint bounces = clamp((uint(params.step_size) >> 8u) & 0xFFu, 1u, 16u);
+	const uint max_b = clamp((uint(params.step_size) >> 16u) & 0xFFu, bounces, 16u);
+	const bool spec = ((uint(params.step_size) >> 24u) & 1u) != 0u;
+	const float tmax = params.max_roughness;
+	vec3 sum = vec3(0.0);
+	for (uint s = 0u; s < spp; s++) {
+		uint seed = ref_hash(uint(p.x) * 1973u + uint(p.y) * 9277u + (params.frame_index * 4u + s) * 26699u + (spec ? 0x51ed27u : 0u));
+		vec3 dir;
+		if (spec) {
+			vec3 tx = normalize(abs(n.y) < 0.99 ? cross(n, vec3(0.0, 1.0, 0.0)) : cross(n, vec3(1.0, 0.0, 0.0)));
+			vec3 ty = cross(n, tx);
+			vec3 vt = vec3(dot(v, tx), dot(v, ty), dot(v, n));
+			float alpha = max(nr.w * nr.w, 0.001);
+			vec2 u = vec2(ref_rand(seed), ref_rand(seed));
+			vec3 h = sample_ggx_vndf(vt, alpha, u);
+			h = normalize(tx * h.x + ty * h.y + n * h.z);
+			dir = reflect(-v, h);
+			if (dot(dir, n) <= 0.0) {
+				dir = reflect(-v, n);
+			}
+		} else {
+			dir = ref_cosine(n, seed);
+		}
+		vec3 origin = world_pos + n * (frame.misc.y * (1.0 + 0.02 * lin_depth));
+		vec3 T = vec3(1.0);
+		vec3 L = vec3(0.0);
+		for (uint b = 0u; b < max_b; b++) {
+			rayQueryEXT rq;
+			rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0x05, origin, 0.0005, dir, tmax); // solid + emissive
+			TRACE_QUERY(rq);
+			if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+				L += T * ref_sky(dir);
+				break;
+			}
+			float t = rayQueryGetIntersectionTEXT(rq, true);
+			uint inst = uint(rayQueryGetIntersectionInstanceIdEXT(rq, true));
+			uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+			bool cached;
+			uint shadow_rays;
+			L += T * realism_shade_hit(origin, dir, t, inst, prim, ivec2(int(ref_hash(seed) & 0xFFFFu), int(b * 977u + s)), 1.0, cached, shadow_rays);
+			GIRecord rec = gi_records.data[inst];
+			vec3 hn = -dir;
+			if (rec.tri_offset != NO_NORMALS) {
+				vec3 no = oct_to_vec3(unpackSnorm2x16(tri_normals.data[rec.tri_offset + prim]));
+				hn = normalize(vec3(dot(rec.nx, no), dot(rec.ny, no), dot(rec.nz, no)));
+			}
+			if (dot(hn, dir) > 0.0) {
+				hn = -hn;
+			}
+			T *= rec.albedo;
+			if (b + 1u >= bounces) {
+				float q = clamp(max(T.r, max(T.g, T.b)), 0.05, 1.0);
+				if (ref_rand(seed) > q) {
+					break;
+				}
+				T /= q;
+			}
+			origin = origin + dir * t + hn * 0.01;
+			dir = ref_cosine(hn, seed);
+		}
+		sum += L;
+	}
+	vec3 smp = sum / float(spp);
+	if (any(isnan(smp)) || any(isinf(smp))) {
+		smp = vec3(0.0);
+	}
+	vec3 mean = smp;
+	if (params.frame_index > 0u) {
+		vec3 old = imageLoad(ref_accum, p).rgb;
+		mean = old + (smp - old) / float(params.frame_index + 1u);
+	}
+	imageStore(ref_accum, p, vec4(mean, 1.0));
+	imageStore(out_radiance, p, vec4(mean, 1.0));
+}
+#endif // REF_PT
 
 #ifdef SP_ANY
 // ---- M0 arm S: screen probes (gx_mode 2; design 2026-12-24-m0-gather-design.md sections 2.2 and 3) ----
@@ -681,6 +829,10 @@ void sp_main() {
 #endif // MODE_TRACE
 
 void main() {
+#ifdef REF_PT
+	ref_main();
+	return;
+#endif
 #ifdef SP_ANY
 	sp_main();
 	return;

@@ -92,6 +92,10 @@ vec3 realism_shade_hit(vec3 p_origin, vec3 p_dir, float p_t, uint p_inst, uint p
 	}
 #endif
 	if (cached) {
+#ifdef REF_PT
+	} else if (true) {
+		// rt_ref_mode (reference path tracer): no volume or sky ambient at the hit; the path's next bounce carries it.
+#endif
 	} else if (frame.misc.w > 0.5) {
 		light += ddgi_sample_irradiance(hit, hn, -p_dir).rgb * DDGI_VIEW_SCALE(ddgi);
 	} else {

@@ -1449,6 +1449,7 @@ bool RealismGI::reflections_supported() {
 	modes.push_back("\n#define MODE_TRACE\n#define GATHER\n#define SP_TRACE\n"); // 7-9: M0 arm S (gx_mode 2)
 	modes.push_back("\n#define MODE_TRACE\n#define GATHER\n#define SP_INTEGRATE\n");
 	modes.push_back("\n#define MODE_TRACE\n#define GATHER\n#define SP_RESOLVE\n");
+	modes.push_back("\n#define MODE_TRACE\n#define GATHER\n#define REF_PT\n"); // 10: rt_ref_mode
 	refl_shader.initialize(modes, octmap_array ? "\n#define USE_RADIANCE_OCTMAP_ARRAY\n" : "");
 	refl_version = refl_shader.version_create();
 	for (int i = 0; i < REFL_MAX; i++) {
@@ -1491,6 +1492,14 @@ bool RealismGI::reflections_supported() {
 			break;
 		}
 		sp_pipelines[i] = rd->compute_pipeline_create(s);
+	}
+	{
+		RID s = refl_shader.version_get_shader(refl_version, 2 * REFL_MAX + 1 + SP_PASS_MAX);
+		if (s.is_null()) {
+			ERR_PRINT("Realism rt_ref_mode: the reference path tracer failed to compile; rt_ref_mode stays off.");
+		} else {
+			ref_pipeline = rd->compute_pipeline_create(s);
+		}
 	}
 	refl_supported = true;
 	print_line("Realism RT reflections: ready (ray query, hit lighting).");
@@ -1566,6 +1575,125 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	const float scale = CLAMP(_p(p_gather ? "rt_gather_trace_scale" : "rt_refl_trace_scale", p_gather ? 0.5f : 1.0f), 0.25f, 1.0f);
 	// M0 gx arm P (gx_mode 1): half resolution (gx_rays_level 0) or quarter (1), whatever rt_gather_trace_scale is.
 	const int gx = p_gather ? gx_mode() : 0;
+	// rt_ref_mode 1: the reference path tracer (both signals; realism_rt_reflections.glsl REF_PT). Its own branch: full
+	// internal resolution, a 32-bit running mean restarted on any camera, parameter or RT scene change, no temporal or
+	// denoise pass.
+	if (int(_p("rt_ref_mode", 0.0f)) > 0 && ref_pipeline.is_valid()) {
+		const int sig = p_gather ? 0 : 1;
+		if (!p_rb->has_texture(scope, SNAME("ref_accum")) || p_rb->get_texture_format(scope, SNAME("ref_accum")).width != uint32_t(size.x) || p_rb->get_texture_format(scope, SNAME("ref_accum")).height != uint32_t(size.y)) {
+			p_rb->clear_context(scope);
+			const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+			RID a = p_rb->create_texture(scope, SNAME("ref_accum"), RD::DATA_FORMAT_R32G32B32A32_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size, 1, 1, true);
+			rd->texture_clear(a, Color(0, 0, 0, 0), 0, 1, 0, 1);
+			RID o = p_rb->create_texture(scope, SNAME("ref_out"), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size, 1, 1, true);
+			rd->texture_clear(o, Color(0, 0, 0, 0), 0, 1, 0, 1);
+			ref_count[sig] = 0;
+		}
+		const uint64_t serial = Realism::get_singleton() ? Realism::get_singleton()->get_params_serial() : 0;
+		const uint64_t th = p_rt->get_tlas_hash();
+		// The projection changes every frame by the TAA / MetalFX jitter (column 2, x and y): those two are compared loosely.
+		bool proj_same = true;
+		for (int c = 0; c < 4 && proj_same; c++) {
+			for (int r = 0; r < 4; r++) {
+				const float tol = (c == 2 && r < 2) ? 0.02f : 1e-5f;
+				if (Math::abs(p_projection.columns[c][r] - ref_proj[sig].columns[c][r]) > tol) {
+					proj_same = false;
+					break;
+				}
+			}
+		}
+		if (!(p_in.cam_transform == ref_cam[sig]) || !proj_same || serial != ref_serial[sig] || th != ref_tlas_hash[sig]) {
+			ref_count[sig] = 0;
+			ref_cam[sig] = p_in.cam_transform;
+			ref_proj[sig] = p_projection;
+			ref_serial[sig] = serial;
+			ref_tlas_hash[sig] = th;
+		}
+		ReflFrameUBO ubo = {};
+		MaterialStorage::store_camera(p_projection.inverse(), ubo.inv_projection);
+		MaterialStorage::store_transform(p_in.cam_transform, ubo.cam_to_world);
+		MaterialStorage::store_camera(p_prev_projection * Projection(p_prev_cam_transform.affine_inverse()), ubo.prev_world_to_clip);
+		_store_basis(p_in.sky_orientation.inverse(), ubo.sky_xform);
+		ubo.sky[0] = p_in.radiance_border_size;
+		ubo.sky[1] = p_in.ibl_exposure * _p("rt_refl_sky_gain", 1.0f);
+		ubo.sky[2] = _p("rt_refl_sky_max_lod", 6.0f);
+		ubo.sky[3] = p_in.radiance_valid ? 1.0f : 0.0f;
+		ubo.misc[0] = float(p_in.directional_light_count);
+		ubo.misc[1] = _p("rt_gather_normal_bias", 0.01f);
+		ubo.misc[2] = _p("rt_refl_max_distance", 100.0f);
+		ubo.misc[3] = ready ? 1.0f : 0.0f;
+		ubo.ambient[0] = p_in.ambient_color.r;
+		ubo.ambient[1] = p_in.ambient_color.g;
+		ubo.ambient[2] = p_in.ambient_color.b;
+		if (_p("gx_hit_local", 1.0f) > 0.5f) {
+			ubo.gx_ext[0] = gx_local_count;
+			ubo.gx_ext[1] = gx_local_mode;
+		}
+		rd->buffer_update(frame_ubo, 0, sizeof(ReflFrameUBO), &ubo);
+		ReflPushConstant pc = {};
+		pc.size[0] = size.x;
+		pc.size[1] = size.y;
+		pc.trace_size[0] = size.x;
+		pc.trace_size[1] = size.y;
+		pc.frame_index = ref_count[sig];
+		pc.trace_div = 1;
+		pc.max_roughness = MAX(_p("rt_ref_ray_length", 500.0f), 1.0f);
+		const uint32_t spp = uint32_t(CLAMP(int(_p("rt_ref_spp", 1.0f)), 1, 4));
+		const uint32_t bounces = uint32_t(CLAMP(int(_p("rt_ref_bounces", 4.0f)), 1, 16));
+		const uint32_t max_b = uint32_t(CLAMP(int(_p("rt_ref_max_bounces", 8.0f)), int(bounces), 16));
+		pc.step_size = int32_t(spp | (bounces << 8) | (max_b << 16) | (uint32_t(sig) << 24));
+		pc.rough_skip = 0x40000u; // GX_ON with hits H0: shaded hits with the local lights
+		RID mask_sampler = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED);
+		RID nearest = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+		RID linear_mip = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+		RID black = ts->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+		RID radiance = p_in.radiance_valid && p_in.radiance_texture.is_valid() ? p_in.radiance_texture : ts->texture_rd_get_default(octmap_array ? TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK : TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+		RID accum = p_rb->get_texture(scope, SNAME("ref_accum"));
+		RID out = p_rb->get_texture(scope, SNAME("ref_out"));
+		RENDER_TIMESTAMP(p_gather ? "Realism RT Reference Diffuse" : "Realism RT Reference Specular");
+		RD::ComputeListID rcl = rd->compute_list_begin();
+		RID sh = refl_shader.version_get_shader(refl_version, 2 * REFL_MAX + 1 + SP_PASS_MAX);
+		RD::Uniform u_tlas(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, tlas);
+		RD::Uniform u_out(RD::UNIFORM_TYPE_IMAGE, 1, out);
+		RD::Uniform u_rec(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, records_buffer);
+		RD::Uniform u_nrm(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, normals_buffer);
+		RD::Uniform u_midx(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, p_rt->get_masked_index_buffer());
+		RD::Uniform u_muv(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, p_rt->get_masked_uv_buffer());
+		RD::Uniform u_mrec(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, p_rt->get_masked_record_buffer());
+		RD::Uniform u_mtex(RD::UNIFORM_TYPE_TEXTURE, 7, p_rt->get_masked_textures_rd());
+		RD::Uniform u_msamp(RD::UNIFORM_TYPE_SAMPLER, 8, mask_sampler);
+		RD::Uniform u_irr(RD::UNIFORM_TYPE_TEXTURE, 9, ready && irradiance_atlas.is_valid() ? irradiance_atlas : black);
+		RD::Uniform u_dist(RD::UNIFORM_TYPE_TEXTURE, 10, ready && distance_atlas.is_valid() ? distance_atlas : black);
+		RD::Uniform u_pd(RD::UNIFORM_TYPE_TEXTURE, 11, ready && probe_data.is_valid() ? probe_data : black);
+		RD::Uniform u_lin(RD::UNIFORM_TYPE_SAMPLER, 12, linear_mip);
+		RD::Uniform u_rad(RD::UNIFORM_TYPE_TEXTURE, 13, radiance);
+		RD::Uniform u_lights(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 14, LightStorage::get_singleton()->get_directional_light_buffer());
+		RD::Uniform u_ddgi(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 15, params_ubo);
+		RD::Uniform u_gxc(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, gx_count_buffer);
+		RD::Uniform u_local(RD::UNIFORM_TYPE_STORAGE_BUFFER, 17, local_lights_buffer.is_valid() ? local_lights_buffer : records_buffer);
+		const RID ies = p_rt->get_ies_atlas();
+		RD::Uniform u_ies(RD::UNIFORM_TYPE_TEXTURE, 18, ies.is_valid() ? ies : ts->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE));
+		RD::Uniform u_acc(RD::UNIFORM_TYPE_IMAGE, 19, accum);
+		RD::Uniform u_wkeys(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, wc_keys);
+		RD::Uniform u_wcells(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, wc_cells);
+		rd->compute_list_bind_compute_pipeline(rcl, ref_pipeline);
+		{
+			RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, p_depth }));
+			RD::Uniform u_nr(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest, p_normal_roughness }));
+			RD::Uniform u_frame(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 2, frame_ubo);
+			rd->compute_list_bind_uniform_set(rcl, cache->get_cache(sh, 0, u_depth, u_nr, u_frame), 0);
+		}
+		rd->compute_list_bind_uniform_set(rcl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi, u_gxc, u_local, u_ies, u_acc), 1);
+		rd->compute_list_bind_uniform_set(rcl, cache->get_cache(sh, 2, u_wkeys, u_wcells), 2);
+		rd->compute_list_set_push_constant(rcl, &pc, sizeof(ReflPushConstant));
+		rd->compute_list_dispatch_threads(rcl, size.x, size.y, 1);
+		rd->compute_list_end();
+		ref_count[sig] = MIN(ref_count[sig] + 1, 0x7FFFFFFFu);
+		if (Realism *rs = Realism::get_singleton()) {
+			rs->set_stat(p_gather ? "ref_frames_diffuse" : "ref_frames_specular", ref_count[sig]);
+		}
+		return out;
+	}
 	// Arm S (gx_mode 2): its resolve writes the half-resolution texture whatever the level; gx_rays_level sets the rays per
 	// probe instead (8 x 8 at 0, 4 x 4 at 1). One probe per 16 x 16 tile.
 	const uint32_t div = gx == 1 ? (_p("gx_rays_level", 0.0f) > 0.5f ? 4u : 2u) : (gx == 2 ? 2u : (scale <= 0.75f ? 2u : 1u));
@@ -1613,7 +1741,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	ubo.ambient[2] = p_in.ambient_color.b;
 	if (p_gather) {
 		ubo.misc[1] = _p("rt_gather_normal_bias", 0.01f);
-		if (gx_mode() > 0 && _p("gx_hit_local", 1.0f) > 0.5f) {
+		if ((gx_mode() > 0 || _p("rt_ref_mode", 0.0f) > 0.5f) && _p("gx_hit_local", 1.0f) > 0.5f) {
 			// M0: shaded gather hits take the local lights as the world cache's relight does (ddgi_local_lights; none
 			// when it is 0, as for the cache).
 			ubo.gx_ext[0] = gx_local_count;

@@ -225,6 +225,7 @@ void Realism::load_settings() {
 			mask = 0;
 			MutexLock lock(params_mutex);
 			params.clear();
+			params_serial++;
 		} else if (!preset.is_empty()) {
 			bool known = false;
 			for (const RealismPreset &p : _presets) {
@@ -286,12 +287,18 @@ void Realism::set_debug_view(DebugView p_view) {
 
 void Realism::set_param(const StringName &p_name, float p_value) {
 	MutexLock lock(params_mutex);
+	const float *old = params.getptr(p_name);
+	if (old == nullptr || *old != p_value) {
+		params_serial++;
+	}
 	params[p_name] = p_value;
 }
 
 void Realism::clear_param(const StringName &p_name) {
 	MutexLock lock(params_mutex);
-	params.erase(p_name);
+	if (params.erase(p_name)) {
+		params_serial++;
+	}
 }
 
 float Realism::get_param(const StringName &p_name, float p_default) const {
