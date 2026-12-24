@@ -1080,6 +1080,14 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 	if (_p("ddgi_area_segments", 0.0f) > 0.5f) {
 		u.misc[3] |= 64u; // DDGI_FLAG_AREA_SEGMENTS (realism_gi.glsl local_light_unshadowed)
 	}
+	// rt_ref_mode = 1: the scene shader takes the reference's gather everywhere (no fade to the original ambient outside
+	// the volume's grid: the reference needs no volume). rt_ref_term (bits 18-20, scene shader): draw one lighting term
+	// only, to compare with Cycles' light passes: 1 direct (sun and local lights, diffuse + specular), 2 diffuse indirect
+	// (the ambient / gather), 3 specular indirect (reflections), 4 emission, 5 everything but emission.
+	if (_p("rt_ref_mode", 0.0f) > 0.5f) {
+		u.misc[3] |= 128u; // DDGI_FLAG_REF
+	}
+	u.misc[3] |= uint32_t(CLAMP(int(_p("rt_ref_term", 0.0f) + 0.5f), 0, 7)) << 18;
 	u.local[3] = 1.0f;
 	if (_p("ddgi_unexposed", 0.0f) > 0.5f) {
 		const float inv = 1.0f / MAX(p_in.exposure, 1e-6f);
@@ -1580,6 +1588,10 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	// denoise pass.
 	if (int(_p("rt_ref_mode", 0.0f)) > 0 && ref_pipeline.is_valid()) {
 		const int sig = p_gather ? 0 : 1;
+		if (ref_states.size() > 64) {
+			ref_states.clear(); // render buffers freed since (keys are their addresses)
+		}
+		RefState &st = ref_states[uint64_t(uintptr_t(p_rb.ptr())) * 2u + uint64_t(sig)];
 		if (!p_rb->has_texture(scope, SNAME("ref_accum")) || p_rb->get_texture_format(scope, SNAME("ref_accum")).width != uint32_t(size.x) || p_rb->get_texture_format(scope, SNAME("ref_accum")).height != uint32_t(size.y)) {
 			p_rb->clear_context(scope);
 			const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
@@ -1587,7 +1599,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 			rd->texture_clear(a, Color(0, 0, 0, 0), 0, 1, 0, 1);
 			RID o = p_rb->create_texture(scope, SNAME("ref_out"), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size, 1, 1, true);
 			rd->texture_clear(o, Color(0, 0, 0, 0), 0, 1, 0, 1);
-			ref_count[sig] = 0;
+			st.count = 0;
 		}
 		const uint64_t serial = Realism::get_singleton() ? Realism::get_singleton()->get_params_serial() : 0;
 		const uint64_t th = p_rt->get_tlas_hash();
@@ -1596,18 +1608,23 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		for (int c = 0; c < 4 && proj_same; c++) {
 			for (int r = 0; r < 4; r++) {
 				const float tol = (c == 2 && r < 2) ? 0.02f : 1e-5f;
-				if (Math::abs(p_projection.columns[c][r] - ref_proj[sig].columns[c][r]) > tol) {
+				if (Math::abs(p_projection.columns[c][r] - st.proj.columns[c][r]) > tol) {
 					proj_same = false;
 					break;
 				}
 			}
 		}
-		if (!(p_in.cam_transform == ref_cam[sig]) || !proj_same || serial != ref_serial[sig] || th != ref_tlas_hash[sig]) {
-			ref_count[sig] = 0;
-			ref_cam[sig] = p_in.cam_transform;
-			ref_proj[sig] = p_projection;
-			ref_serial[sig] = serial;
-			ref_tlas_hash[sig] = th;
+		const bool r_cam = !(p_in.cam_transform == st.cam), r_par = serial != st.serial, r_tlas = th != st.tlas_hash;
+		if (r_cam || !proj_same || r_par || r_tlas) {
+			ref_resets[0] += r_cam ? 1 : 0; // which change restarted the mean (stats ref_resets_*)
+			ref_resets[1] += proj_same ? 0 : 1;
+			ref_resets[2] += r_par ? 1 : 0;
+			ref_resets[3] += r_tlas ? 1 : 0;
+			st.count = 0;
+			st.cam = p_in.cam_transform;
+			st.proj = p_projection;
+			st.serial = serial;
+			st.tlas_hash = th;
 		}
 		ReflFrameUBO ubo = {};
 		MaterialStorage::store_camera(p_projection.inverse(), ubo.inv_projection);
@@ -1635,7 +1652,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		pc.size[1] = size.y;
 		pc.trace_size[0] = size.x;
 		pc.trace_size[1] = size.y;
-		pc.frame_index = ref_count[sig];
+		pc.frame_index = st.count;
 		pc.trace_div = 1;
 		pc.max_roughness = MAX(_p("rt_ref_ray_length", 500.0f), 1.0f);
 		const uint32_t spp = uint32_t(CLAMP(int(_p("rt_ref_spp", 1.0f)), 1, 4));
@@ -1690,9 +1707,13 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		rd->compute_list_set_push_constant(rcl, &pc, sizeof(ReflPushConstant));
 		rd->compute_list_dispatch_threads(rcl, size.x, size.y, 1);
 		rd->compute_list_end();
-		ref_count[sig] = MIN(ref_count[sig] + 1, 0x7FFFFFFFu);
+		st.count = MIN(st.count + 1, 0x7FFFFFFFu);
 		if (Realism *rs = Realism::get_singleton()) {
-			rs->set_stat(p_gather ? "ref_frames_diffuse" : "ref_frames_specular", ref_count[sig]);
+			rs->set_stat(p_gather ? "ref_frames_diffuse" : "ref_frames_specular", st.count);
+			rs->set_stat("ref_resets_cam", ref_resets[0]);
+			rs->set_stat("ref_resets_proj", ref_resets[1]);
+			rs->set_stat("ref_resets_params", ref_resets[2]);
+			rs->set_stat("ref_resets_tlas", ref_resets[3]);
 		}
 		return out;
 	}

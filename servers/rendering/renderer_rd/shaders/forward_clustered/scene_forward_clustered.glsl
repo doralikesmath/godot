@@ -2456,7 +2456,7 @@ void fragment_shader(in SceneData scene_data) {
 				// No volume sample here (8 probes): only its coverage (fading to the original ambient outside the grid).
 				vec3 grid_max = ddgi.grid_origin.xyz + vec3(ddgi.grid_counts.xyz - 1) * ddgi.grid_spacing.xyz;
 				vec3 outside = max(max(ddgi.grid_origin.xyz - ddgi_pos, ddgi_pos - grid_max), vec3(0.0)) / ddgi.grid_spacing.xyz;
-				ambient_light = mix(ambient_light, rtg.rgb, 1.0 - clamp(max(outside.x, max(outside.y, outside.z)), 0.0, 1.0));
+				ambient_light = (ddgi.misc.w & DDGI_FLAG_REF) != 0u ? rtg.rgb : mix(ambient_light, rtg.rgb, 1.0 - clamp(max(outside.x, max(outside.y, outside.z)), 0.0, 1.0));
 			} else {
 				vec3 ddgi_normal = normalize(mat3(inv_view_matrix) * indirect_normal);
 				vec3 ddgi_view = normalize(mat3(inv_view_matrix) * view);
@@ -3480,6 +3480,21 @@ void fragment_shader(in SceneData scene_data) {
 	//restore fog
 	fog = vec4(unpackHalf2x16(fog_rg), unpackHalf2x16(fog_ba));
 #endif //!FOG_DISABLED
+
+#if !defined(MODE_UNSHADED) && !defined(MODE_RENDER_DEPTH)
+	if (bool(scene_data.flags & SCENE_DATA_FLAGS_REALISM_DDGI)) {
+		// rt_ref_term: one lighting term only (Cycles light passes: 1 = DiffDir + GlossDir of the sun and lamps, 2 = the
+		// rest of the diffuse, 3 = the rest of the glossy, 4 = Emit, 5 = all but Emit).
+		const uint term = DDGI_TERM(realism_ddgi_block.data);
+		if (term != 0u) {
+			emission = (term == 4u) ? emission : vec3(0.0);
+			diffuse_light = (term == 1u || term == 5u) ? diffuse_light : vec3(0.0);
+			direct_specular_light = (term == 1u || term == 5u) ? direct_specular_light : vec3(0.0);
+			ambient_light = (term == 2u || term == 5u) ? ambient_light : vec3(0.0);
+			indirect_specular_light = (term == 3u || term == 5u) ? indirect_specular_light : vec3(0.0);
+		}
+	}
+#endif
 
 #ifdef MODE_SEPARATE_SPECULAR
 

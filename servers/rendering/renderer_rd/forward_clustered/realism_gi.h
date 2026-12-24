@@ -318,11 +318,17 @@ private:
 	// (0 = diffuse / the gather slot, 1 = specular / the reflection slot) the accumulation's camera, params serial and
 	// frame count.
 	RID ref_pipeline;
-	Transform3D ref_cam[2];
-	Projection ref_proj[2];
-	uint64_t ref_serial[2] = { ~0ull, ~0ull };
-	uint64_t ref_tlas_hash[2] = { 0, 0 };
-	uint32_t ref_count[2] = { 0, 0 };
+	// rt_ref_mode state per render-buffer set and signal (the main view's mean must not restart when a reflection probe
+	// or another viewport renders with its own camera in between).
+	struct RefState {
+		Transform3D cam;
+		Projection proj;
+		uint64_t serial = ~0ull;
+		uint64_t tlas_hash = 0;
+		uint32_t count = 0;
+	};
+	HashMap<uint64_t, RefState> ref_states;
+	uint32_t ref_resets[4] = { 0, 0, 0, 0 };
 	RID sp_probe_buffer;
 	uint32_t sp_probe_capacity = 0;
 	uint32_t gx_local_count = 0; // ddgi_local_lights' lights in local_lights_buffer this frame, and their mode bits
