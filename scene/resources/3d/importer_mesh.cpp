@@ -1132,7 +1132,7 @@ void ImporterMesh::generate_lods(float p_normal_merge_angle, Array p_bone_transf
 			}
 			movable_parts = part_limit.size();
 		}
-		bool step_repeated = false;
+		int step_repeats = 0;
 
 		const float max_mesh_error = 1.0f; // We only need LODs that can be selected by error threshold.
 		const unsigned min_target_indices = 12;
@@ -1217,14 +1217,18 @@ void ImporterMesh::generate_lods(float p_normal_merge_angle, Array p_bone_transf
 						}
 					}
 					move_borders = movable_parts > 0;
-					// Repeat the step with the borders of these parts in place, unless they are only crumbs of the whole.
-					if (!step_repeated && lost > total_area * 0.001) {
-						step_repeated = true;
+					// Repeat the step with the borders of these parts in place, unless they are only crumbs of the whole. The simplifier may then
+					// take the triangles from other parts; if that goes on, keep all borders in place.
+					if (lost > total_area * 0.001) {
+						step_repeats++;
+						if (step_repeats > 4) {
+							move_borders = false;
+						}
 						allow_prune = true;
 						continue;
 					}
 				}
-				step_repeated = false;
+				step_repeats = 0;
 				SWAP(part_area, new_part_area);
 			}
 
