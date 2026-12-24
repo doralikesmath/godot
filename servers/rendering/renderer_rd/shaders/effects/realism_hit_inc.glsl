@@ -111,9 +111,17 @@ vec3 realism_shade_hit(vec3 p_origin, vec3 p_dir, float p_t, uint p_inst, uint p
 	// View-only emitters: diffuse GI (and so the world cache) leaves them out; the reflection trace adds them, cached hits
 	// too, scaled by the share of the highlight the reflection carries at this pixel's roughness.
 	const bool view_only = (rec.flags & 2u) != 0u;
+#ifdef REF_PT
+	// rt_ref_mode: every emitter (view-only ones too) adds its emission x the camera's exposure (pad0's bits), whatever
+	// ddgi_emissive / rt_refl_emissive are: in Cycles every emissive surface lights the scene.
+	const bool add = true;
+	if ((rec.emission_rg | rec.emission_b) != 0u) {
+		const float gain = uintBitsToFloat(params.pad0);
+#else
 	const bool add = view_only ? (params.rough_skip & RT_REFL_VIEW) != 0u : (cached ? (refl_emit && ddgi.extra.y <= 0.0) : (refl_emit || ddgi.extra.y > 0.0));
 	if (add && (rec.emission_rg | rec.emission_b) != 0u) {
 		const float gain = view_only ? uintBitsToFloat(params.pad0) * (1.0 - smoothstep(REALISM_EMITTER_SPEC_LO, REALISM_EMITTER_SPEC_HI, p_rough)) : (refl_emit ? uintBitsToFloat(params.pad0) : ddgi.extra.y / max(ddgi.local.w, 1e-20));
+#endif
 		radiance += vec3(unpackHalf2x16(rec.emission_rg), unpackHalf2x16(rec.emission_b).x) * gain;
 	}
 	const uint dbg = (params.rough_skip & RT_REFL_DEBUG) >> 16u;

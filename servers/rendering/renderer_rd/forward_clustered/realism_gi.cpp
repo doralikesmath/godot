@@ -1643,6 +1643,8 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		const uint32_t max_b = uint32_t(CLAMP(int(_p("rt_ref_max_bounces", 8.0f)), int(bounces), 16));
 		pc.step_size = int32_t(spp | (bounces << 8) | (max_b << 16) | (uint32_t(sig) << 24));
 		pc.rough_skip = 0x40000u; // GX_ON with hits H0: shaded hits with the local lights
+		const float ref_gain = p_in.exposure; // the hits' emission x the camera's exposure (pad0 = last_step's bits)
+		memcpy(&pc.last_step, &ref_gain, sizeof(float));
 		RID mask_sampler = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED);
 		RID nearest = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 		RID linear_mip = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
