@@ -1695,7 +1695,8 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 			if (len > 0.0f) {
 				pc.max_roughness = MAX(len, 0.1f);
 			}
-			pc.temporal_alpha = CLAMP(_p(gx == 2 ? "gx_temporal_alpha_s" : "gx_temporal_alpha_p", 0.1f), 0.01f, 1.0f);
+			// Down to 0.002 for converged ceiling runs (static camera; RGBA16F history steps stay above its rounding at >= 0.002).
+			pc.temporal_alpha = CLAMP(_p(gx == 2 ? "gx_temporal_alpha_s" : "gx_temporal_alpha_p", 0.1f), 0.002f, 1.0f);
 			pc.rough_skip |= 0x40000u;
 			if (len > 0.0f) {
 				pc.rough_skip |= 0x80000u;
