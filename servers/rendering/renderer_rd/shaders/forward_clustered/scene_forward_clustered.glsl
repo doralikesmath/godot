@@ -1395,6 +1395,7 @@ void fragment_shader(in SceneData scene_data) {
 	float anisotropy = 0.0;
 	vec2 anisotropy_flow = vec2(1.0, 0.0);
 	vec3 energy_compensation = vec3(1.0);
+	bool realism_spec_exact = false; // rt_ref_exact: the RT reflection already holds the BRDF-weighted specular (alpha 2)
 	vec4 fog = vec4(0.0, 0.0, 0.0, 1.0);
 #if defined(CUSTOM_RADIANCE_USED)
 	vec4 custom_radiance = vec4(0.0);
@@ -2578,11 +2579,12 @@ void fragment_shader(in SceneData scene_data) {
 			if (clearcoat >= 0.5) {
 				// The trace followed the coat's lobe (normal-roughness pass above): it is the coat's reflection; the
 				// rougher base keeps its probe / SSR specular.
-				cc_specular_light = mix(cc_specular_light, rtr.rgb, rtr.a);
+				cc_specular_light = mix(cc_specular_light, rtr.rgb, min(rtr.a, 1.0)); // (rt_ref_exact pixels: approximate here)
 				rtr.a = 0.0;
 			}
 #endif
-			indirect_specular_light = mix(indirect_specular_light, rtr.rgb, rtr.a);
+			realism_spec_exact = rtr.a > 1.5;
+			indirect_specular_light = mix(indirect_specular_light, rtr.rgb, min(rtr.a, 1.0));
 		}
 #ifdef REALISM_RAY_QUERY
 		// Realism fork: transparent surfaces (glass) trace their own mirror reflection (no screen buffer to use).
@@ -2623,7 +2625,7 @@ void fragment_shader(in SceneData scene_data) {
 
 		// cheap luminance approximation
 		float f90 = clamp(50.0 * f0.g, metallic, 1.0);
-		indirect_specular_light *= energy_compensation * ((f90 - f0) * envBRDF.x + f0 * envBRDF.y);
+		indirect_specular_light *= realism_spec_exact ? energy_compensation : energy_compensation * ((f90 - f0) * envBRDF.x + f0 * envBRDF.y);
 
 #ifdef LIGHT_CLEARCOAT_USED
 		float geo_NdotV = max(dot(geo_normal, view), 0.0001); // We want to use geometric normal, not normal_map

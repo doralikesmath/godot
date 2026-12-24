@@ -1920,7 +1920,9 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		const uint32_t spp = uint32_t(CLAMP(int(_p("rt_ref_spp", 1.0f)), 1, 4));
 		const uint32_t bounces = uint32_t(CLAMP(int(_p("rt_ref_bounces", 4.0f)), 1, 16));
 		const uint32_t max_b = uint32_t(CLAMP(int(_p("rt_ref_max_bounces", 8.0f)), int(bounces), 16));
-		pc.step_size = int32_t(spp | (bounces << 8) | (max_b << 16) | (uint32_t(sig) << 24) | (uint32_t(CLAMP(int(_p("rt_ref_debug", 0.0f)), 0, 3)) << 25) | (_p("rt_ref_far", 0.0f) > 0.5f ? (1u << 27) : 0u));
+		pc.step_size = int32_t(spp | (bounces << 8) | (max_b << 16) | (uint32_t(sig) << 24) | (uint32_t(CLAMP(int(_p("rt_ref_debug", 0.0f)), 0, 3)) << 25) | (_p("rt_ref_far", 0.0f) > 0.5f ? (1u << 30) : 0u) |
+				(_p("rt_ref_exact", 0.0f) > 0.5f ? (1u << 28) : 0u) | (_p("rt_ref_cycles_side", 0.0f) > 0.5f ? (1u << 29) : 0u) |
+				(_p("rt_ref_furnace", 0.0f) > 0.5f ? (1u << 31) : 0u));
 		pc.rough_skip = 0x40000u; // GX_ON with hits H0: shaded hits with the local lights
 		const float ref_gain = p_in.exposure; // the hits' emission x the camera's exposure (pad0 = last_step's bits)
 		memcpy(&pc.last_step, &ref_gain, sizeof(float));

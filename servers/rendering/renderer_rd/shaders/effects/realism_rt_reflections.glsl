@@ -602,13 +602,43 @@ void ref_main() {
 	const bool spec = ((uint(params.step_size) >> 24u) & 1u) != 0u;
 	// rt_ref_far 1 (ablation): the path ends at its first hit, which takes the DDGI volume's irradiance for everything
 	// beyond (the real-time hit shading's far bounce) instead of further bounces.
-	const bool far_ddgi = ((uint(params.step_size) >> 27u) & 1u) != 0u && frame.misc.w > 0.5;
+	const bool far_ddgi = ((uint(params.step_size) >> 30u) & 1u) != 0u && frame.misc.w > 0.5;
+	// rt_ref_exact 1: the first hit's specular as one VNDF draw weighted by F x G2 / G1 with the surface's own F0 (from
+	// a camera ray into the TLAS: its hit material), written with alpha 2 so the scene shader applies no split-sum
+	// factor; pixels whose camera ray finds another surface keep the split-sum form. rt_ref_cycles_side 1: samples
+	// below the geometric plane carry nothing (Cycles' bsdf_*_sample return no sample there) instead of being
+	// redrawn / mirrored. rt_ref_furnace 1: every first ray sees radiance 1 (white furnace; no tracing).
+	const bool exact_on = ((uint(params.step_size) >> 28u) & 1u) != 0u;
+	const bool cyc_side = ((uint(params.step_size) >> 29u) & 1u) != 0u;
+	const bool furnace = ((uint(params.step_size) >> 31u) & 1u) != 0u;
+	bool exact = false;
+	vec3 f0p = vec3(0.04);
+	if (spec && exact_on) {
+		vec3 cam = frame.cam_to_world[3].xyz;
+		float dist = length(world_pos - cam);
+		vec3 cd0 = (world_pos - cam) / max(dist, 1e-6);
+		rayQueryEXT pq;
+		rayQueryInitializeEXT(pq, tlas, gl_RayFlagsNoneEXT, 0x05, cam, 0.0, cd0, dist * 1.05 + 0.05);
+		TRACE_QUERY(pq);
+		if (rayQueryGetIntersectionTypeEXT(pq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+			float pt = rayQueryGetIntersectionTEXT(pq, true);
+			if (abs(pt - dist) < 0.01 * dist + 0.01) {
+				uint pinst = uint(rayQueryGetIntersectionInstanceIdEXT(pq, true));
+				uint pprim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(pq, true));
+				GIRecord prec = gi_records.data[pinst];
+				RefMat pm = ref_material(pinst, pprim, rayQueryGetIntersectionBarycentricsEXT(pq, true), dist * 0.002, prec, n);
+				f0p = mix(vec3(0.16 * pm.specular * pm.specular), pm.base, pm.metal);
+				exact = true;
+			}
+		}
+	}
 	const float tmax = params.max_roughness;
 	const float gain = uintBitsToFloat(params.pad0); // emission x the camera's exposure
 	vec3 sum = vec3(0.0);
 	for (uint s = 0u; s < spp; s++) {
 		uint seed = ref_hash(uint(p.x) * 1973u + uint(p.y) * 9277u + (params.frame_index * 4u + s) * 26699u + (spec ? 0x51ed27u : 0u));
 		vec3 dir;
+		vec3 w0 = vec3(1.0); // the first direction's weight (rt_ref_exact: F x G2 / G1; 0: no sample)
 		float spread; // the ray cone's spread (radians) for the texture LOD
 		if (spec) {
 			vec3 tx = normalize(abs(n.y) < 0.99 ? cross(n, vec3(0.0, 1.0, 0.0)) : cross(n, vec3(1.0, 0.0, 0.0)));
@@ -619,26 +649,51 @@ void ref_main() {
 			// split-sum BRDF multiplies is the mean over the lobe's directions above the horizon. (Replacing them by the
 			// mirror direction put sharp mirror images on rough floors seen at grazing angles.)
 			dir = reflect(-v, n);
-			for (uint k = 0u; k < 8u; k++) {
+			if (exact) {
+				// One draw: below the horizon (shading or geometric) the sample is 0 (G2 = 0); else F x G2 / G1.
 				vec2 u = vec2(ref_rand(seed), ref_rand(seed));
 				vec3 h = sample_ggx_vndf(vt, alpha, u);
 				h = normalize(tx * h.x + ty * h.y + n * h.z);
-				vec3 d = reflect(-v, h);
-				if (dot(d, n) > 0.0 && dot(d, ng) > 0.0) {
-					dir = d;
-					break;
+				dir = reflect(-v, h);
+				float nl = dot(dir, n), nv = max(dot(v, n), 1e-4);
+				if (nl <= 0.0 || dot(dir, ng) <= 0.0) {
+					w0 = vec3(0.0);
+				} else {
+					float a2 = alpha * alpha;
+					float lv = 0.5 * (sqrt(1.0 + a2 * (1.0 - nv * nv) / (nv * nv)) - 1.0);
+					float ll = 0.5 * (sqrt(1.0 + a2 * (1.0 - nl * nl) / (nl * nl)) - 1.0);
+					w0 = ref_fresnel(f0p, dot(v, h)) * ((1.0 + lv) / (1.0 + lv + ll));
+				}
+			} else {
+				for (uint k = 0u; k < 8u; k++) {
+					vec2 u = vec2(ref_rand(seed), ref_rand(seed));
+					vec3 h = sample_ggx_vndf(vt, alpha, u);
+					h = normalize(tx * h.x + ty * h.y + n * h.z);
+					vec3 d = reflect(-v, h);
+					if (dot(d, n) > 0.0 && dot(d, ng) > 0.0) {
+						dir = d;
+						break;
+					}
 				}
 			}
 			spread = max(alpha, 0.002);
 		} else {
 			dir = ref_cosine(n, seed);
 			if (dot(dir, ng) <= 0.0) {
-				dir = dir - 2.0 * dot(dir, ng) * ng; // mirrored above the geometric plane
+				if (cyc_side) {
+					w0 = vec3(0.0);
+				} else {
+					dir = dir - 2.0 * dot(dir, ng) * ng; // mirrored above the geometric plane
+				}
 			}
 			spread = 0.5;
 		}
+		if (furnace || all(equal(w0, vec3(0.0)))) {
+			sum += furnace ? w0 : vec3(0.0);
+			continue;
+		}
 		vec3 origin = world_pos + ng * (frame.misc.y * (1.0 + 0.02 * lin_depth));
-		vec3 T = vec3(1.0);
+		vec3 T = w0;
 		vec3 L = vec3(0.0);
 		float width = lin_depth * 0.002; // the camera pixel's footprint at the first surface
 		for (uint b = 0u; b < max_b; b++) {
@@ -730,6 +785,9 @@ void ref_main() {
 			} else {
 				nd = ref_cosine(ns, seed);
 				if (dot(gn, nd) <= 0.0) {
+					if (cyc_side) {
+						break; // Cycles: no sample below the geometric plane
+					}
 					nd = nd - 2.0 * dot(nd, gn) * gn; // a shading-normal sample below the geometric plane, mirrored above it
 				}
 				T *= cd / (1.0 - ps);
@@ -765,7 +823,7 @@ void ref_main() {
 		mean = old + (smp - old) / float(params.frame_index + 1u);
 	}
 	imageStore(ref_accum, p, vec4(mean, 1.0));
-	imageStore(out_radiance, p, vec4(mean, 1.0));
+	imageStore(out_radiance, p, vec4(mean, exact ? 2.0 : 1.0)); // alpha 2: the BRDF is in it (rt_ref_exact)
 }
 #endif // REF_PT
 
