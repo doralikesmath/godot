@@ -846,6 +846,22 @@ void RealismGI::_hm_material(RID p_material, HMRecord &r_rec) {
 		r_rec.uv[2] = Vector3(uo).x;
 		r_rec.uv[3] = Vector3(uo).y;
 	}
+	// Emission with a texture: the colour x energy here, the texel at the hit (the GI record keeps the texture's mean,
+	// which lit a lamp's whole surface, its dark metal bracket included, as bright as its shade: bi_floor / bi_dining
+	// sconces, 2026-12-25). As _material_info: a black colour adds the texture, otherwise it multiplies it.
+	const RID et = tex("texture_emission");
+	Variant ev = param("emission");
+	if (et.is_valid() && ev.get_type() == Variant::COLOR && sd->uniforms.has(StringName("emission_energy"))) {
+		Color e = Color(ev).srgb_to_linear();
+		if (e.r + e.g + e.b < 1e-4f) {
+			e = Color(1, 1, 1);
+		}
+		const float k = num("emission_energy", 1.0f);
+		r_rec.emission[0] = MAX(e.r * k, 0.0f);
+		r_rec.emission[1] = MAX(e.g * k, 0.0f);
+		r_rec.emission[2] = MAX(e.b * k, 0.0f);
+		r_rec.emission_tex = _hm_texture_slot(et, true);
+	}
 }
 
 bool RealismGI::_refresh_changed_materials() {
@@ -1820,6 +1836,65 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	const float scale = CLAMP(_p(p_gather ? "rt_gather_trace_scale" : "rt_refl_trace_scale", p_gather ? 0.5f : 1.0f), 0.25f, 1.0f);
 	// M0 gx arm P (gx_mode 1): half resolution (gx_rays_level 0) or quarter (1), whatever rt_gather_trace_scale is.
 	const int gx = p_gather ? gx_mode() : 0;
+	// The reference estimator's dispatch (realism_rt_reflections.glsl REF_PT): rt_ref_mode's running mean at full
+	// resolution.
+	auto ref_dispatch = [&](RID p_out, RID p_accum, const ReflPushConstant &p_pc, const Size2i &p_threads) {
+		RID mask_sampler = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED);
+		RID nearest = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+		RID linear_mip = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+		RID black = ts->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+		RID radiance = p_in.radiance_valid && p_in.radiance_texture.is_valid() ? p_in.radiance_texture : ts->texture_rd_get_default(octmap_array ? TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK : TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+		RID out = p_out;
+		RID accum = p_accum;
+		RD::ComputeListID rcl = rd->compute_list_begin();
+		RID sh = refl_shader.version_get_shader(refl_version, 2 * REFL_MAX + 1 + SP_PASS_MAX);
+		RD::Uniform u_tlas(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, tlas);
+		RD::Uniform u_out(RD::UNIFORM_TYPE_IMAGE, 1, out);
+		RD::Uniform u_rec(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, records_buffer);
+		RD::Uniform u_nrm(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, normals_buffer);
+		RD::Uniform u_midx(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, p_rt->get_masked_index_buffer());
+		RD::Uniform u_muv(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, p_rt->get_masked_uv_buffer());
+		RD::Uniform u_mrec(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, p_rt->get_masked_record_buffer());
+		RD::Uniform u_mtex(RD::UNIFORM_TYPE_TEXTURE, 7, p_rt->get_masked_textures_rd());
+		RD::Uniform u_msamp(RD::UNIFORM_TYPE_SAMPLER, 8, mask_sampler);
+		RD::Uniform u_irr(RD::UNIFORM_TYPE_TEXTURE, 9, ready && irradiance_atlas.is_valid() ? irradiance_atlas : black);
+		RD::Uniform u_dist(RD::UNIFORM_TYPE_TEXTURE, 10, ready && distance_atlas.is_valid() ? distance_atlas : black);
+		RD::Uniform u_pd(RD::UNIFORM_TYPE_TEXTURE, 11, ready && probe_data.is_valid() ? probe_data : black);
+		RD::Uniform u_lin(RD::UNIFORM_TYPE_SAMPLER, 12, linear_mip);
+		RD::Uniform u_rad(RD::UNIFORM_TYPE_TEXTURE, 13, radiance);
+		RD::Uniform u_lights(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 14, LightStorage::get_singleton()->get_directional_light_buffer());
+		RD::Uniform u_ddgi(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 15, params_ubo);
+		RD::Uniform u_gxc(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, gx_count_buffer);
+		RD::Uniform u_local(RD::UNIFORM_TYPE_STORAGE_BUFFER, 17, local_lights_buffer.is_valid() ? local_lights_buffer : records_buffer);
+		const RID ies = p_rt->get_ies_atlas();
+		RD::Uniform u_ies(RD::UNIFORM_TYPE_TEXTURE, 18, ies.is_valid() ? ies : ts->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE));
+		RD::Uniform u_acc(RD::UNIFORM_TYPE_IMAGE, 19, accum);
+		RD::Uniform u_hmrec(RD::UNIFORM_TYPE_STORAGE_BUFFER, 20, hm_records_buffer);
+		RD::Uniform u_hmtri(RD::UNIFORM_TYPE_STORAGE_BUFFER, 21, hm_tris_buffer);
+		Vector<RID> hm_tex_rd;
+		{
+			RID white = ts->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
+			for (uint32_t i = 0; i < MAX_HIT_TEXTURES; i++) {
+				RID t = i < hm_textures.size() ? ts->texture_get_rd_texture(hm_textures[i], hm_textures_srgb[i]) : RID();
+				hm_tex_rd.push_back(t.is_valid() ? t : white);
+			}
+		}
+		RD::Uniform u_hmtex(RD::UNIFORM_TYPE_TEXTURE, 22, hm_tex_rd);
+		RD::Uniform u_wkeys(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, wc_keys);
+		RD::Uniform u_wcells(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, wc_cells);
+		rd->compute_list_bind_compute_pipeline(rcl, ref_pipeline);
+		{
+			RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, p_depth }));
+			RD::Uniform u_nr(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest, p_normal_roughness }));
+			RD::Uniform u_frame(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 2, frame_ubo);
+			rd->compute_list_bind_uniform_set(rcl, cache->get_cache(sh, 0, u_depth, u_nr, u_frame), 0);
+		}
+		rd->compute_list_bind_uniform_set(rcl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi, u_gxc, u_local, u_ies, u_acc, u_hmrec, u_hmtri, u_hmtex), 1);
+		rd->compute_list_bind_uniform_set(rcl, cache->get_cache(sh, 2, u_wkeys, u_wcells), 2);
+		rd->compute_list_set_push_constant(rcl, &p_pc, sizeof(ReflPushConstant));
+		rd->compute_list_dispatch_threads(rcl, p_threads.x, p_threads.y, 1);
+		rd->compute_list_end();
+	};
 	// rt_ref_mode 1: the reference path tracer (both signals; realism_rt_reflections.glsl REF_PT). Its own branch: full
 	// internal resolution, a 32-bit running mean restarted on any camera, parameter or RT scene change, no temporal or
 	// denoise pass.
@@ -1924,64 +1999,20 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 				(_p("rt_ref_exact", 0.0f) > 0.5f ? (1u << 28) : 0u) | (_p("rt_ref_cycles_side", 0.0f) > 0.5f ? (1u << 29) : 0u) |
 				(_p("rt_ref_furnace", 0.0f) > 0.5f ? (1u << 31) : 0u));
 		pc.rough_skip = 0x40000u; // GX_ON with hits H0: shaded hits with the local lights
+		// rt_ref_view_probe 1 (specular signal; diagnostic): paths start at the camera along the view ray, written without
+		// the BRDF (what the tracer sees where the camera looks: lamp shades, panes). rt_ref_ng_strict 0: the first
+		// surface's geometric normal from clamped depth neighbours without the silhouette / border checks (98b5133's form).
+		pc.rough_skip |= (!p_gather && _p("rt_ref_view_probe", 0.0f) > 0.5f) ? 0x1000000u : 0u;
+		pc.rough_skip |= _p("rt_ref_ng_strict", 1.0f) > 0.5f ? 0u : 0x2000000u;
+		pc.rough_skip |= _p("rt_ref_layered", 1.0f) > 0.5f ? 0u : 0x4000000u; // 0: hits' diffuse + specular unlayered
+		pc.rough_skip |= _p("rt_ref_emission_texel", 1.0f) > 0.5f ? 0u : 0x8000000u; // 0: hits take the emission texture's mean
+		pc.rough_skip |= _p("rt_ref_pixel_count", 1.0f) > 0.5f ? 0u : 0x10000000u; // 0: the mean restarts on sky frames
+		pc.rough_skip |= _p("rt_ref_no_caustics", 0.0f) > 0.5f ? 0x20000000u : 0u; // 1: as Cycles with caustics_reflective off
 		const float ref_gain = p_in.exposure; // the hits' emission x the camera's exposure (pad0 = last_step's bits)
 		memcpy(&pc.last_step, &ref_gain, sizeof(float));
-		RID mask_sampler = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED);
-		RID nearest = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
-		RID linear_mip = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
-		RID black = ts->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
-		RID radiance = p_in.radiance_valid && p_in.radiance_texture.is_valid() ? p_in.radiance_texture : ts->texture_rd_get_default(octmap_array ? TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK : TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
-		RID accum = p_rb->get_texture(scope, SNAME("ref_accum"));
-		RID out = p_rb->get_texture(scope, SNAME("ref_out"));
 		RENDER_TIMESTAMP(p_gather ? "Realism RT Reference Diffuse" : "Realism RT Reference Specular");
-		RD::ComputeListID rcl = rd->compute_list_begin();
-		RID sh = refl_shader.version_get_shader(refl_version, 2 * REFL_MAX + 1 + SP_PASS_MAX);
-		RD::Uniform u_tlas(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, tlas);
-		RD::Uniform u_out(RD::UNIFORM_TYPE_IMAGE, 1, out);
-		RD::Uniform u_rec(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, records_buffer);
-		RD::Uniform u_nrm(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, normals_buffer);
-		RD::Uniform u_midx(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, p_rt->get_masked_index_buffer());
-		RD::Uniform u_muv(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, p_rt->get_masked_uv_buffer());
-		RD::Uniform u_mrec(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, p_rt->get_masked_record_buffer());
-		RD::Uniform u_mtex(RD::UNIFORM_TYPE_TEXTURE, 7, p_rt->get_masked_textures_rd());
-		RD::Uniform u_msamp(RD::UNIFORM_TYPE_SAMPLER, 8, mask_sampler);
-		RD::Uniform u_irr(RD::UNIFORM_TYPE_TEXTURE, 9, ready && irradiance_atlas.is_valid() ? irradiance_atlas : black);
-		RD::Uniform u_dist(RD::UNIFORM_TYPE_TEXTURE, 10, ready && distance_atlas.is_valid() ? distance_atlas : black);
-		RD::Uniform u_pd(RD::UNIFORM_TYPE_TEXTURE, 11, ready && probe_data.is_valid() ? probe_data : black);
-		RD::Uniform u_lin(RD::UNIFORM_TYPE_SAMPLER, 12, linear_mip);
-		RD::Uniform u_rad(RD::UNIFORM_TYPE_TEXTURE, 13, radiance);
-		RD::Uniform u_lights(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 14, LightStorage::get_singleton()->get_directional_light_buffer());
-		RD::Uniform u_ddgi(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 15, params_ubo);
-		RD::Uniform u_gxc(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, gx_count_buffer);
-		RD::Uniform u_local(RD::UNIFORM_TYPE_STORAGE_BUFFER, 17, local_lights_buffer.is_valid() ? local_lights_buffer : records_buffer);
-		const RID ies = p_rt->get_ies_atlas();
-		RD::Uniform u_ies(RD::UNIFORM_TYPE_TEXTURE, 18, ies.is_valid() ? ies : ts->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE));
-		RD::Uniform u_acc(RD::UNIFORM_TYPE_IMAGE, 19, accum);
-		RD::Uniform u_hmrec(RD::UNIFORM_TYPE_STORAGE_BUFFER, 20, hm_records_buffer);
-		RD::Uniform u_hmtri(RD::UNIFORM_TYPE_STORAGE_BUFFER, 21, hm_tris_buffer);
-		Vector<RID> hm_tex_rd;
-		{
-			RID white = ts->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
-			for (uint32_t i = 0; i < MAX_HIT_TEXTURES; i++) {
-				RID t = i < hm_textures.size() ? ts->texture_get_rd_texture(hm_textures[i], hm_textures_srgb[i]) : RID();
-				hm_tex_rd.push_back(t.is_valid() ? t : white);
-			}
-		}
-		RD::Uniform u_hmtex(RD::UNIFORM_TYPE_TEXTURE, 22, hm_tex_rd);
-		RD::Uniform u_wkeys(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, wc_keys);
-		RD::Uniform u_wcells(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, wc_cells);
-		rd->compute_list_bind_compute_pipeline(rcl, ref_pipeline);
-		{
-			RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, p_depth }));
-			RD::Uniform u_nr(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest, p_normal_roughness }));
-			RD::Uniform u_frame(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 2, frame_ubo);
-			rd->compute_list_bind_uniform_set(rcl, cache->get_cache(sh, 0, u_depth, u_nr, u_frame), 0);
-		}
-		rd->compute_list_bind_uniform_set(rcl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi, u_gxc, u_local, u_ies, u_acc, u_hmrec, u_hmtri, u_hmtex), 1);
-		rd->compute_list_bind_uniform_set(rcl, cache->get_cache(sh, 2, u_wkeys, u_wcells), 2);
-		rd->compute_list_set_push_constant(rcl, &pc, sizeof(ReflPushConstant));
-		rd->compute_list_dispatch_threads(rcl, size.x, size.y, 1);
-		rd->compute_list_end();
+		RID out = p_rb->get_texture(scope, SNAME("ref_out"));
+		ref_dispatch(out, p_rb->get_texture(scope, SNAME("ref_accum")), pc, size);
 		st.count = MIN(st.count + 1, 0x7FFFFFFFu);
 		if (Realism *rs = Realism::get_singleton()) {
 			rs->set_stat(p_gather ? "ref_frames_diffuse" : "ref_frames_specular", st.count);

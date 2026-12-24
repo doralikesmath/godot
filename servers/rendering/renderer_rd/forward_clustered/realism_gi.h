@@ -168,6 +168,8 @@ private:
 		float metallic = 0.0f;
 		float specular = 0.5f;
 		uint32_t flags = 0; // 1: roughness from the texture's channel x factor, 2: metallic likewise
+		float emission[3] = { 0, 0, 0 }; // linear emission colour x energy; x texture_emission per texel when emission_tex is set
+		uint32_t emission_tex = 0xFFFFFFFF; // hm texture slot (sRGB view) of texture_emission; 0xFFFFFFFF = none (the GI record's emission)
 	};
 	static constexpr uint32_t MAX_HIT_TEXTURES = 256;
 	static constexpr uint32_t HM_TRI_UINTS = 10; // 3 UVs (6 floats), 3 object-space vertex normals (oct snorm16x2), UV density (texels per metre at 1x1)

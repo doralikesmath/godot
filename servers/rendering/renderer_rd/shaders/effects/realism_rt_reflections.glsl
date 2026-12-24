@@ -301,6 +301,8 @@ struct HMRecord {
 	float metallic;
 	float specular;
 	uint flags;
+	vec3 emission; // x the emission texture's texel (emission_tex set); else the GI record's emission
+	uint emission_tex;
 };
 layout(set = 1, binding = 20, std430) restrict readonly buffer HMRecords {
 	HMRecord data[];
@@ -485,6 +487,7 @@ struct RefMat {
 	float metal;
 	float specular;
 	vec3 n; // shading normal (world, not yet flipped to the ray's side)
+	vec3 emission; // the hit's emission (before the exposure gain)
 };
 
 vec4 ref_tex(uint p_slot, vec2 p_uv, float p_width, float p_dens) {
@@ -501,6 +504,7 @@ RefMat ref_material(uint inst, uint prim, vec2 bary, float p_width, GIRecord rec
 	m.metal = 0.0;
 	m.specular = 0.5;
 	m.n = p_geo_n;
+	m.emission = vec3(unpackHalf2x16(rec.emission_rg), unpackHalf2x16(rec.emission_b).x);
 	HMRecord h = hm_records.data[inst];
 	if (h.tri_offset == 0xFFFFFFFFu) {
 		return m;
@@ -533,6 +537,12 @@ RefMat ref_material(uint inst, uint prim, vec2 bary, float p_width, GIRecord rec
 	}
 	if (h.metal_tex != 0xFFFFFFFFu) {
 		m.metal *= dot(ref_tex(h.metal_tex, uv, p_width, dens), h.metal_ch);
+	}
+	if (h.emission_tex != 0xFFFFFFFFu && (params.rough_skip & 0x8000000u) == 0u) { // rt_ref_emission_texel 0: the record's mean
+		// The full-resolution texel, as Cycles reads it: the mips of an sRGB texture are averaged in sRGB, so a coarse mip of a
+		// mostly dark emission map with small bright bulbs holds far less energy than its texels (the path's average over
+		// many samples is the right mean).
+		m.emission = h.emission * textureLod(sampler2D(hm_textures[nonuniformEXT(h.emission_tex)], mask_sampler), uv, 0.0).rgb;
 	}
 	m.base = clamp(m.base, vec3(0.0), vec3(1.0));
 	m.rough = clamp(m.rough, 0.0, 1.0);
@@ -568,7 +578,12 @@ void ref_main() {
 	vec2 uv = (vec2(p) + 0.5) / vec2(params.size);
 	float depth = texelFetch(source_depth, p, 0).r;
 	if (depth <= 0.0) {
-		imageStore(ref_accum, p, vec4(0.0));
+		// Sky this frame. The running mean keeps its samples (alpha = this pixel's own count): with TAA / MetalFX jitter a
+		// silhouette pixel is sky on some frames, and restarting it there left dotted black outlines along frames and
+		// chairs against windows and strips at the image border (rt_ref_pixel_count 0: the earlier restart).
+		if (params.frame_index == 0u || (params.rough_skip & 0x10000000u) != 0u) {
+			imageStore(ref_accum, p, vec4(0.0));
+		}
 		imageStore(out_radiance, p, vec4(0.0));
 		return;
 	}
@@ -582,18 +597,40 @@ void ref_main() {
 	// are offset along it and first directions kept above its plane (the shading normal can be normal-mapped).
 	vec3 ng = n;
 	{
+		// Per axis the in-bounds neighbour nearer in depth; an axis whose nearer neighbour is still off this surface (a
+		// silhouette, a bar one or two pixels wide) or the image border on both sides gives no plane: the shading normal
+		// stands in (rt_ref_ng_strict 0 = the earlier form, clamped neighbours and no checks).
+		const bool strict = (params.rough_skip & 0x2000000u) == 0u;
 		ivec2 sz = params.size - 1;
 		vec3 c0 = view_pos;
-		vec3 px0 = view_from_depth((vec2(clamp(p + ivec2(1, 0), ivec2(0), sz)) + 0.5) / vec2(params.size), texelFetch(source_depth, clamp(p + ivec2(1, 0), ivec2(0), sz), 0).r);
-		vec3 px1 = view_from_depth((vec2(clamp(p - ivec2(1, 0), ivec2(0), sz)) + 0.5) / vec2(params.size), texelFetch(source_depth, clamp(p - ivec2(1, 0), ivec2(0), sz), 0).r);
-		vec3 py0 = view_from_depth((vec2(clamp(p + ivec2(0, 1), ivec2(0), sz)) + 0.5) / vec2(params.size), texelFetch(source_depth, clamp(p + ivec2(0, 1), ivec2(0), sz), 0).r);
-		vec3 py1 = view_from_depth((vec2(clamp(p - ivec2(0, 1), ivec2(0), sz)) + 0.5) / vec2(params.size), texelFetch(source_depth, clamp(p - ivec2(0, 1), ivec2(0), sz), 0).r);
-		vec3 dx = abs(px0.z - c0.z) < abs(px1.z - c0.z) ? px0 - c0 : c0 - px1;
-		vec3 dy = abs(py0.z - c0.z) < abs(py1.z - c0.z) ? py0 - c0 : c0 - py1;
-		vec3 gv = cross(dy, dx);
-		if (dot(gv, gv) > 1e-20) {
+		vec3 dxy[2];
+		bool ok = true;
+		for (int a = 0; a < 2; a++) {
+			ivec2 o = a == 0 ? ivec2(1, 0) : ivec2(0, 1);
+			ivec2 q0 = p + o, q1 = p - o;
+			bool in0 = all(greaterThanEqual(q0, ivec2(0))) && all(lessThanEqual(q0, sz));
+			bool in1 = all(greaterThanEqual(q1, ivec2(0))) && all(lessThanEqual(q1, sz));
+			if (!strict) {
+				q0 = clamp(q0, ivec2(0), sz);
+				q1 = clamp(q1, ivec2(0), sz);
+				in0 = true;
+				in1 = true;
+			}
+			vec3 v0 = in0 ? view_from_depth((vec2(q0) + 0.5) / vec2(params.size), texelFetch(source_depth, q0, 0).r) : c0;
+			vec3 v1 = in1 ? view_from_depth((vec2(q1) + 0.5) / vec2(params.size), texelFetch(source_depth, q1, 0).r) : c0;
+			float d0 = in0 ? abs(v0.z - c0.z) : 1e30, d1 = in1 ? abs(v1.z - c0.z) : 1e30;
+			dxy[a] = d0 < d1 ? v0 - c0 : c0 - v1;
+			if (strict && min(d0, d1) > 0.02 * lin_depth + 0.01) {
+				ok = false;
+			}
+		}
+		vec3 gv = cross(dxy[1], dxy[0]);
+		if (ok && dot(gv, gv) > 1e-20) {
 			gv = normalize(mat3(frame.cam_to_world) * gv);
-			ng = dot(gv, v) < 0.0 ? -gv : gv;
+			gv = dot(gv, v) < 0.0 ? -gv : gv;
+			if (!strict || dot(gv, n) > 0.2) {
+				ng = gv;
+			}
 		}
 	}
 	const uint spp = clamp(uint(params.step_size) & 0xFFu, 1u, 4u);
@@ -613,6 +650,11 @@ void ref_main() {
 	const bool furnace = ((uint(params.step_size) >> 31u) & 1u) != 0u;
 	bool exact = false;
 	vec3 f0p = vec3(0.04);
+	// rt_ref_view_probe 1 (rough_skip bit 24, specular signal): a diagnostic, see below; written with alpha 2 (no BRDF).
+	const bool view_probe = spec && (params.rough_skip & 0x1000000u) != 0u;
+	if (view_probe) {
+		exact = true;
+	}
 	if (spec && exact_on) {
 		vec3 cam = frame.cam_to_world[3].xyz;
 		float dist = length(world_pos - cam);
@@ -688,12 +730,26 @@ void ref_main() {
 			}
 			spread = 0.5;
 		}
+		if (view_probe) {
+			dir = -v;
+			w0 = vec3(1.0);
+			spread = 0.0; // the camera ray's own footprint only (texture mips as the scene shader picks them)
+		}
 		if (furnace || all(equal(w0, vec3(0.0)))) {
 			sum += furnace ? w0 : vec3(0.0);
 			continue;
 		}
 		vec3 origin = world_pos + ng * (frame.misc.y * (1.0 + 0.02 * lin_depth));
+		if (view_probe) {
+			// rt_ref_view_probe: the path starts at the camera along this pixel's view ray, so the first hit is the
+			// surface (or the pane, or what lies behind it) the tracer sees where the camera looks, shaded as any hit.
+			origin = frame.cam_to_world[3].xyz;
+		}
 		vec3 T = w0;
+		// rt_ref_no_caustics 1 (rough_skip bit 29): Cycles with caustics_reflective off (svm/closure.h: a ray from a
+		// diffuse bounce sees no glossy / metal / specular-dielectric lobe, and the diffuse keeps its full base colour).
+		const bool no_caustics = (params.rough_skip & 0x20000000u) != 0u;
+		bool from_diffuse = !spec; // this ray left a diffuse bounce
 		vec3 L = vec3(0.0);
 		float width = lin_depth * 0.002; // the camera pixel's footprint at the first surface
 		for (uint b = 0u; b < max_b; b++) {
@@ -726,13 +782,25 @@ void ref_main() {
 			if (dot(ns, vv) <= 0.0) {
 				ns = gn;
 			}
-			const vec3 cd = m.base * (1.0 - m.metal);
 			const vec3 f0 = mix(vec3(0.16 * m.specular * m.specular), m.base, m.metal);
 			const float alpha = max(m.rough * m.rough, 0.002);
-			// The hit's own emission (emitters are found by the path's rays; no light sampling for them yet).
-			if ((rec.emission_rg | rec.emission_b) != 0u) {
-				L += T * vec3(unpackHalf2x16(rec.emission_rg), unpackHalf2x16(rec.emission_b).x) * gain;
+			// Layered as Cycles' Principled BSDF: the diffuse base gets the light the specular layer does not reflect,
+			// (1 - its directional albedo E(n.v, roughness, F0); Karis' analytic fit of the split-sum terms). Without it
+			// every hit returned diffuse + specular > albedo and the excess grew with the bounce count (hall: 0.91 / 1.02 /
+			// 1.11 / 1.19 of Cycles at 1 / 2 / 4 / 8 bounces, 2026-12-25). rt_ref_layered 0: the earlier sum.
+			vec3 cd = m.base * (1.0 - m.metal);
+			const bool lobe_off = no_caustics && from_diffuse;
+			if ((params.rough_skip & 0x4000000u) == 0u && !lobe_off) {
+				const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
+				const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
+				vec4 rr = m.rough * c0 + c1;
+				float nvh = clamp(dot(ns, vv), 1e-4, 1.0);
+				float a004 = min(rr.x * rr.x, exp2(-9.28 * nvh)) * rr.x + rr.y;
+				vec2 ab = vec2(-1.04, 1.04) * a004 + rr.zw;
+				cd *= clamp(vec3(1.0) - (f0 * ab.x + ab.y), vec3(0.0), vec3(1.0));
 			}
+			// The hit's own emission (emitters are found by the path's rays; no light sampling for them yet).
+			L += T * m.emission * gain;
 			// Next-event estimation: directional lights with a shadow ray, full BRDF (diffuse + GGX).
 			vec3 lo = hit + gn * 0.01;
 			for (uint i = 0u; i < min(uint(frame.misc.x), uint(MAX_DIRECTIONAL_LIGHTS)); i++) {
@@ -748,7 +816,7 @@ void ref_main() {
 					TRACE_QUERY(sq);
 					vis = rayQueryGetIntersectionTypeEXT(sq, true) != gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 - directional_lights.data[i].shadow_opacity : 1.0;
 				}
-				vec3 f = cd * (ndl / M_PI) + ref_ggx(ns, vv, Ld, alpha, f0) * ndl;
+				vec3 f = cd * (ndl / M_PI) + (lobe_off ? vec3(0.0) : ref_ggx(ns, vv, Ld, alpha, f0) * ndl);
 				L += T * directional_lights.data[i].color * directional_lights.data[i].energy * f * vis;
 			}
 			// Local lights (the engine's list with its shadow rays): diffuse lobe.
@@ -768,6 +836,13 @@ void ref_main() {
 			if (ld <= 1e-4) {
 				ps = 1.0;
 			}
+			if (lobe_off) {
+				if (ld <= 1e-4) {
+					break; // nothing left to scatter
+				}
+				ps = 0.0;
+			}
+			from_diffuse = false;
 			vec3 nd;
 			if (ref_rand(seed) < ps) {
 				vec3 tx = normalize(abs(ns.y) < 0.99 ? cross(ns, vec3(0.0, 1.0, 0.0)) : cross(ns, vec3(1.0, 0.0, 0.0)));
@@ -791,6 +866,7 @@ void ref_main() {
 					nd = nd - 2.0 * dot(nd, gn) * gn; // a shading-normal sample below the geometric plane, mirrored above it
 				}
 				T *= cd / (1.0 - ps);
+				from_diffuse = true;
 				spread = 0.5;
 			}
 			if (b + 1u >= bounces) {
@@ -818,11 +894,15 @@ void ref_main() {
 		smp = vec3(float(params.frame_index) * 1e-3); // the frame count / 1000 (no mean: written directly below)
 	}
 	vec3 mean = smp;
+	float cnt = 1.0;
 	if (params.frame_index > 0u && dbg != 3u) {
-		vec3 old = imageLoad(ref_accum, p).rgb;
-		mean = old + (smp - old) / float(params.frame_index + 1u);
+		vec4 old = imageLoad(ref_accum, p);
+		// Per-pixel sample count (frames this pixel was not sky); rt_ref_pixel_count 0: the frame count, as before.
+		float n_old = (params.rough_skip & 0x10000000u) != 0u ? float(params.frame_index) : old.a;
+		mean = old.rgb + (smp - old.rgb) / (n_old + 1.0);
+		cnt = n_old + 1.0;
 	}
-	imageStore(ref_accum, p, vec4(mean, 1.0));
+	imageStore(ref_accum, p, vec4(mean, cnt));
 	imageStore(out_radiance, p, vec4(mean, exact ? 2.0 : 1.0)); // alpha 2: the BRDF is in it (rt_ref_exact)
 }
 #endif // REF_PT
