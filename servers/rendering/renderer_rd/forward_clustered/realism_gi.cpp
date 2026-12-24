@@ -122,6 +122,9 @@ RealismGI::~RealismGI() {
 	if (refl_frame_ubo.is_valid()) {
 		rd->free_rid(refl_frame_ubo);
 	}
+	if (gx_count_buffer.is_valid()) {
+		rd->free_rid(gx_count_buffer);
+	}
 	if (refl_initialized && refl_version.is_valid()) {
 		refl_shader.version_free(refl_version);
 	}
@@ -1100,7 +1103,7 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 		_wc_buffers(8, 1, 1); // Off: free the table (stand-ins of one bucket stay bound).
 	}
 	wc_active = wc_on;
-	const bool wc_screen_on = wc_on && _p("wc_screen", 0.0f) > 0.5f;
+	const bool wc_screen_on = wc_on && _p("wc_screen", 0.0f) > 0.5f && gx_mode() == 0; // gx_mode > 0: the gather replaces the screen pass
 	// wc_filter: cell-space denoising of the cells on screen (MODE_WC_FILTER) over a (2 r + 1)^2 neighbourhood in each cell's
 	// plane; the screen pass reads the filtered E_ind (0 = off).
 	const int wc_filter = wc_screen_on ? CLAMP(int(_p("wc_filter", 0.0f)), 0, 3) : 0;
@@ -1460,6 +1463,10 @@ bool RealismGI::reflections_supported() {
 	}
 	gather_frame_ubo = rd->uniform_buffer_create(sizeof(ReflFrameUBO));
 	{
+		const uint8_t zero[16] = {};
+		gx_count_buffer = rd->storage_buffer_create(16, Span<uint8_t>(zero, 16));
+	}
+	{
 		RID s = refl_shader.version_get_shader(refl_version, 2 * REFL_MAX);
 		if (s.is_null()) {
 			ERR_PRINT("Realism world cache: the screen pass failed to compile; wc_screen stays off.");
@@ -1470,6 +1477,47 @@ bool RealismGI::reflections_supported() {
 	refl_supported = true;
 	print_line("Realism RT reflections: ready (ray query, hit lighting).");
 	return true;
+}
+
+int RealismGI::gx_mode() const {
+	const int m = CLAMP(int(_p("gx_mode", 0.0f)), 0, 2);
+	if (m == 2) {
+		WARN_PRINT_ONCE("Realism gx_mode 2 (arm S, screen probes) is not in this build; the gather stays as without gx_mode.");
+	}
+	return m == 1 ? 1 : 0; // 2 (arm S) comes with build 1b.
+}
+
+// gx_count read-backs (render thread, a few frames late). Counters: 0 primary rays, 1 shadow rays at hits, 2 hits read
+// from the world cache, 3 misses. gx_total_rays = primary + shadow + the cache's relight shadow rays (gx_cache_rays, from
+// the world cache's counters) + the GI probe rays; reflection rays are not in it.
+static double gx_last_cache_rays = 0.0;
+
+void RealismGI::_gx_counts_cb(const PackedByteArray &p_data, double p_lights, double p_gi_rays) {
+	Realism *rs = Realism::get_singleton();
+	if (rs == nullptr || p_data.size() < 16) {
+		return;
+	}
+	const uint32_t *c = (const uint32_t *)p_data.ptr();
+	rs->set_stat("gx_rays", c[0]);
+	rs->set_stat("gx_shadow_rays", c[1]);
+	rs->set_stat("gx_cached_hits", c[2]);
+	rs->set_stat("gx_misses", c[3]);
+	rs->set_stat("gx_total_rays", double(c[0]) + double(c[1]) + gx_last_cache_rays + p_gi_rays);
+}
+
+void RealismGI::_gx_wc_counts_cb(const PackedByteArray &p_data, double p_lights) {
+	Realism *rs = Realism::get_singleton();
+	if (rs == nullptr || p_data.size() < 32) {
+		return;
+	}
+	const uint32_t *w = (const uint32_t *)p_data.ptr();
+	// Relit "other" cells x directional lights (an upper bound: lights facing away or without shadows trace none; the
+	// count includes cells claimed by reflection hits).
+	gx_last_cache_rays = double(w[1]) * p_lights;
+	rs->set_stat("gx_cache_rays", gx_last_cache_rays);
+	rs->set_stat("wc_live", w[7]);
+	rs->set_stat("wc_listed_visible", w[0]);
+	rs->set_stat("wc_listed_other", w[1]);
 }
 
 RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersRD> &p_rb, RID p_depth, RID p_normal_roughness, const FrameInputs &p_in, const Projection &p_projection, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform, bool p_gather) {
@@ -1497,7 +1545,9 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	RID *pipelines = p_gather ? gather_pipelines : refl_pipelines;
 	RID frame_ubo = p_gather ? gather_frame_ubo : refl_frame_ubo;
 	const float scale = CLAMP(_p(p_gather ? "rt_gather_trace_scale" : "rt_refl_trace_scale", p_gather ? 0.5f : 1.0f), 0.25f, 1.0f);
-	const uint32_t div = scale <= 0.75f ? 2u : 1u;
+	// M0 gx arm P (gx_mode 1): half resolution (gx_rays_level 0) or quarter (1), whatever rt_gather_trace_scale is.
+	const int gx = p_gather ? gx_mode() : 0;
+	const uint32_t div = gx > 0 ? (_p("gx_rays_level", 0.0f) > 0.5f ? 4u : 2u) : (scale <= 0.75f ? 2u : 1u);
 	const Size2i tsize((size.x + int(div) - 1) / int(div), (size.y + int(div) - 1) / int(div));
 	if (!p_rb->has_texture(scope, SNAME("noisy")) || p_rb->get_texture_format(scope, SNAME("noisy")).width != uint32_t(tsize.x)) {
 		p_rb->clear_context(scope);
@@ -1598,9 +1648,30 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		pc.max_roughness = dist > 0.0f ? dist : MAX(_p("rt_gather_cells", 1.0f), 0.1f) * min_spacing;
 		pc.temporal_alpha = CLAMP(_p("rt_gather_temporal_alpha", 0.1f), 0.01f, 1.0f);
 		pc.denoise_scale = CLAMP(_p("rt_gather_denoise", 1.0f), 0.0f, 8.0f);
-		if (wc_screen_active() && _p("wc_screen", 0.0f) > 0.5f) {
+		if (gx == 0 && wc_screen_active() && _p("wc_screen", 0.0f) > 0.5f) {
 			// The cache's screen pass is smooth (cells blended bilinearly, no ray noise): a faster history.
 			pc.temporal_alpha = CLAMP(_p("wc_screen_temporal_alpha", 0.25f), 0.01f, 1.0f);
+		}
+		if (gx > 0) {
+			// M0 arm P: gx_ray_length m (32 by default; 0 = the short arm, rt_gather_cells x the spacing as above), its own
+			// temporal alpha and clamp (gx_clamp_p: 0 off, 1 = the existing 4x4 trace-texel ring; build 1 has no 5x5),
+			// gx_hits H0-H3, the ray counters (gx_count). rough_skip bits 18-23 (realism_rt_reflections.glsl GX_*).
+			const float len = _p("gx_ray_length", 32.0f);
+			if (len > 0.0f) {
+				pc.max_roughness = MAX(len, 0.1f);
+			}
+			pc.temporal_alpha = CLAMP(_p("gx_temporal_alpha_p", 0.1f), 0.01f, 1.0f);
+			pc.rough_skip |= 0x40000u;
+			if (len > 0.0f) {
+				pc.rough_skip |= 0x80000u;
+			}
+			pc.rough_skip |= uint32_t(CLAMP(int(_p("gx_hits", 0.0f)), 0, 3)) << 20;
+			if (_p("gx_count", 1.0f) > 0.5f) {
+				pc.rough_skip |= 0x400000u;
+			}
+			if (int(_p("gx_clamp_p", 1.0f)) <= 0) {
+				pc.rough_skip |= 0x800000u;
+			}
 		}
 	}
 
@@ -1625,7 +1696,11 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	};
 
 	// wc_screen: the gather's trace becomes the world cache's screen pass (no rays: per-pixel cache lookups).
-	const bool wc_screen = p_gather && wc_screen_active() && _p("wc_screen", 0.0f) > 0.5f;
+	const bool wc_screen = p_gather && gx == 0 && wc_screen_active() && _p("wc_screen", 0.0f) > 0.5f;
+	const bool gx_counting = gx > 0 && (pc.rough_skip & 0x400000u) != 0u;
+	if (gx_counting) {
+		rd->buffer_clear(gx_count_buffer, 0, 16);
+	}
 	if (wc_screen) {
 		RENDER_TIMESTAMP("Realism RT WC Screen");
 	} else if (p_gather) {
@@ -1663,7 +1738,8 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 0, u_depth, u_nr, u_frame), 0);
 		}
 		if (p_gather) {
-			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi), 1);
+			RD::Uniform u_gxc(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, gx_count_buffer); // gx_count (bound whether or not it counts)
+			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi, u_gxc), 1);
 		} else {
 			RD::Uniform u_hd(RD::UNIFORM_TYPE_IMAGE, 16, p_rb->get_texture(scope, SNAME("hitd")));
 			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi, u_hd), 1);
@@ -1673,6 +1749,12 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		rd->compute_list_dispatch_threads(cl, tsize.x, tsize.y, 1);
 	}
 	rd->compute_list_end();
+	if (gx_counting) {
+		rd->buffer_get_data_async(gx_count_buffer, callable_mp_static(&RealismGI::_gx_counts_cb).bind(double(p_in.directional_light_count), double(stats.rays)), 0, 16);
+		if (wc_active) {
+			rd->buffer_get_data_async(wc_count, callable_mp_static(&RealismGI::_gx_wc_counts_cb).bind(double(p_in.directional_light_count)), 0, 32);
+		}
+	}
 
 	if (p_gather) {
 		RENDER_TIMESTAMP("Realism RT Gather Temporal");
@@ -1706,7 +1788,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		// (1; 1-3).
 		// rt_refl_denoise_steps (reflections, 2 default; 3-4 add steps 4 and 8): wider footprints for rough lobes (each
 		// pixel still stops at a step above 1.5 x its roughness radius, so glossy and mirror pixels keep their 1-2 steps).
-		const int nsteps = p_gather ? (wc_screen_active() && _p("wc_screen", 0.0f) > 0.5f ? CLAMP(int(_p("wc_screen_denoise", 1.0f)), 1, 3) : 3) : CLAMP(int(_p("rt_refl_denoise_steps", 2.0f)), 1, 4);
+		const int nsteps = p_gather ? (wc_screen ? CLAMP(int(_p("wc_screen_denoise", 1.0f)), 1, 3) : 3) : CLAMP(int(_p("rt_refl_denoise_steps", 2.0f)), 1, 4);
 		const int steps[4] = { 1, 2, 4, 8 };
 		RID src[4] = { hist_cur, den_a, den_b, den_a };
 		RID dst[4] = { den_a, den_b, den_a, den_b };

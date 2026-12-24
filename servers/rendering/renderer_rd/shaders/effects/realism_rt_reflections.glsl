@@ -25,6 +25,10 @@
 #ifdef MODE_TRACE
 #extension GL_EXT_ray_query : require
 #extension GL_EXT_nonuniform_qualifier : enable
+#ifdef GATHER
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#endif
 #endif
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
@@ -73,6 +77,16 @@ params;
 #define RT_REFL_VIEW 0x8000u // rough_skip bit 15: the reflection trace (not the RT gather); view-only emitters count
 #define RT_REFL_DEBUG 0x30000u // rough_skip bits 16-17 (reflection trace): rt_refl_debug 1 / 2, false-colour hit facts (one-off)
 #define RT_REFL_FLAGS (RT_REFL_FIREFLY | RT_REFL_HASH_NOISE | RT_REFL_EMISSIVE | RT_REFL_VIEW | RT_REFL_DEBUG)
+// M0 gx arms (gather only, rough_skip bits 18-23; bits 0-11 stay the gather's upsample / planar tolerance, 12-17 the trace's
+// reflection bits, read by the shared hit include): gx_mode > 0 (GX_ON); gx_ray_length > 0 (GX_LONG: a miss reads the sky
+// unless the ray's end is inside the DDGI volume); gx_hits H0-H3 (2 bits); gx_count (ray counters at set 1 binding 16);
+// gx_clamp_p = 0 (GX_NOCLAMP: the temporal pass keeps its history unclamped).
+#define GX_ON 0x40000u
+#define GX_LONG 0x80000u
+#define GX_HITS_SHIFT 20u
+#define GX_HITS_MASK 0x300000u
+#define GX_COUNT 0x400000u
+#define GX_NOCLAMP 0x800000u
 // realism_gi_emission_view_only emitters (record flag 2; the realism addon's emissive_area_lights) share their highlight
 // with their area light by roughness: reflection hits show it below REALISM_EMITTER_SPEC_LO, the light's LTC lobe above
 // REALISM_EMITTER_SPEC_HI (scene_forward_lights_inc.glsl, same constants), crossfaded between.
@@ -82,6 +96,13 @@ params;
 ivec2 trace_jitter() {
 	if (params.trace_div <= 1u) {
 		return ivec2(0);
+	}
+	if (params.trace_div >= 4u) {
+		// gx_rays_level 1 (quarter resolution): the 16 sub-pixels of a 4x4 block in a Bayer order (each 4 frames cover
+		// the block's four quadrants).
+		const uint bayer[16] = uint[](0u, 10u, 2u, 8u, 5u, 15u, 7u, 13u, 1u, 11u, 3u, 9u, 4u, 14u, 6u, 12u);
+		uint k = bayer[params.frame_index & 15u];
+		return ivec2(k & 3u, k >> 2u);
 	}
 	uint k = params.frame_index & 3u;
 	return ivec2(k & 1u, k >> 1u);
@@ -233,6 +254,21 @@ ddgi_block;
 #include "../realism_wc_inc.glsl"
 #ifndef GATHER
 layout(r16f, set = 1, binding = 16) uniform restrict writeonly image2D out_hit_dist; // ray length (m); 0 = not traced
+#else
+// gx_count: ray counters (cleared before the trace, read back asynchronously): 0 primary rays, 1 shadow rays at hits,
+// 2 hits read from the world cache, 3 misses.
+layout(set = 1, binding = 16, std430) restrict buffer GXCounts {
+	uint data[];
+}
+gx_counts;
+
+// One atomic per subgroup and counter (only with GX_COUNT; every active invocation of the subgroup must call it).
+void gx_count(uint p_slot, uint p_n) {
+	uint s = subgroupAdd(p_n);
+	if (subgroupElect() && s > 0u) {
+		atomicAdd(gx_counts.data[p_slot], s);
+	}
+}
 #endif
 #endif // MODE_TRACE
 
@@ -269,6 +305,11 @@ bool masked_hit_blocks(uint rec_i, uint prim, vec2 bary, bool front) {
 	vec4 t = textureLod(sampler2D(mask_textures[nonuniformEXT(r.tex_index)], mask_sampler), uv, 0.0);
 	float a = (r.p1.z > 0.5 ? t.r : t.a) * r.p1.y;
 	return a >= r.p0.x;
+}
+
+bool ddgi_in_bounds(vec3 p_pos) {
+	vec3 grid_max = ddgi.grid_origin.xyz + vec3(ddgi.grid_counts.xyz - 1) * ddgi.grid_spacing.xyz;
+	return all(greaterThanEqual(p_pos, ddgi.grid_origin.xyz)) && all(lessThanEqual(p_pos, grid_max));
 }
 
 vec3 sky_radiance(vec3 p_dir, float p_lod) {
@@ -311,6 +352,8 @@ vec3 sample_ggx_vndf(vec3 v, float alpha, vec2 u) {
 	vec3 nh = p1 * t1 + p2 * t2 + sqrt(max(0.0, 1.0 - p1 * p1 - p2 * p2)) * vh;
 	return normalize(vec3(alpha * nh.x, alpha * nh.y, max(0.0, nh.z)));
 }
+
+#include "realism_hit_inc.glsl"
 #endif // MODE_TRACE
 
 void main() {
@@ -430,11 +473,20 @@ void main() {
 	TRACE_QUERY(rq);
 	vec3 radiance;
 	float hit_len = tmax; // a miss: the far field (sky) counts as the ray's full length
-	if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+	bool hit_cached = false;
+	uint shadow_rays = 0u;
+	const bool missed = rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+	if (missed) {
 #ifdef GATHER
 		// Far field from the world cache: the volume's irradiance at the ray's end, facing along the ray, is the
-		// (cosine-blurred) radiance arriving from beyond it.
-		radiance = frame.misc.w > 0.5 ? ddgi_sample_irradiance(origin + dir * tmax, dir, -dir).rgb * DDGI_VIEW_SCALE(ddgi) : sky_radiance(dir, frame.sky.z);
+		// (cosine-blurred) radiance arriving from beyond it. gx_ray_length > 0 (GX_LONG): a long ray that leaves the
+		// volume reads the sky in its direction instead, as reflections do.
+		const vec3 ray_end = origin + dir * tmax;
+		if ((params.rough_skip & GX_LONG) != 0u) {
+			radiance = frame.misc.w > 0.5 && ddgi_in_bounds(ray_end) ? ddgi_sample_irradiance(ray_end, dir, -dir).rgb * DDGI_VIEW_SCALE(ddgi) : sky_radiance(dir, frame.sky.z);
+		} else {
+			radiance = frame.misc.w > 0.5 ? ddgi_sample_irradiance(ray_end, dir, -dir).rgb * DDGI_VIEW_SCALE(ddgi) : sky_radiance(dir, frame.sky.z);
+		}
 #else
 		radiance = sky_radiance(dir, nr.w * frame.sky.z);
 #endif
@@ -442,84 +494,17 @@ void main() {
 		float t = rayQueryGetIntersectionTEXT(rq, true);
 		hit_len = t;
 		uint inst = uint(rayQueryGetIntersectionInstanceIdEXT(rq, true));
-		GIRecord rec = gi_records.data[inst];
 		uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
-		vec3 hn = -dir;
-		if (rec.tri_offset != NO_NORMALS) {
-			vec3 no = oct_to_vec3(unpackSnorm2x16(tri_normals.data[rec.tri_offset + prim]));
-			hn = normalize(vec3(dot(rec.nx, no), dot(rec.ny, no), dot(rec.nz, no)));
-		}
-		if (dot(hn, dir) > 0.0) {
-			hn = -hn; // Seen from behind (two-sided, or a backface): shade the facing side.
-		}
-		vec3 hit = origin + dir * t;
-		bool cached = false;
-		if ((ddgi.wc_a.x & WC_FLAG_REFL_HITS) != 0u && distance(hit, frame.cam_to_world[3].xyz) < ddgi.wc_e.y) {
-			// wc_refl_hits: the cache's outgoing radiance around the hit (bilinear in its plane; it includes the hit's local
-			// lights and emission) instead of a sun shadow ray + a volume sample, for hits within wc_screen_distance of the
-			// camera (farther cells are coarse, and a cell fresh after a camera jump, lit from a few anchors, could show a
-			// sunlit facade where it is shadowed: a bright patch reflected in a glossy wall of the house's exterior views)
-			// and from cells with wc_screen_min_samples samples. The hit's own cell is claimed and kept.
-			int own;
-			uvec2 own_key;
-			vec4 l = wc_bilinear(hit, hn, 0u, float(ddgi.wc_d.z), WC_REFL_LOD_BIAS, 0.0, own, own_key);
-			bool fresh = false;
-			if (own < 0) {
-				own = wc_find_or_insert(own_key, fresh);
-			}
-			if (own >= 0) {
-				wc_touch(own, hit, hn, inst, uint(p.x) * 0x9e3779b9u + uint(p.y) * 0x85ebca6bu + 0x1234567u);
-			}
-			if (l.a > 1e-3) {
-				radiance = l.rgb / l.a / max(ddgi.local.w, 1e-20); // The volume's units -> this view's exposure.
-				cached = true;
-			}
-		}
-		vec3 light = vec3(0.0);
-		for (uint i = 0u; !cached && i < min(uint(frame.misc.x), uint(MAX_DIRECTIONAL_LIGHTS)); i++) {
-			vec3 L = normalize(mat3(frame.cam_to_world) * directional_lights.data[i].direction);
-			float ndl = dot(hn, L);
-			if (ndl <= 0.0) {
-				continue;
-			}
-			float vis = 1.0;
-			if (directional_lights.data[i].shadow_opacity > 0.001) {
-				rayQueryEXT sq;
-				rayQueryInitializeEXT(sq, tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0x01, hit + hn * 0.01, 0.0005, L, 2000.0);
-				TRACE_QUERY(sq);
-				vis = rayQueryGetIntersectionTypeEXT(sq, true) != gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 - directional_lights.data[i].shadow_opacity : 1.0;
-			}
-			light += directional_lights.data[i].color * directional_lights.data[i].energy * (ndl * vis / M_PI);
-		}
-		if (cached) {
-		} else if (frame.misc.w > 0.5) {
-			light += ddgi_sample_irradiance(hit, hn, -dir).rgb * DDGI_VIEW_SCALE(ddgi);
-		} else {
-			light += sky_radiance(hn, frame.sky.z); // No volume: the sky's (blurred) light from above the hit.
-		}
-		// ddgi_emissive: the hit's own glow (the world cache's radiance already has it). rt_refl_emissive: reflections add it at
-		// gain 1 (x exposure, pad0's bits) whatever ddgi_emissive is, cached hits too when the cache has none, so emitters
-		// whose light reaches the GI as area lights (addon emissive_area_lights) still show in mirrors (ue-parity emis_area2)
-		const bool refl_emit = (params.rough_skip & RT_REFL_EMISSIVE) != 0u;
-		if (!cached) {
-			radiance = rec.albedo * light;
-		}
-		// View-only emitters: diffuse GI (and so the world cache) leaves them out; the reflection trace adds them, cached hits
-		// too, scaled by the share of the highlight the reflection carries at this pixel's roughness.
-		const bool view_only = (rec.flags & 2u) != 0u;
-		const bool add = view_only ? (params.rough_skip & RT_REFL_VIEW) != 0u : (cached ? (refl_emit && ddgi.extra.y <= 0.0) : (refl_emit || ddgi.extra.y > 0.0));
-		if (add && (rec.emission_rg | rec.emission_b) != 0u) {
-			const float gain = view_only ? uintBitsToFloat(params.pad0) * (1.0 - smoothstep(REALISM_EMITTER_SPEC_LO, REALISM_EMITTER_SPEC_HI, nr.w)) : (refl_emit ? uintBitsToFloat(params.pad0) : ddgi.extra.y / max(ddgi.local.w, 1e-20));
-			radiance += vec3(unpackHalf2x16(rec.emission_rg), unpackHalf2x16(rec.emission_b).x) * gain;
-		}
-		const uint dbg = (params.rough_skip & RT_REFL_DEBUG) >> 16u;
-		if (dbg == 1u) { // R: record flag 2 (view-only), G: emission in the record, B: glow added
-			radiance = vec3(view_only ? 1.0 : 0.0, (rec.emission_rg | rec.emission_b) != 0u ? 1.0 : 0.0, add ? 1.0 : 0.0);
-		} else if (dbg == 2u) { // R: nr.w x 4 (0.08 -> 0.32), G: gain > 0 (gain x 0.5 clamped), B: a cached (world cache) hit
-			const float g2 = view_only ? uintBitsToFloat(params.pad0) * (1.0 - smoothstep(REALISM_EMITTER_SPEC_LO, REALISM_EMITTER_SPEC_HI, nr.w)) : 0.0;
-			radiance = vec3(nr.w * 4.0, clamp(g2 * 0.5, 0.0, 1.0), cached ? 1.0 : 0.0);
-		}
+		radiance = realism_shade_hit(origin, dir, t, inst, prim, p, nr.w, hit_cached, shadow_rays);
 	}
+#ifdef GATHER
+	if ((params.rough_skip & GX_COUNT) != 0u) {
+		gx_count(0u, 1u);
+		gx_count(1u, shadow_rays);
+		gx_count(2u, hit_cached ? 1u : 0u);
+		gx_count(3u, missed ? 1u : 0u);
+	}
+#endif
 	imageStore(out_radiance, tp, vec4(radiance, lin_depth));
 #ifndef GATHER
 	imageStore(out_hit_dist, tp, vec4(hit_len));
@@ -690,7 +675,11 @@ void main() {
 				float a = mix(0.5, params.temporal_alpha, clamp(nr.w / 0.3, 0.0, 1.0));
 #endif
 				vec3 h = clamp(hist.rgb, mn, mx);
-#ifndef GATHER
+#ifdef GATHER
+				if ((params.rough_skip & GX_NOCLAMP) != 0u) {
+					h = hist.rgb; // gx_clamp_p = 0
+				}
+#else
 				// rt_refl_clip_k (default 0 = off): rough lobes traced at 1 spp hit a small bright source (a window)
 				// in few texels; the 4x4 min / max then drops it wherever none of them hit this frame, which cuts the
 				// glow's tails to a hard core (hl_windows floor). k > 0: the range is the neighbourhood's mean +- k sigma;

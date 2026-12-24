@@ -301,6 +301,11 @@ private:
 	RID gather_frame_ubo;
 	bool gather_supported = false;
 	uint64_t gather_frame = 0;
+	// M0 gx arms (gx_mode > 0): ray counters of the gather trace (gx_count; 4 uints, set 1 binding 16 of the gather trace,
+	// read back asynchronously, published as gx_* stats 2-3 frames late).
+	RID gx_count_buffer;
+	static void _gx_counts_cb(const PackedByteArray &p_data, double p_lights, double p_gi_rays);
+	static void _gx_wc_counts_cb(const PackedByteArray &p_data, double p_lights);
 	uint32_t gpu_error_epoch_seen = 0; // Realism::gpu_error_epoch when the volume was last (re)created.
 
 	// Short-range RT AO (rt_ao).
@@ -373,6 +378,9 @@ public:
 	RID get_normals_buffer() const { return normals_buffer; }
 	// wc_screen: the world cache's screen pass replaces the gather's rays (render_gather then reads the cache).
 	bool wc_screen_active() const { return wc_active && wc_screen_pipeline.is_valid(); }
+	// M0: gx_mode (0 off; 1 arm P, the per-pixel gather; 2 arm S, reserved until build 1b and treated as off). With it on
+	// the gather runs (whatever ddgi_gather is) and the world cache's screen pass doesn't.
+	int gx_mode() const;
 	bool has_records() const { return !records.is_empty(); }
 	const Stats &get_stats() const { return stats; }
 
