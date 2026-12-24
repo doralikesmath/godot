@@ -8,6 +8,7 @@
 #include "realism_gi.h"
 
 #include "core/io/file_access.h"
+#include "core/object/callable_mp.h"
 #include "core/io/image.h"
 #include "core/math/random_pcg.h"
 #include "core/os/os.h"
