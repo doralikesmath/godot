@@ -368,6 +368,7 @@ private:
 		uint64_t tlas_hash = 0;
 		uint32_t count = 0;
 		uint64_t hm_serial = 0;
+		uint64_t light_key = 0; // lights, sky, exposure and material parameters at the last restart
 	};
 	HashMap<uint64_t, RefState> ref_states;
 	uint32_t ref_resets[4] = { 0, 0, 0, 0 };

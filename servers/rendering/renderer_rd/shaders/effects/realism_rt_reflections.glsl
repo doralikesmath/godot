@@ -716,8 +716,16 @@ void ref_main() {
 	if (any(isnan(smp)) || any(isinf(smp))) {
 		smp = vec3(0.0);
 	}
+	const uint dbg = (uint(params.step_size) >> 25u) & 3u; // rt_ref_debug: 1 = constant 0.5, 2 = 0 / 1 on alternate frames (the mean must read 0.5)
+	if (dbg == 1u) {
+		smp = vec3(0.5);
+	} else if (dbg == 2u) {
+		smp = vec3(float(params.frame_index & 1u));
+	} else if (dbg == 3u) {
+		smp = vec3(float(params.frame_index) * 1e-3); // the frame count / 1000 (no mean: written directly below)
+	}
 	vec3 mean = smp;
-	if (params.frame_index > 0u) {
+	if (params.frame_index > 0u && dbg != 3u) {
 		vec3 old = imageLoad(ref_accum, p).rgb;
 		mean = old + (smp - old) / float(params.frame_index + 1u);
 	}

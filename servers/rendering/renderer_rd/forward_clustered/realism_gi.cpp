@@ -1851,7 +1851,29 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 				}
 			}
 		}
-		const bool r_cam = !(p_in.cam_transform == st.cam), r_par = serial != st.serial, r_tlas = th != st.tlas_hash || hm_serial != st.hm_serial;
+		// What the paths see besides the camera and the scene's geometry: the directional lights, the local lights, the sky,
+		// the exposure (the light buffers carry it) and material parameters. Any change restarts the mean.
+		uint64_t lk = 14695981039346656037ull;
+		auto mix = [&](const void *p_data, size_t p_len) {
+			const uint8_t *b = static_cast<const uint8_t *>(p_data);
+			for (size_t i = 0; i < p_len; i++) {
+				lk = (lk ^ b[i]) * 1099511628211ull;
+			}
+		};
+		mix(&p_in.light_hash, sizeof(p_in.light_hash));
+		mix(&p_in.exposure, sizeof(float));
+		mix(&p_in.ibl_exposure, sizeof(float));
+		mix(&p_in.ambient_color, sizeof(Color));
+		mix(&p_in.directional_light_count, sizeof(uint32_t));
+		const uint64_t rad = p_in.radiance_valid ? p_in.radiance_texture.get_id() : 0;
+		mix(&rad, sizeof(rad));
+		mix(&p_in.local_light_count, sizeof(uint32_t));
+		if (p_in.local_lights && p_in.local_light_count) {
+			mix(p_in.local_lights, sizeof(LocalLight) * p_in.local_light_count);
+		}
+		const uint64_t mpv = MaterialStorage::get_singleton()->get_material_params_version();
+		mix(&mpv, sizeof(mpv));
+		const bool r_cam = !(p_in.cam_transform == st.cam), r_par = serial != st.serial || lk != st.light_key, r_tlas = th != st.tlas_hash || hm_serial != st.hm_serial;
 		if (r_cam || !proj_same || r_par || r_tlas) {
 			ref_resets[0] += r_cam ? 1 : 0; // which change restarted the mean (stats ref_resets_*)
 			ref_resets[1] += proj_same ? 0 : 1;
@@ -1863,6 +1885,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 			st.serial = serial;
 			st.tlas_hash = th;
 			st.hm_serial = hm_serial;
+			st.light_key = lk;
 		}
 		ReflFrameUBO ubo = {};
 		MaterialStorage::store_camera(p_projection.inverse(), ubo.inv_projection);
@@ -1896,7 +1919,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		const uint32_t spp = uint32_t(CLAMP(int(_p("rt_ref_spp", 1.0f)), 1, 4));
 		const uint32_t bounces = uint32_t(CLAMP(int(_p("rt_ref_bounces", 4.0f)), 1, 16));
 		const uint32_t max_b = uint32_t(CLAMP(int(_p("rt_ref_max_bounces", 8.0f)), int(bounces), 16));
-		pc.step_size = int32_t(spp | (bounces << 8) | (max_b << 16) | (uint32_t(sig) << 24));
+		pc.step_size = int32_t(spp | (bounces << 8) | (max_b << 16) | (uint32_t(sig) << 24) | (uint32_t(CLAMP(int(_p("rt_ref_debug", 0.0f)), 0, 3)) << 25));
 		pc.rough_skip = 0x40000u; // GX_ON with hits H0: shaded hits with the local lights
 		const float ref_gain = p_in.exposure; // the hits' emission x the camera's exposure (pad0 = last_step's bits)
 		memcpy(&pc.last_step, &ref_gain, sizeof(float));
