@@ -291,6 +291,17 @@ bool masked_hit_blocks(uint rec_i, uint prim, vec2 bary, bool front) {
 	uv = uv * r.p0.yz + vec2(r.p0.w, r.p1.x);
 	vec4 t = textureLod(sampler2D(mask_textures[nonuniformEXT(r.tex_index)], mask_sampler), uv, 0.0);
 	float a = (r.p1.z > 0.5 ? t.r : t.a) * r.p1.y;
+	if (r.p0.x < 0.0) {
+		// rt_blend_as_mask 2 (a blended surface traced as masked, stochastic): blocks with probability alpha, from a hash of
+		// the hit and the invocation (a per-ray number; soft edges give partial shadow, as Cycles' stochastic alpha).
+		uint h = floatBitsToUint(bary.x) * 0x9e3779b9u ^ floatBitsToUint(bary.y) * 0x85ebca6bu ^ prim * 0xc2b2ae35u ^ (gl_GlobalInvocationID.x * 0x27d4eb2du + gl_GlobalInvocationID.y * 0x165667b1u + gl_GlobalInvocationID.z * 0x2545f491u);
+		h ^= h >> 16u;
+		h *= 0x7feb352du;
+		h ^= h >> 15u;
+		h *= 0x846ca68bu;
+		h ^= h >> 16u;
+		return a > float(h >> 8u) * (1.0 / 16777216.0);
+	}
 	return a >= r.p0.x;
 }
 

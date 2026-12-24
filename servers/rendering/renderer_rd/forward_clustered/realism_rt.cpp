@@ -240,6 +240,38 @@ RealismRT::SurfaceClass RealismRT::_classify_material(RID p_material, MaskedReco
 		if (Realism::get_singleton()->get_param("ddgi_emissive", 0.0f) > 0.0f && material_may_emit(p_material)) {
 			return SURFACE_EMISSIVE; // A glowing translucent shade: GI rays see its light, the sun passes it.
 		}
+		// rt_blend_as_mask (default 0): foliage and cut-outs exported as glTF BLEND arrive as alpha with a depth pre-pass
+		// (gltf_document.cpp maps BLEND to TRANSPARENCY_ALPHA_DEPTH_PRE_PASS) and were skipped like glass, so a tree cast
+		// no ray-traced shadow and was missing from GI, cache and reflection rays. 1: such a surface (depth pre-pass, an
+		// albedo texture, no realism_transmittance declared) is traced as masked with the texture alpha x albedo alpha
+		// >= 0.5 (alpha_scissor_threshold if set); 2: blocks with probability alpha (per ray). Glass without an albedo
+		// texture, and textured panes whose albedo alpha is below the threshold (mode 1), still let the light through.
+		const int blend_mask = int(Realism::get_singleton()->get_param("rt_blend_as_mask", 0.0f));
+		if (blend_mask > 0 && sd->uses_depth_prepass_alpha && !sd->uniforms.has(StringName("realism_transmittance"))) {
+			Variant tex_v = mst->material_get_param(p_material, StringName("texture_albedo"));
+			if (tex_v.get_type() == Variant::RID && RID(tex_v).is_valid()) {
+				auto bparam = [&](const char *p_name) -> Variant {
+					Variant v = mst->material_get_param(p_material, StringName(p_name));
+					return v.get_type() == Variant::NIL && sd->uniforms.has(StringName(p_name)) ? sd->get_default_parameter(StringName(p_name)) : v;
+				};
+				r_record.program = ALPHA_PROGRAM_TEXTURE;
+				Variant th = bparam("alpha_scissor_threshold");
+				r_record.p0[0] = blend_mask >= 2 ? -1.0f : (th.get_type() == Variant::FLOAT ? CLAMP(float(th), 0.01f, 1.0f) : 0.5f);
+				Variant sc = bparam("uv1_scale");
+				Variant of = bparam("uv1_offset");
+				const Vector3 scale = sc.get_type() == Variant::VECTOR3 ? Vector3(sc) : Vector3(1, 1, 1);
+				const Vector3 offset = of.get_type() == Variant::VECTOR3 ? Vector3(of) : Vector3();
+				r_record.p0[1] = scale.x;
+				r_record.p0[2] = scale.y;
+				r_record.p0[3] = offset.x;
+				r_record.p1[0] = offset.y;
+				Variant alb = bparam("albedo");
+				r_record.p1[1] = alb.get_type() == Variant::COLOR ? Color(alb).a : 1.0f;
+				r_record.p1[2] = 0.0f;
+				r_texture = RID(tex_v);
+				return SURFACE_MASKED;
+			}
+		}
 		return SURFACE_SKIP; // Glass and other blended surfaces let the sun through.
 	}
 	if (!sd->uses_alpha_clip && !sd->uses_discard) {
