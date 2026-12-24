@@ -600,6 +600,9 @@ void ref_main() {
 	const uint bounces = clamp((uint(params.step_size) >> 8u) & 0xFFu, 1u, 16u);
 	const uint max_b = clamp((uint(params.step_size) >> 16u) & 0xFFu, bounces, 16u);
 	const bool spec = ((uint(params.step_size) >> 24u) & 1u) != 0u;
+	// rt_ref_far 1 (ablation): the path ends at its first hit, which takes the DDGI volume's irradiance for everything
+	// beyond (the real-time hit shading's far bounce) instead of further bounces.
+	const bool far_ddgi = ((uint(params.step_size) >> 27u) & 1u) != 0u && frame.misc.w > 0.5;
 	const float tmax = params.max_roughness;
 	const float gain = uintBitsToFloat(params.pad0); // emission x the camera's exposure
 	vec3 sum = vec3(0.0);
@@ -697,6 +700,10 @@ void ref_main() {
 			if (frame.gx_ext.x > 0u) {
 				gx_local_shadow_rays = 0u;
 				L += T * cd * local_lights_radiance(hit, ns, ref_hash(seed ^ 0x68bc21ebu), false);
+			}
+			if (far_ddgi) {
+				L += T * cd * ddgi_sample_irradiance(hit, ns, vv).rgb * DDGI_VIEW_SCALE(ddgi);
+				break;
 			}
 			// Continue: GGX (VNDF) with probability ~ the Fresnel share, else cosine-weighted diffuse.
 			vec3 fv = ref_fresnel(f0, dot(ns, vv));

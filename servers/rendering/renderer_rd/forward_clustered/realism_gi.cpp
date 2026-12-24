@@ -1321,7 +1321,7 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 	// the volume's grid: the reference needs no volume). rt_ref_term (bits 18-20, scene shader): draw one lighting term
 	// only, to compare with Cycles' light passes: 1 direct (sun and local lights, diffuse + specular), 2 diffuse indirect
 	// (the ambient / gather), 3 specular indirect (reflections), 4 emission, 5 everything but emission.
-	if (_p("rt_ref_mode", 0.0f) > 0.5f) {
+	if (_p("rt_ref_mode", 0.0f) > 0.5f && _p("rt_ref_diffuse", 1.0f) > 0.5f) {
 		u.misc[3] |= 128u; // DDGI_FLAG_REF
 	}
 	u.misc[3] |= uint32_t(CLAMP(int(_p("rt_ref_term", 0.0f) + 0.5f), 0, 7)) << 18;
@@ -1823,7 +1823,8 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	// rt_ref_mode 1: the reference path tracer (both signals; realism_rt_reflections.glsl REF_PT). Its own branch: full
 	// internal resolution, a 32-bit running mean restarted on any camera, parameter or RT scene change, no temporal or
 	// denoise pass.
-	if (int(_p("rt_ref_mode", 0.0f)) > 0 && ref_pipeline.is_valid()) {
+	// rt_ref_diffuse / rt_ref_specular = 0: that signal takes its real-time path instead (the ablation's arms).
+	if (int(_p("rt_ref_mode", 0.0f)) > 0 && ref_pipeline.is_valid() && _p(p_gather ? "rt_ref_diffuse" : "rt_ref_specular", 1.0f) > 0.5f) {
 		const int sig = p_gather ? 0 : 1;
 		if (ref_states.size() > 64) {
 			ref_states.clear(); // render buffers freed since (keys are their addresses)
@@ -1919,7 +1920,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		const uint32_t spp = uint32_t(CLAMP(int(_p("rt_ref_spp", 1.0f)), 1, 4));
 		const uint32_t bounces = uint32_t(CLAMP(int(_p("rt_ref_bounces", 4.0f)), 1, 16));
 		const uint32_t max_b = uint32_t(CLAMP(int(_p("rt_ref_max_bounces", 8.0f)), int(bounces), 16));
-		pc.step_size = int32_t(spp | (bounces << 8) | (max_b << 16) | (uint32_t(sig) << 24) | (uint32_t(CLAMP(int(_p("rt_ref_debug", 0.0f)), 0, 3)) << 25));
+		pc.step_size = int32_t(spp | (bounces << 8) | (max_b << 16) | (uint32_t(sig) << 24) | (uint32_t(CLAMP(int(_p("rt_ref_debug", 0.0f)), 0, 3)) << 25) | (_p("rt_ref_far", 0.0f) > 0.5f ? (1u << 27) : 0u));
 		pc.rough_skip = 0x40000u; // GX_ON with hits H0: shaded hits with the local lights
 		const float ref_gain = p_in.exposure; // the hits' emission x the camera's exposure (pad0 = last_step's bits)
 		memcpy(&pc.last_step, &ref_gain, sizeof(float));
