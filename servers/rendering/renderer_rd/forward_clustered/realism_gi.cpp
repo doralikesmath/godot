@@ -126,6 +126,9 @@ RealismGI::~RealismGI() {
 	if (gx_count_buffer.is_valid()) {
 		rd->free_rid(gx_count_buffer);
 	}
+	if (sp_probe_buffer.is_valid()) {
+		rd->free_rid(sp_probe_buffer);
+	}
 	if (refl_initialized && refl_version.is_valid()) {
 		refl_shader.version_free(refl_version);
 	}
@@ -1443,6 +1446,9 @@ bool RealismGI::reflections_supported() {
 	modes.push_back("\n#define MODE_TEMPORAL\n#define GATHER\n");
 	modes.push_back("\n#define MODE_DENOISE\n#define GATHER\n");
 	modes.push_back("\n#define MODE_TRACE\n#define GATHER\n#define WC_SCREEN\n"); // 6: the world cache's screen pass
+	modes.push_back("\n#define MODE_TRACE\n#define GATHER\n#define SP_TRACE\n"); // 7-9: M0 arm S (gx_mode 2)
+	modes.push_back("\n#define MODE_TRACE\n#define GATHER\n#define SP_INTEGRATE\n");
+	modes.push_back("\n#define MODE_TRACE\n#define GATHER\n#define SP_RESOLVE\n");
 	refl_shader.initialize(modes, octmap_array ? "\n#define USE_RADIANCE_OCTMAP_ARRAY\n" : "");
 	refl_version = refl_shader.version_create();
 	for (int i = 0; i < REFL_MAX; i++) {
@@ -1477,6 +1483,15 @@ bool RealismGI::reflections_supported() {
 			wc_screen_pipeline = rd->compute_pipeline_create(s);
 		}
 	}
+	for (int i = 0; i < SP_PASS_MAX; i++) {
+		RID s = refl_shader.version_get_shader(refl_version, 2 * REFL_MAX + 1 + i);
+		if (s.is_null()) {
+			ERR_PRINT("Realism M0 arm S: screen-probe pass " + itos(i) + " failed to compile; gx_mode 2 runs as 0.");
+			sp_pipelines[0] = RID();
+			break;
+		}
+		sp_pipelines[i] = rd->compute_pipeline_create(s);
+	}
 	refl_supported = true;
 	print_line("Realism RT reflections: ready (ray query, hit lighting).");
 	return true;
@@ -1484,10 +1499,10 @@ bool RealismGI::reflections_supported() {
 
 int RealismGI::gx_mode() const {
 	const int m = CLAMP(int(_p("gx_mode", 0.0f)), 0, 2);
-	if (m == 2) {
-		WARN_PRINT_ONCE("Realism gx_mode 2 (arm S, screen probes) is not in this build; the gather stays as without gx_mode.");
+	if (m == 2 && refl_initialized && sp_pipelines[0].is_null()) {
+		return 0; // arm S failed to compile (printed once at init)
 	}
-	return m == 1 ? 1 : 0; // 2 (arm S) comes with build 1b.
+	return m;
 }
 
 // gx_count read-backs (render thread, a few frames late). Counters: 0 primary rays, 1 shadow rays at hits (sun and local
@@ -1551,9 +1566,15 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	const float scale = CLAMP(_p(p_gather ? "rt_gather_trace_scale" : "rt_refl_trace_scale", p_gather ? 0.5f : 1.0f), 0.25f, 1.0f);
 	// M0 gx arm P (gx_mode 1): half resolution (gx_rays_level 0) or quarter (1), whatever rt_gather_trace_scale is.
 	const int gx = p_gather ? gx_mode() : 0;
-	const uint32_t div = gx > 0 ? (_p("gx_rays_level", 0.0f) > 0.5f ? 4u : 2u) : (scale <= 0.75f ? 2u : 1u);
+	// Arm S (gx_mode 2): its resolve writes the half-resolution texture whatever the level; gx_rays_level sets the rays per
+	// probe instead (8 x 8 at 0, 4 x 4 at 1). One probe per 16 x 16 tile.
+	const uint32_t div = gx == 1 ? (_p("gx_rays_level", 0.0f) > 0.5f ? 4u : 2u) : (gx == 2 ? 2u : (scale <= 0.75f ? 2u : 1u));
 	const Size2i tsize((size.x + int(div) - 1) / int(div), (size.y + int(div) - 1) / int(div));
-	if (!p_rb->has_texture(scope, SNAME("noisy")) || p_rb->get_texture_format(scope, SNAME("noisy")).width != uint32_t(tsize.x)) {
+	const int sp_r = _p("gx_rays_level", 0.0f) > 0.5f ? 4 : 8;
+	const Size2i sp_grid((size.x + 15) / 16, (size.y + 15) / 16);
+	const Size2i sp_atlas_size(sp_grid.x * sp_r, sp_grid.y * sp_r);
+	const bool sp_atlas_stale = gx == 2 && (!p_rb->has_texture(scope, SNAME("sp_atlas")) || p_rb->get_texture_format(scope, SNAME("sp_atlas")).width != uint32_t(sp_atlas_size.x) || p_rb->get_texture_format(scope, SNAME("sp_atlas")).height != uint32_t(sp_atlas_size.y));
+	if (sp_atlas_stale || !p_rb->has_texture(scope, SNAME("noisy")) || p_rb->get_texture_format(scope, SNAME("noisy")).width != uint32_t(tsize.x)) {
 		p_rb->clear_context(scope);
 		const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
 		RID n = p_rb->create_texture(scope, SNAME("noisy"), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, tsize, 1, 1, true);
@@ -1561,6 +1582,10 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		if (!p_gather) { // rt_refl_hit_radius: the trace's ray lengths
 			RID hd = p_rb->create_texture(scope, SNAME("hitd"), RD::DATA_FORMAT_R16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, tsize, 1, 1, true);
 			rd->texture_clear(hd, Color(0, 0, 0, 0), 0, 1, 0, 1);
+		}
+		if (gx == 2) {
+			RID a = p_rb->create_texture(scope, SNAME("sp_atlas"), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, sp_atlas_size, 1, 1, true);
+			rd->texture_clear(a, Color(0, 0, 0, -1), 0, 1, 0, 1);
 		}
 		for (const char *name : { "history_a", "history_b", "denoise_a", "denoise_b" }) {
 			RID t = p_rb->create_texture(scope, StringName(name), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size, 1, 1, true);
@@ -1670,7 +1695,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 			if (len > 0.0f) {
 				pc.max_roughness = MAX(len, 0.1f);
 			}
-			pc.temporal_alpha = CLAMP(_p("gx_temporal_alpha_p", 0.1f), 0.01f, 1.0f);
+			pc.temporal_alpha = CLAMP(_p(gx == 2 ? "gx_temporal_alpha_s" : "gx_temporal_alpha_p", 0.1f), 0.01f, 1.0f);
 			pc.rough_skip |= 0x40000u;
 			if (len > 0.0f) {
 				pc.rough_skip |= 0x80000u;
@@ -1679,7 +1704,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 			if (_p("gx_count", 1.0f) > 0.5f) {
 				pc.rough_skip |= 0x400000u;
 			}
-			if (int(_p("gx_clamp_p", 1.0f)) <= 0) {
+			if (int(_p(gx == 2 ? "gx_clamp_s" : "gx_clamp_p", 1.0f)) <= 0) {
 				pc.rough_skip |= 0x800000u;
 			}
 		}
@@ -1711,15 +1736,79 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	if (gx_counting) {
 		rd->buffer_clear(gx_count_buffer, 0, 16);
 	}
-	if (wc_screen) {
+	if (gx == 2) {
+		// Arm S: placement + probe rays into the atlas (timed alone: build 1b's stop test), SH per probe, per-pixel resolve
+		// into the trace texture the temporal pass reads.
+		const uint32_t nprobes = uint32_t(sp_grid.x * sp_grid.y);
+		if (sp_probe_buffer.is_null() || sp_probe_capacity < nprobes) {
+			if (sp_probe_buffer.is_valid()) {
+				rd->free_rid(sp_probe_buffer);
+			}
+			sp_probe_capacity = nprobes;
+			Vector<uint8_t> zero;
+			zero.resize(nprobes * 11 * 16);
+			memset(zero.ptrw(), 0, zero.size());
+			sp_probe_buffer = rd->storage_buffer_create(zero.size(), Span<uint8_t>(zero.ptr(), zero.size()));
+		}
+		RID atlas = p_rb->get_texture(scope, SNAME("sp_atlas"));
+		ReflPushConstant spc = pc;
+		spc.step_size = sp_r;
+		spc.last_step = uint32_t(sp_grid.x) | (uint32_t(sp_grid.y) << 16);
+		const char *names[SP_PASS_MAX] = { "Realism RT Gather Trace", "Realism RT Gather Probe SH", "Realism RT Gather Resolve" };
+		for (int i = 0; i < SP_PASS_MAX; i++) {
+			RENDER_TIMESTAMP(names[i]);
+			RD::ComputeListID scl = rd->compute_list_begin();
+			RID sh = refl_shader.version_get_shader(refl_version, 2 * REFL_MAX + 1 + i);
+			RD::Uniform u_tlas(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, tlas);
+			RD::Uniform u_out(RD::UNIFORM_TYPE_IMAGE, 1, i == SP_PASS_TRACE ? atlas : noisy);
+			RD::Uniform u_rec(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, records_buffer);
+			RD::Uniform u_nrm(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, normals_buffer);
+			RD::Uniform u_midx(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, p_rt->get_masked_index_buffer());
+			RD::Uniform u_muv(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, p_rt->get_masked_uv_buffer());
+			RD::Uniform u_mrec(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, p_rt->get_masked_record_buffer());
+			RD::Uniform u_mtex(RD::UNIFORM_TYPE_TEXTURE, 7, p_rt->get_masked_textures_rd());
+			RD::Uniform u_msamp(RD::UNIFORM_TYPE_SAMPLER, 8, mask_sampler);
+			RD::Uniform u_irr(RD::UNIFORM_TYPE_TEXTURE, 9, ready && irradiance_atlas.is_valid() ? irradiance_atlas : black);
+			RD::Uniform u_dist(RD::UNIFORM_TYPE_TEXTURE, 10, ready && distance_atlas.is_valid() ? distance_atlas : black);
+			RD::Uniform u_pd(RD::UNIFORM_TYPE_TEXTURE, 11, ready && probe_data.is_valid() ? probe_data : black);
+			RD::Uniform u_lin(RD::UNIFORM_TYPE_SAMPLER, 12, linear_mip);
+			RD::Uniform u_rad(RD::UNIFORM_TYPE_TEXTURE, 13, radiance);
+			RD::Uniform u_lights(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 14, LightStorage::get_singleton()->get_directional_light_buffer());
+			RD::Uniform u_ddgi(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 15, params_ubo);
+			RD::Uniform u_gxc(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, gx_count_buffer);
+			RD::Uniform u_local(RD::UNIFORM_TYPE_STORAGE_BUFFER, 17, local_lights_buffer.is_valid() ? local_lights_buffer : records_buffer);
+			const RID ies = p_rt->get_ies_atlas();
+			RD::Uniform u_ies(RD::UNIFORM_TYPE_TEXTURE, 18, ies.is_valid() ? ies : ts->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE));
+			RD::Uniform u_spb(RD::UNIFORM_TYPE_STORAGE_BUFFER, 19, sp_probe_buffer);
+			RD::Uniform u_spa(RD::UNIFORM_TYPE_TEXTURE, 20, i == SP_PASS_INTEGRATE ? atlas : black);
+			RD::Uniform u_wkeys(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, wc_keys);
+			RD::Uniform u_wcells(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, wc_cells);
+			rd->compute_list_bind_compute_pipeline(scl, sp_pipelines[i]);
+			{
+				RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, p_depth }));
+				RD::Uniform u_nr(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest, p_normal_roughness }));
+				RD::Uniform u_frame(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 2, frame_ubo);
+				rd->compute_list_bind_uniform_set(scl, cache->get_cache(sh, 0, u_depth, u_nr, u_frame), 0);
+			}
+			rd->compute_list_bind_uniform_set(scl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi, u_gxc, u_local, u_ies, u_spb, u_spa), 1);
+			rd->compute_list_bind_uniform_set(scl, cache->get_cache(sh, 2, u_wkeys, u_wcells), 2);
+			rd->compute_list_set_push_constant(scl, &spc, sizeof(ReflPushConstant));
+			if (i == SP_PASS_RESOLVE) {
+				rd->compute_list_dispatch_threads(scl, tsize.x, tsize.y, 1);
+			} else {
+				rd->compute_list_dispatch_threads(scl, sp_atlas_size.x, sp_atlas_size.y, 1);
+			}
+			rd->compute_list_end();
+		}
+	} else if (wc_screen) {
 		RENDER_TIMESTAMP("Realism RT WC Screen");
 	} else if (p_gather) {
 		RENDER_TIMESTAMP("Realism RT Gather Trace");
 	} else {
 		RENDER_TIMESTAMP("Realism RT Reflections Trace");
 	}
-	RD::ComputeListID cl = rd->compute_list_begin();
-	{
+	RD::ComputeListID cl = gx == 2 ? RD::ComputeListID() : rd->compute_list_begin();
+	if (gx != 2) {
 		const int trace_mode = wc_screen ? 2 * int(REFL_MAX) : mode_base + REFL_TRACE;
 		RID sh = refl_shader.version_get_shader(refl_version, trace_mode);
 		RD::Uniform u_tlas(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, tlas);
@@ -1760,8 +1849,8 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 2, u_wkeys, u_wcells), 2);
 		rd->compute_list_set_push_constant(cl, &pc, sizeof(ReflPushConstant));
 		rd->compute_list_dispatch_threads(cl, tsize.x, tsize.y, 1);
+		rd->compute_list_end();
 	}
-	rd->compute_list_end();
 	if (gx_counting) {
 		rd->buffer_get_data_async(gx_count_buffer, callable_mp_static(&RealismGI::_gx_counts_cb).bind(double(p_in.directional_light_count), double(stats.rays)), 0, 16);
 		if (wc_active) {

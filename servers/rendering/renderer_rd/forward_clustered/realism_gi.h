@@ -305,6 +305,17 @@ private:
 	// M0 gx arms (gx_mode > 0): ray counters of the gather trace (gx_count; 4 uints, set 1 binding 16 of the gather trace,
 	// read back asynchronously, published as gx_* stats 2-3 frames late).
 	RID gx_count_buffer;
+	// M0 arm S (gx_mode 2, screen probes): the reflection shader's SP_TRACE / SP_INTEGRATE / SP_RESOLVE variants (shader
+	// modes 2 * REFL_MAX + 1..3) and the probe buffer (11 vec4 per probe: position, normal, L2 SH; realism_rt_reflections.glsl).
+	enum SPPass {
+		SP_PASS_TRACE,
+		SP_PASS_INTEGRATE,
+		SP_PASS_RESOLVE,
+		SP_PASS_MAX
+	};
+	RID sp_pipelines[SP_PASS_MAX];
+	RID sp_probe_buffer;
+	uint32_t sp_probe_capacity = 0;
 	uint32_t gx_local_count = 0; // ddgi_local_lights' lights in local_lights_buffer this frame, and their mode bits
 	uint32_t gx_local_mode = 0;
 	static void _gx_counts_cb(const PackedByteArray &p_data, double p_lights, double p_gi_rays);

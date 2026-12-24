@@ -283,6 +283,18 @@ void gx_count(uint p_slot, uint p_n) {
 		atomicAdd(gx_counts.data[p_slot], s);
 	}
 }
+
+#if defined(SP_TRACE) || defined(SP_INTEGRATE) || defined(SP_RESOLVE)
+#define SP_ANY
+// M0 arm S (gx_mode 2, screen probes): per probe SP_STRIDE vec4: 0 = world position + linear depth, 1 = normal + valid
+// (1 / 0), 2..10 = the L2 SH of the probe's incoming radiance (rgb).
+#define SP_STRIDE 11
+layout(set = 1, binding = 19, std430) restrict buffer SPProbes {
+	vec4 data[];
+}
+sp_probes;
+layout(set = 1, binding = 20) uniform texture2D sp_atlas_in; // SP_INTEGRATE: the trace's radiance atlas (a = hit distance, < 0 = empty)
+#endif
 #endif
 #endif // MODE_TRACE
 
@@ -376,9 +388,292 @@ uint gx_local_shadow_rays = 0u; // shadow rays of local lights at this invocatio
 #endif
 
 #include "realism_hit_inc.glsl"
+
+#ifdef SP_ANY
+// ---- M0 arm S: screen probes (gx_mode 2; design 2026-12-24-m0-gather-design.md sections 2.2 and 3) ----
+// One probe per 16x16 pixel tile, placed on the nearest of a jittered 4x4 sub-grid of the tile's pixels. R x R rays per
+// probe (R = step_size: 8 at gx_rays_level 0, 4 at 1), one thread each; an 8x8 group holds (8 / R)^2 probes. The dispatch
+// covers the radiance atlas: probe (i, j) owns atlas texels [i R, i R + R) x [j R, j R + R).
+// Directions: stratified over an equal-area (Shirley-Chiu concentric) hemisphere around the probe normal, jittered per ray
+// and frame, the tangent frame rotated per probe and frame. Equal area (not cosine-warped, revision 2.4) keeps the SH
+// projection's pdf constant (no 1 / cos weights at grazing directions).
+// push constants: size = internal size, trace_size = the resolve's texture (div 2), step_size = R, pad0 = probe grid
+// width | height << 16, max_roughness = ray length, rough_skip = the gx bits.
+#define SP_TILE 16
+
+shared float sp_cand_depth[64];
+shared vec4 sp_rad[64]; // SP_INTEGRATE: radiance (rgb), weight (a: 1 = a traced ray, 0 = empty)
+shared vec3 sp_dir[64];
+
+uint sp_hash(uint x) {
+	x ^= x >> 16u;
+	x *= 0x7feb352du;
+	x ^= x >> 15u;
+	x *= 0x846ca68bu;
+	x ^= x >> 16u;
+	return x;
+}
+
+float sp_rand(uint p_seed) {
+	return float(sp_hash(p_seed) >> 8u) * (1.0 / 16777216.0);
+}
+
+ivec2 sp_grid() {
+	return ivec2(int(params.pad0 & 0xFFFFu), int(params.pad0 >> 16u));
+}
+
+void sp_tangent(vec3 n, uint p_probe, out vec3 tx, out vec3 ty) {
+	vec3 a = normalize(abs(n.y) < 0.99 ? cross(n, vec3(0.0, 1.0, 0.0)) : cross(n, vec3(1.0, 0.0, 0.0)));
+	vec3 b = cross(n, a);
+	float rot = 2.0 * M_PI * sp_rand(p_probe * 0x9e3779b9u + params.frame_index * 0x632be5abu + 0x51u);
+	float c = cos(rot);
+	float s = sin(rot);
+	tx = a * c + b * s;
+	ty = cross(n, tx);
+}
+
+// The ray of cell p_cell (0..R-1)^2 of probe p_probe, in the probe's tangent space (z = normal).
+vec3 sp_dir_tangent(uint p_probe, ivec2 p_cell, int p_r) {
+	uint seed = p_probe * 0x85ebca6bu + uint(p_cell.x + p_cell.y * p_r) * 0xc2b2ae35u + params.frame_index * 0x27d4eb2du;
+	vec2 u = (vec2(p_cell) + vec2(sp_rand(seed), sp_rand(seed ^ 0x68e31da4u))) / float(p_r);
+	// Concentric disk (Shirley-Chiu), then equal-area hemisphere: z = 1 - r^2.
+	vec2 a = u * 2.0 - 1.0;
+	float r;
+	float phi;
+	if (a.x == 0.0 && a.y == 0.0) {
+		r = 0.0;
+		phi = 0.0;
+	} else if (abs(a.x) > abs(a.y)) {
+		r = a.x;
+		phi = (M_PI / 4.0) * (a.y / a.x);
+	} else {
+		r = a.y;
+		phi = (M_PI / 2.0) - (M_PI / 4.0) * (a.x / a.y);
+	}
+	float r2 = r * r;
+	float s = abs(r) * sqrt(max(0.0, 2.0 - r2));
+	float sg = r < 0.0 ? -1.0 : 1.0;
+	return vec3(sg * s * cos(phi), sg * s * sin(phi), 1.0 - r2);
+}
+
+void sp_sh9(vec3 d, out float y[9]) {
+	y[0] = 0.282095;
+	y[1] = 0.488603 * d.y;
+	y[2] = 0.488603 * d.z;
+	y[3] = 0.488603 * d.x;
+	y[4] = 1.092548 * d.x * d.y;
+	y[5] = 1.092548 * d.y * d.z;
+	y[6] = 0.315392 * (3.0 * d.z * d.z - 1.0);
+	y[7] = 1.092548 * d.x * d.z;
+	y[8] = 0.546274 * (d.x * d.x - d.y * d.y);
+}
+
+// Irradiance / pi at normal n from probe p_probe's SH (Ramamoorthi-Hanrahan cosine lobe: pi, 2 pi / 3, pi / 4).
+vec3 sp_eval(uint p_probe, vec3 n) {
+	float y[9];
+	sp_sh9(n, y);
+	const float band[9] = float[](1.0, 2.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0, 0.25, 0.25, 0.25, 0.25, 0.25);
+	vec3 e = vec3(0.0);
+	uint base = p_probe * SP_STRIDE + 2u;
+	for (int i = 0; i < 9; i++) {
+		e += sp_probes.data[base + uint(i)].rgb * (band[i] * y[i]);
+	}
+	return max(e, vec3(0.0));
+}
+
+void sp_main() {
+	const int R = max(params.step_size, 1);
+	const ivec2 grid = sp_grid();
+	const ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+#ifdef SP_RESOLVE
+	// Per trace texel (half resolution, jittered as arm P): the 4 nearest probes, bilinear in tile space x plane weight x
+	// normal weight, each evaluated at the pixel's own normal; no support: the probe nearest in depth, then the DDGI volume.
+	if (any(greaterThanEqual(gid, params.trace_size))) {
+		return;
+	}
+	ivec2 p = min(gid * int(params.trace_div) + trace_jitter(), params.size - 1);
+	vec2 uv = (vec2(p) + 0.5) / vec2(params.size);
+	float depth = texelFetch(source_depth, p, 0).r;
+	if (depth <= 0.0) {
+		imageStore(out_radiance, gid, vec4(0.0, 0.0, 0.0, -1.0));
+		return;
+	}
+	vec3 view_pos = view_from_depth(uv, depth);
+	float lin_depth = -view_pos.z;
+	vec3 world_pos = (frame.cam_to_world * vec4(view_pos, 1.0)).xyz;
+	vec3 n = normalize(mat3(frame.cam_to_world) * normal_roughness_at(p).xyz);
+	vec2 f = (vec2(p) + 0.5) / float(SP_TILE) - 0.5;
+	ivec2 b = ivec2(floor(f));
+	vec2 w = f - vec2(b);
+	vec3 acc = vec3(0.0);
+	float wsum = 0.0;
+	float best_dz = 1e9;
+	int best = -1;
+	float plane_tol = 0.03 * lin_depth + 0.02;
+	for (int k = 0; k < 4; k++) {
+		ivec2 o = ivec2(k & 1, k >> 1);
+		ivec2 q = clamp(b + o, ivec2(0), grid - 1);
+		uint pi = uint(q.x + q.y * grid.x);
+		vec4 rec0 = sp_probes.data[pi * SP_STRIDE];
+		vec4 rec1 = sp_probes.data[pi * SP_STRIDE + 1u];
+		if (rec1.w < 0.5) {
+			continue;
+		}
+		float dz = abs(rec0.w - lin_depth) / max(lin_depth, 1e-3);
+		if (dz < best_dz) {
+			best_dz = dz;
+			best = int(pi);
+		}
+		float wb = (o.x == 0 ? 1.0 - w.x : w.x) * (o.y == 0 ? 1.0 - w.y : w.y) + 1e-3;
+		float wp = exp(-abs(dot(n, rec0.xyz - world_pos)) / plane_tol);
+		float wn = pow(max(dot(n, rec1.xyz), 0.0), 4.0);
+		float ww = wb * wp * wn;
+		if (ww <= 1e-4) {
+			continue;
+		}
+		acc += sp_eval(pi, n) * ww;
+		wsum += ww;
+	}
+	vec3 res;
+	if (wsum > 1e-3) {
+		res = acc / wsum;
+	} else if (best >= 0 && best_dz < 0.1) {
+		res = sp_eval(uint(best), n);
+	} else {
+		vec3 v = normalize(frame.cam_to_world[3].xyz - world_pos);
+		res = frame.misc.w > 0.5 ? ddgi_sample_irradiance(world_pos, n, v).rgb * DDGI_VIEW_SCALE(ddgi) : vec3(0.0);
+	}
+	imageStore(out_radiance, gid, vec4(res, lin_depth));
+#else
+	// SP_TRACE / SP_INTEGRATE: one thread per atlas texel.
+	const ivec2 probe = gid / R;
+	const ivec2 cell = gid - probe * R;
+	const int l = cell.x + cell.y * R;
+	const ivec2 lslot = ivec2(gl_LocalInvocationID.xy) / R;
+	const int slot = lslot.x + lslot.y * (8 / R); // this probe's place in the group (shared arrays: 64 / (R R) probes)
+	const int sbase = slot * R * R;
+	const bool in_grid = all(lessThan(probe, grid));
+	const uint pi = uint(probe.x + probe.y * grid.x);
+#ifdef SP_TRACE
+	// Placement: the first 16 threads of each probe read the jittered 4x4 sub-grid of its tile.
+	const uint pj = sp_hash(pi * 0x9e3779b9u + params.frame_index * 0x2545f491u);
+	const ivec2 jit = ivec2(int(pj & 3u), int((pj >> 2u) & 3u));
+	if (l < 16) {
+		ivec2 cp = probe * SP_TILE + ivec2(l & 3, l >> 2) * 4 + jit;
+		float d = 0.0;
+		if (in_grid && all(lessThan(cp, params.size))) {
+			d = texelFetch(source_depth, cp, 0).r;
+		}
+		sp_cand_depth[slot * 16 + l] = d;
+	}
+	barrier();
+	if (!in_grid) {
+		return;
+	}
+	float best_d = 0.0;
+	int best_l = -1;
+	for (int i = 0; i < 16; i++) {
+		float d = sp_cand_depth[slot * 16 + i];
+		if (d > best_d) { // reverse-Z: the largest depth is the nearest; 0 = sky or outside the screen
+			best_d = d;
+			best_l = i;
+		}
+	}
+	if (best_l < 0) {
+		imageStore(out_radiance, gid, vec4(0.0, 0.0, 0.0, -1.0));
+		if (l == 0) {
+			sp_probes.data[pi * SP_STRIDE + 1u] = vec4(0.0);
+		}
+		return;
+	}
+	ivec2 pp = probe * SP_TILE + ivec2(best_l & 3, best_l >> 2) * 4 + jit;
+	vec2 uv = (vec2(pp) + 0.5) / vec2(params.size);
+	vec3 view_pos = view_from_depth(uv, best_d);
+	float lin_depth = -view_pos.z;
+	vec3 world_pos = (frame.cam_to_world * vec4(view_pos, 1.0)).xyz;
+	vec4 nr = normal_roughness_at(pp);
+	vec3 n = normalize(mat3(frame.cam_to_world) * nr.xyz);
+	if (l == 0) {
+		sp_probes.data[pi * SP_STRIDE] = vec4(world_pos, lin_depth);
+		sp_probes.data[pi * SP_STRIDE + 1u] = vec4(n, 1.0);
+	}
+	vec3 tx;
+	vec3 ty;
+	sp_tangent(n, pi, tx, ty);
+	vec3 dt = sp_dir_tangent(pi, cell, R);
+	vec3 dir = normalize(tx * dt.x + ty * dt.y + n * dt.z);
+	float tmax = params.max_roughness;
+	vec3 origin = world_pos + n * (frame.misc.y * (1.0 + 0.02 * lin_depth));
+	rayQueryEXT rq;
+	rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0x01, origin, 0.0005, dir, tmax);
+	TRACE_QUERY(rq);
+	vec3 radiance;
+	float hit_len = tmax;
+	bool hit_cached = false;
+	uint shadow_rays = 0u;
+	const bool missed = rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+	if (missed) {
+		const vec3 ray_end = origin + dir * tmax;
+		if ((params.rough_skip & GX_LONG) != 0u) {
+			radiance = frame.misc.w > 0.5 && ddgi_in_bounds(ray_end) ? ddgi_sample_irradiance(ray_end, dir, -dir).rgb * DDGI_VIEW_SCALE(ddgi) : sky_radiance(dir, frame.sky.z);
+		} else {
+			radiance = frame.misc.w > 0.5 ? ddgi_sample_irradiance(ray_end, dir, -dir).rgb * DDGI_VIEW_SCALE(ddgi) : sky_radiance(dir, frame.sky.z);
+		}
+	} else {
+		float t = rayQueryGetIntersectionTEXT(rq, true);
+		hit_len = t;
+		uint inst = uint(rayQueryGetIntersectionInstanceIdEXT(rq, true));
+		uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+		// The atlas texel seeds the hit's random choices (distinct per ray; the probe pixel is shared by R x R rays).
+		radiance = realism_shade_hit(origin, dir, t, inst, prim, gid, nr.w, hit_cached, shadow_rays);
+	}
+	if ((params.rough_skip & GX_COUNT) != 0u) {
+		gx_count(0u, 1u);
+		gx_count(1u, shadow_rays);
+		gx_count(2u, hit_cached ? 1u : 0u);
+		gx_count(3u, missed ? 1u : 0u);
+	}
+	imageStore(out_radiance, gid, vec4(radiance, hit_len));
+#else // SP_INTEGRATE
+	// The probe's rays projected to L2 SH: c_i = (2 pi / N) sum L_k Y_i(w_k) (uniform hemisphere pdf 1 / (2 pi)).
+	vec4 rec1 = in_grid ? sp_probes.data[pi * SP_STRIDE + 1u] : vec4(0.0);
+	vec4 s = in_grid ? texelFetch(sampler2D(sp_atlas_in, linear_sampler), gid, 0) : vec4(0.0, 0.0, 0.0, -1.0);
+	vec3 d = vec3(0.0, 0.0, 1.0);
+	if (rec1.w > 0.5) {
+		vec3 tx;
+		vec3 ty;
+		sp_tangent(rec1.xyz, pi, tx, ty);
+		vec3 dt = sp_dir_tangent(pi, cell, R);
+		d = normalize(tx * dt.x + ty * dt.y + rec1.xyz * dt.z);
+	}
+	sp_rad[sbase + l] = vec4(s.rgb, (rec1.w > 0.5 && s.a >= 0.0) ? 1.0 : 0.0);
+	sp_dir[sbase + l] = d;
+	barrier();
+	if (!in_grid || l >= 9 || rec1.w < 0.5) {
+		return;
+	}
+	vec3 c = vec3(0.0);
+	float wsum = 0.0;
+	for (int k = 0; k < R * R; k++) {
+		vec4 r = sp_rad[sbase + k];
+		float y[9];
+		sp_sh9(sp_dir[sbase + k], y);
+		c += r.rgb * (r.a * y[l]);
+		wsum += r.a;
+	}
+	c *= wsum > 0.0 ? 2.0 * M_PI / wsum : 0.0;
+	sp_probes.data[pi * SP_STRIDE + 2u + uint(l)] = vec4(c, 0.0);
+#endif
+#endif
+}
+#endif // SP_ANY
 #endif // MODE_TRACE
 
 void main() {
+#ifdef SP_ANY
+	sp_main();
+	return;
+#endif
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 #ifdef MODE_TRACE
 	ivec2 tp = p;
