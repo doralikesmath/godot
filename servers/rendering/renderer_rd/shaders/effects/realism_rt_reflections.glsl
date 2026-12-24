@@ -54,6 +54,9 @@ layout(set = 0, binding = 2, std140) uniform Frame {
 	// z: rt_refl_hit_radius (0 = off: the denoise radius follows roughness only; > 0 = it also grows with the hit
 	// distance, x this gain); w: tan(vertical fov / 2) / (render height / 2), the angle of one pixel.
 	vec4 refl_ext;
+	// M0 gather (gx_mode > 0): x: local lights in the buffer for shaded hits (0 = none; ddgi_local_lights' count, or 0 with
+	// gx_hit_local = 0), y: their mode (realism_gi.glsl local_mode bits), z, w: unused.
+	uvec4 gx_ext;
 }
 frame;
 
@@ -255,6 +258,17 @@ ddgi_block;
 #ifndef GATHER
 layout(r16f, set = 1, binding = 16) uniform restrict writeonly image2D out_hit_dist; // ray length (m); 0 = not traced
 #else
+// gx shaded hits: the local lights of the GI volume (ddgi_local_lights; realism_local_lights_inc.glsl) and the IES atlas.
+#include "../realism_local_light_data_inc.glsl"
+layout(set = 1, binding = 17, std430) restrict readonly buffer LocalLights {
+	GILocalLight data[];
+}
+local_lights;
+layout(set = 1, binding = 18) uniform texture2D ies_atlas;
+#define REALISM_IES_ATLAS ies_atlas
+#define REALISM_IES_SAMPLER linear_sampler
+#include "../realism_ies_inc.glsl"
+
 // gx_count: ray counters (cleared before the trace, read back asynchronously): 0 primary rays, 1 shadow rays at hits,
 // 2 hits read from the world cache, 3 misses.
 layout(set = 1, binding = 16, std430) restrict buffer GXCounts {
@@ -352,6 +366,14 @@ vec3 sample_ggx_vndf(vec3 v, float alpha, vec2 u) {
 	vec3 nh = p1 * t1 + p2 * t2 + sqrt(max(0.0, 1.0 - p1 * p1 - p2 * p2)) * vh;
 	return normalize(vec3(alpha * nh.x, alpha * nh.y, max(0.0, nh.z)));
 }
+
+#ifdef GATHER
+uint gx_local_shadow_rays = 0u; // shadow rays of local lights at this invocation's hit (gx_count)
+#define REALISM_LOCAL_MODE frame.gx_ext.y
+#define REALISM_LOCAL_COUNT frame.gx_ext.x
+#define REALISM_LOCAL_SHADOW_COUNTER gx_local_shadow_rays
+#include "../realism_local_lights_inc.glsl"
+#endif
 
 #include "realism_hit_inc.glsl"
 #endif // MODE_TRACE

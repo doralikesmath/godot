@@ -1183,6 +1183,8 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 	PushConstant pc = {};
 	pc.local_count = local_count;
 	pc.local_mode = uint32_t(CLAMP(local_mode, 0, 2)) | (uint32_t(CLAMP(int(_p("ddgi_local_rays", 1.0f)), 1, 8)) << 4);
+	gx_local_count = local_count; // M0: the gather's shaded hits read the same lights (gx_hit_local)
+	gx_local_mode = pc.local_mode;
 	pc.probe_phase = phase;
 	pc.probe_div = div;
 	pc.probe_slots = slots;
@@ -1487,9 +1489,10 @@ int RealismGI::gx_mode() const {
 	return m == 1 ? 1 : 0; // 2 (arm S) comes with build 1b.
 }
 
-// gx_count read-backs (render thread, a few frames late). Counters: 0 primary rays, 1 shadow rays at hits, 2 hits read
-// from the world cache, 3 misses. gx_total_rays = primary + shadow + the cache's relight shadow rays (gx_cache_rays, from
-// the world cache's counters) + the GI probe rays; reflection rays are not in it.
+// gx_count read-backs (render thread, a few frames late). Counters: 0 primary rays, 1 shadow rays at hits (sun and local
+// lights), 2 hits read from the world cache, 3 misses. gx_total_rays_norefl = primary + shadow + the cache's relight shadow
+// rays (gx_cache_rays, from the world cache's counters) + the GI probe rays, WITHOUT the RT reflection rays (named so in
+// the stat so no table can drop the qualifier; reflections are the same in every arm).
 static double gx_last_cache_rays = 0.0;
 
 void RealismGI::_gx_counts_cb(const PackedByteArray &p_data, double p_lights, double p_gi_rays) {
@@ -1502,7 +1505,7 @@ void RealismGI::_gx_counts_cb(const PackedByteArray &p_data, double p_lights, do
 	rs->set_stat("gx_shadow_rays", c[1]);
 	rs->set_stat("gx_cached_hits", c[2]);
 	rs->set_stat("gx_misses", c[3]);
-	rs->set_stat("gx_total_rays", double(c[0]) + double(c[1]) + gx_last_cache_rays + p_gi_rays);
+	rs->set_stat("gx_total_rays_norefl", double(c[0]) + double(c[1]) + gx_last_cache_rays + p_gi_rays);
 }
 
 void RealismGI::_gx_wc_counts_cb(const PackedByteArray &p_data, double p_lights) {
@@ -1584,6 +1587,12 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	ubo.ambient[2] = p_in.ambient_color.b;
 	if (p_gather) {
 		ubo.misc[1] = _p("rt_gather_normal_bias", 0.01f);
+		if (gx_mode() > 0 && _p("gx_hit_local", 1.0f) > 0.5f) {
+			// M0: shaded gather hits take the local lights as the world cache's relight does (ddgi_local_lights; none
+			// when it is 0, as for the cache).
+			ubo.gx_ext[0] = gx_local_count;
+			ubo.gx_ext[1] = gx_local_mode;
+		}
 	} else {
 		// rt_refl_clip_k (0 = min / max clamp, > 0 = variance clipping mean +- k sigma, < 0 = unclamped) from
 		// rt_refl_clip_roughness (0.3) up; rt_refl_hit_radius (0 = off) widens the denoise radius with the hit distance.
@@ -1739,7 +1748,10 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		}
 		if (p_gather) {
 			RD::Uniform u_gxc(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, gx_count_buffer); // gx_count (bound whether or not it counts)
-			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi, u_gxc), 1);
+			RD::Uniform u_local(RD::UNIFORM_TYPE_STORAGE_BUFFER, 17, local_lights_buffer.is_valid() ? local_lights_buffer : records_buffer); // gx shaded hits
+			const RID ies = p_rt->get_ies_atlas();
+			RD::Uniform u_ies(RD::UNIFORM_TYPE_TEXTURE, 18, ies.is_valid() ? ies : ts->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE));
+			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi, u_gxc, u_local, u_ies), 1);
 		} else {
 			RD::Uniform u_hd(RD::UNIFORM_TYPE_IMAGE, 16, p_rb->get_texture(scope, SNAME("hitd")));
 			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi, u_hd), 1);

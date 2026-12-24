@@ -6,6 +6,8 @@
 //               when the cell has too few samples or lies beyond wc_screen_distance
 //   H2          as H1 with the hit LOD bias 0 (the screen pass's cell size)
 //   H3          as H2, but H0 when the ray is shorter than the hit's cell edge (SHaRC's rule)
+// gx shaded hits add the local lights (ddgi_local_lights, gx_hit_local; realism_local_lights_inc.glsl, included by the
+// trace under GATHER); the legacy paths don't.
 // The including shader declares, before including this file: params (rough_skip; pad0 = the emission gain's bits),
 // frame, ddgi, gi_records, tri_normals, directional_lights, tlas, TRACE_QUERY, sky_radiance, ddgi_sample_irradiance,
 // the wc_* functions, the RT_REFL_* bits and REALISM_EMITTER_SPEC_LO / HI, MAX_DIRECTIONAL_LIGHTS, NO_NORMALS and,
@@ -80,6 +82,15 @@ vec3 realism_shade_hit(vec3 p_origin, vec3 p_dir, float p_t, uint p_inst, uint p
 		}
 		light += directional_lights.data[i].color * directional_lights.data[i].energy * (ndl * vis / M_PI);
 	}
+#ifdef GATHER
+	if (gx && !cached && frame.gx_ext.x > 0u) {
+		// gx shaded hits (H0, and H1-H3's fallbacks) also take the local lights' direct light, as the cache's relight does
+		// (realism_gi.glsl gi_hit_light: the same loop, lights and shadow-ray picks), so H0 and H1 see the same lights.
+		gx_local_shadow_rays = 0u;
+		light += local_lights_radiance(hit, hn, uint(p_pix.x) * 0x9e3779b9u + uint(p_pix.y) * 0x85ebca6bu + params.frame_index * 0x27d4eb2du, false);
+		r_shadow_rays += gx_local_shadow_rays;
+	}
+#endif
 	if (cached) {
 	} else if (frame.misc.w > 0.5) {
 		light += ddgi_sample_irradiance(hit, hn, -p_dir).rgb * DDGI_VIEW_SCALE(ddgi);

@@ -288,6 +288,7 @@ private:
 		float misc[4];
 		float ambient[4];
 		float refl_ext[4]; // rt_refl_clip_k, rt_refl_clip_roughness, rt_refl_hit_radius, pixel angle (realism_rt_reflections.glsl)
+		uint32_t gx_ext[4]; // M0 gather: local light count and mode for shaded hits (gx_hit_local), unused, unused
 	};
 	RealismRtReflectionsShaderRD refl_shader;
 	RID refl_version;
@@ -304,6 +305,8 @@ private:
 	// M0 gx arms (gx_mode > 0): ray counters of the gather trace (gx_count; 4 uints, set 1 binding 16 of the gather trace,
 	// read back asynchronously, published as gx_* stats 2-3 frames late).
 	RID gx_count_buffer;
+	uint32_t gx_local_count = 0; // ddgi_local_lights' lights in local_lights_buffer this frame, and their mode bits
+	uint32_t gx_local_mode = 0;
 	static void _gx_counts_cb(const PackedByteArray &p_data, double p_lights, double p_gi_rays);
 	static void _gx_wc_counts_cb(const PackedByteArray &p_data, double p_lights);
 	uint32_t gpu_error_epoch_seen = 0; // Realism::gpu_error_epoch when the volume was last (re)created.
