@@ -228,10 +228,10 @@
 			Open edges never move. Separately simplified meshes that meet stay closed, but meshes with many open edges keep many triangles at every LOD.
 		</constant>
 		<constant name="LOD_BORDER_AUTO" value="1" enum="LODBorderMode">
-			Open edges move, except those shared between surfaces of this mesh and those along a side of its bounding box. A step that would lose more than a quarter of the surface keeps them in place. The scene importer also keeps edges shared with other meshes in the same file.
+			Open edges move, except those shared between surfaces of this mesh and those along a side of its bounding box. Connected parts whose outline would change noticeably, such as leaves and strips, keep them in place. The scene importer also keeps edges shared with other meshes in the same file.
 		</constant>
 		<constant name="LOD_BORDER_FREE" value="2" enum="LODBorderMode">
-			All open edges move, except in a step that would lose more than a quarter of the surface.
+			Like [constant LOD_BORDER_AUTO], but also moves the edges that another piece may meet.
 		</constant>
 	</constants>
 </class>

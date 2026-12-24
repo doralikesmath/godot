@@ -1021,10 +1021,10 @@ void ImporterMesh::generate_lods(float p_normal_merge_angle, Array p_bone_transf
 		// Open borders. If they cannot move, the simplifier runs out of edges to collapse once mostly borders are left, however far away the
 		// mesh is. If they all move, separately simplified pieces come apart. So keep only the ones another piece may meet.
 		LocalVector<uint8_t> vertex_lock;
+		LocalVector<uint8_t> open_edges;
 		bool move_borders = false;
 		if (lod_border_mode != LOD_BORDER_LOCKED) {
-			LocalVector<uint8_t> open;
-			_find_open_edges(merged_position_ids.ptr(), merged_vertex_count, merged_indices.ptr(), index_count, open);
+			_find_open_edges(merged_position_ids.ptr(), merged_vertex_count, merged_indices.ptr(), index_count, open_edges);
 			vertex_lock.resize_initialized(merged_vertex_count);
 
 			if (lod_border_mode == LOD_BORDER_AUTO) {
@@ -1034,7 +1034,7 @@ void ImporterMesh::generate_lods(float p_normal_merge_angle, Array p_bone_transf
 				const Vector3 aabb_end = mesh_aabb.get_end();
 
 				for (unsigned int j = 0; j < index_count; j++) {
-					if (!open[j]) {
+					if (!open_edges[j]) {
 						continue;
 					}
 					const int a = merged_indices[j];
@@ -1062,19 +1062,77 @@ void ImporterMesh::generate_lods(float p_normal_merge_angle, Array p_bone_transf
 				}
 			}
 			for (unsigned int j = 0; j < index_count && !move_borders; j++) {
-				move_borders = open[j] && !vertex_lock[merged_position_ids[merged_indices[j]]];
+				move_borders = open_edges[j] && !vertex_lock[merged_position_ids[merged_indices[j]]];
 			}
 		}
 
-		const auto surface_area = [&](const int *p_indices, unsigned int p_count) {
-			double area = 0.0;
+		// Narrow open parts, such as leaves and strips, must not shrink: an error of a pixel is a large share of their width, and a plant gets
+		// see-through from afar. For every connected part, watch the vector area (the area vectors of its triangles, added up). It depends only
+		// on the open border: simplifying the inside of a rough surface leaves it alone, a receding border does not.
+		struct VectorArea { // In double precision: these are sums over millions of small triangles.
+			double v[3] = {};
+			double length() const { return Math::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); }
+		};
+		LocalVector<int> part_ids; // By merged vertex.
+		LocalVector<VectorArea> part_area; // Vector area at the current LOD.
+		LocalVector<double> part_limit; // How far it may move in one step. Negative: the part's borders are locked.
+		LocalVector<VectorArea> new_part_area;
+		double total_area = 0.0;
+		uint32_t movable_parts = 0;
+		const auto measure_parts = [&](const int *p_indices, unsigned int p_count, LocalVector<VectorArea> &r_area) {
+			r_area.clear();
+			r_area.resize_initialized(part_limit.size());
 			for (unsigned int j = 0; j < p_count; j += 3) {
 				const Vector3 &v0 = merged_vertices_ptr[p_indices[j]];
-				area += (merged_vertices_ptr[p_indices[j + 1]] - v0).cross(merged_vertices_ptr[p_indices[j + 2]] - v0).length();
+				const Vector3 area = (merged_vertices_ptr[p_indices[j + 1]] - v0).cross(merged_vertices_ptr[p_indices[j + 2]] - v0);
+				VectorArea &sum = r_area[part_ids[p_indices[j]]];
+				for (int k = 0; k < 3; k++) {
+					sum.v[k] += area[k];
+				}
 			}
-			return area;
 		};
-		double current_area = move_borders ? surface_area(merged_indices.ptr(), index_count) : 0.0;
+		if (move_borders) {
+			LocalVector<int> parents(merged_position_ids);
+			const auto find_root = [&](int p_vertex) {
+				while (parents[p_vertex] != p_vertex) {
+					parents[p_vertex] = parents[parents[p_vertex]];
+					p_vertex = parents[p_vertex];
+				}
+				return p_vertex;
+			};
+			for (unsigned int j = 0; j < index_count; j += 3) {
+				const int root = find_root(merged_indices[j]);
+				parents[find_root(merged_indices[j + 1])] = root;
+				parents[find_root(merged_indices[j + 2])] = find_root(root);
+			}
+			LocalVector<int> root_parts;
+			root_parts.resize(merged_vertex_count);
+			for (int &part : root_parts) {
+				part = -1;
+			}
+			part_ids.resize(merged_vertex_count);
+			for (unsigned int j = 0; j < merged_vertex_count; j++) {
+				int &part = root_parts[find_root(j)];
+				if (part < 0) {
+					part = part_limit.size();
+					part_limit.push_back(0.0);
+				}
+				part_ids[j] = part;
+			}
+
+			measure_parts(merged_indices.ptr(), index_count, part_area);
+			for (unsigned int j = 0; j < index_count; j += 3) {
+				const Vector3 &v0 = merged_vertices_ptr[merged_indices[j]];
+				part_limit[part_ids[merged_indices[j]]] += (merged_vertices_ptr[merged_indices[j + 1]] - v0).cross(merged_vertices_ptr[merged_indices[j + 2]] - v0).length();
+			}
+			for (uint32_t j = 0; j < part_limit.size(); j++) {
+				// 1%. The surface area gives a lower bound for parts whose openings cancel out, such as a pipe.
+				part_limit[j] = MAX(part_area[j].length(), part_limit[j] * 0.1) * 0.01;
+				total_area += part_area[j].length();
+			}
+			movable_parts = part_limit.size();
+		}
+		bool step_repeated = false;
 
 		const float max_mesh_error = 1.0f; // We only need LODs that can be selected by error threshold.
 		const unsigned min_target_indices = 12;
@@ -1132,16 +1190,42 @@ void ImporterMesh::generate_lods(float p_normal_merge_angle, Array p_bone_transf
 			}
 
 			if (move_borders) {
-				// Leaves and other small open parts can shrink to nothing within the error limit, which makes a plant see-through from afar.
-				// If a step loses that much surface, do it again with the borders in place, and keep them there.
-				const double new_area = surface_area(new_indices.ptr(), new_index_count);
-				if (new_area < current_area * 0.75) {
-					print_verbose("  LOD borders locked: a step would keep only " + rtos(100.0 * new_area / current_area) + "% of the surface");
-					move_borders = false;
-					allow_prune = true;
-					continue;
+				measure_parts(new_indices.ptr(), new_index_count, new_part_area);
+				double lost = 0.0;
+				bool any_locked = false;
+				for (uint32_t j = 0; j < part_limit.size(); j++) {
+					if (part_limit[j] < 0.0) {
+						continue;
+					}
+					VectorArea change;
+					for (int k = 0; k < 3; k++) {
+						change.v[k] = new_part_area[j].v[k] - part_area[j].v[k];
+					}
+					const double moved = change.length();
+					if (moved > part_limit[j]) {
+						lost += moved;
+						part_limit[j] = -1.0;
+						movable_parts--;
+						any_locked = true;
+					}
 				}
-				current_area = new_area;
+				if (any_locked) {
+					for (unsigned int j = 0; j < index_count; j++) {
+						if (open_edges[j] && part_limit[part_ids[merged_indices[j]]] < 0.0) {
+							vertex_lock[merged_position_ids[merged_indices[j]]] = 1;
+							vertex_lock[merged_position_ids[merged_indices[j % 3 == 2 ? j - 2 : j + 1]]] = 1;
+						}
+					}
+					move_borders = movable_parts > 0;
+					// Repeat the step with the borders of these parts in place, unless they are only crumbs of the whole.
+					if (!step_repeated && lost > total_area * 0.001) {
+						step_repeated = true;
+						allow_prune = true;
+						continue;
+					}
+				}
+				step_repeated = false;
+				SWAP(part_area, new_part_area);
 			}
 
 			// Accumulate error over iterations. Usually, it's correct to use step_error as is; however, on coarse LODs, we may start
