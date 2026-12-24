@@ -453,8 +453,13 @@ void main() {
 	float alpha = max(nr.w * nr.w, 0.001);
 	float g = float(params.frame_index);
 	vec2 u = vec2(fract(ign(vec2(p) + 5.588238 * g)), fract(ign(vec2(p.yx) + 3.17 * g) + 0.61803398875 * g));
-#ifndef GATHER
+#ifdef GATHER
+	// gx arms: the PCG hash too. With long rays the IGN pair's correlation shows as diagonal streaks of sunlit-patch hits
+	// across walls and floors that the temporal and a-trous passes keep (m0b1 smoke test, hall, 2026-12-24).
+	if ((params.rough_skip & GX_ON) != 0u) {
+#else
 	if ((params.rough_skip & RT_REFL_HASH_NOISE) != 0u) {
+#endif
 		// rt_refl_hash_noise: the two IGN dimensions are correlated (both diagonal gradients of the pixel position), so
 		// a 1-sample GGX lobe draws directions in diagonal bands: streaks on rough floors that the temporal clamp keeps.
 		// A PCG hash per pixel and frame gives independent dimensions.
@@ -467,7 +472,6 @@ void main() {
 		h2 = (h2 >> 22u) ^ h2;
 		u = vec2(float(h1 >> 8u), float(h2 >> 8u)) * (1.0 / 16777216.0);
 	}
-#endif
 	vec3 vt = vec3(dot(v, tx), dot(v, ty), dot(v, n));
 #ifdef GATHER
 	// Cosine-weighted direction: the mean of the samples' radiance is irradiance / pi.
