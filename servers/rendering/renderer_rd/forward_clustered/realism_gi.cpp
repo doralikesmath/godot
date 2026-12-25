@@ -31,6 +31,18 @@ static float _p(const char *p_name, float p_default) {
 	return rs ? rs->get_param(StringName(p_name), p_default) : p_default;
 }
 
+// The emitter switches for the GI passes (realism_ddgi_data_inc.glsl WC_FLAG_EM_* / TR_OFF; all off by default):
+// em_hit 1: world-cache cells store reflected light only, every ray hit adds the emission of the triangle it hit;
+// em_tex 1: a hit's emission is its triangle's mean in the emitter table, not the material's whole-texture mean;
+// em_nee 1-3: cell updates sample the emitter table (1: light samples + cosine rays, MIS in the resampling; 2: rays
+// only; 3: light samples only), em_nee_m light candidates per update (default 4); em_nee forces em_hit;
+// gi_tr_off 1 (diagnostic): transmissive surfaces pass the GI rays undimmed.
+static uint32_t _em_flags() {
+	const uint32_t nee = uint32_t(CLAMP(int(_p("em_nee", 0.0f)), 0, 3));
+	const uint32_t m = uint32_t(CLAMP(int(_p("em_nee_m", 4.0f)), 0, 63));
+	return ((_p("em_hit", 0.0f) > 0.5f || nee > 0) ? 64u : 0u) | (_p("em_tex", 0.0f) > 0.5f ? 128u : 0u) | (_p("gi_tr_off", 0.0f) > 0.5f ? 256u : 0u) | (nee << 9) | (nee > 0 ? (m << 11) : 0u);
+}
+
 static uint32_t _encode_oct(Vector3 p_n) {
 	// Octahedral snorm16x2, the inverse of oct_to_vec3() in oct_inc.glsl.
 	float l1 = Math::abs(p_n.x) + Math::abs(p_n.y) + Math::abs(p_n.z);
@@ -289,6 +301,8 @@ void RealismGI::_update_grid(RealismRT *p_rt) {
 	mix(&counts, sizeof(counts));
 	mix(&r, sizeof(r));
 	mix(&fr, sizeof(fr));
+	const uint32_t em_bits = _em_flags();
+	mix(&em_bits, sizeof(em_bits));
 	const uint32_t err_epoch = Realism::gpu_error_epoch.load();
 	if (err_epoch != gpu_error_epoch_seen) { // A failed command buffer may have left the atlases half written.
 		gpu_error_epoch_seen = err_epoch;
@@ -569,10 +583,16 @@ RealismGI::MaterialInfo RealismGI::_material_info(RID p_material) {
 			static const char *colour_names[] = { "emission", "emission_color", "emissive", "emissive_color" };
 			static const char *energy_names[] = { "emission_energy", "emission_strength", "emission_multiplier", "emissive_strength" };
 			for (const char *n : colour_names) {
+				if (!sd->uniforms.has(StringName(n))) {
+					continue; // a stale value (emission switched off: the shader no longer declares it)
+				}
 				e = colour(n, f);
 				if (f) {
 					float k = 1.0f;
 					for (const char *en : energy_names) {
+						if (!sd->uniforms.has(StringName(en))) {
+							continue;
+						}
 						k = number(en, 1.0f, fe);
 						if (fe) {
 							break;
@@ -1151,7 +1171,8 @@ void RealismGI::_update_records(RealismRT *p_rt) {
 		lm_hash = lmh;
 		records_pending = true;
 	}
-	const bool hm_on = _p("rt_ref_mode", 0.0f) > 0.5f || _p("rt_spec_rt", 0.0f) > 0.5f; // reference paths (and rt_spec_rt) read the full material at every hit
+	// Reference paths (and rt_spec_rt) read the full material at every hit; em_tex / em_nee read the emitter table.
+	const bool hm_on = _p("rt_ref_mode", 0.0f) > 0.5f || _p("rt_spec_rt", 0.0f) > 0.5f || _p("em_tex", 0.0f) > 0.5f || _p("em_nee", 0.0f) > 0.5f;
 	if (hm_on != hm_on_built) {
 		records_pending = true;
 	}
@@ -1280,6 +1301,9 @@ void RealismGI::_update_records(RealismRT *p_rt) {
 				const uint32_t lb = _build_emitters(src, insts[src.instance], i, hr, ec, tx ? hm_textures[hr.emission_tex] : RID());
 				if (lb != 0xFFFFFFFF) {
 					hr.light_base = 1 + lb; // the uploaded index (after the header element)
+					if (hr.light_base < (1u << 24)) {
+						records[i].flags |= hr.light_base << 8; // em_tex / em_nee: the GI passes find the table through the record
+					}
 					stats.em_records++;
 				}
 			}
@@ -1617,6 +1641,7 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 	// plane; the screen pass reads the filtered E_ind (0 = off).
 	const int wc_filter = wc_screen_on ? CLAMP(int(_p("wc_filter", 0.0f)), 0, 3) : 0;
 	u.wc_a[0] = wc_on ? (1u | (_p("wc_probe_hits", 0.0f) > 0.5f ? 2u : 0u) | (_p("wc_refl_hits", 0.0f) > 0.5f ? 4u : 0u) | (wc_screen_on ? 8u : 0u) | (_p("wc_hit_volume", 1.0f) > 0.5f ? 16u : 0u) | (wc_filter > 0 ? 32u : 0u)) : 0u;
+	u.wc_a[0] |= _em_flags(); // em_hit / em_tex / em_nee / gi_tr_off (read with the cache off too: hits, the reference)
 	u.wc_a[1] = wc_capacity;
 	u.wc_a[2] = wc_frame;
 	u.wc_a[3] = uint32_t(CLAMP(int(_p("wc_evict_frames", 300.0f)), 2, 100000));
@@ -1756,7 +1781,8 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 			lmtex.push_back(rt.is_valid() ? rt : black_array);
 		}
 		RD::Uniform u_lmtex(RD::UNIFORM_TYPE_TEXTURE, 17, lmtex);
-		return cache->get_cache(sh, 1, u_tlas, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_lin, u_rad, u_lights, u_local, u_ies, u_lmrec, u_lmtri, u_lmtex);
+		RD::Uniform u_em(RD::UNIFORM_TYPE_STORAGE_BUFFER, 18, em_buffer); // em_tex / em_nee
+		return cache->get_cache(sh, 1, u_tlas, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_lin, u_rad, u_lights, u_local, u_ies, u_lmrec, u_lmtri, u_lmtex, u_em);
 	};
 
 	if (wc_on) {
@@ -1857,6 +1883,7 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 	stats.update_usec = OS::get_singleton()->get_ticks_usec() - t0;
 	if (Realism *rs = Realism::get_singleton()) {
 		rs->set_stat("gi_probes", stats.probes);
+		rs->set_stat("gi_em_flags", double(_em_flags())); // em_hit 64, em_tex 128, gi_tr_off 256, em_nee << 9, em_nee_m << 11
 		rs->set_stat("gi_grid_x", grid_counts.x);
 		rs->set_stat("gi_grid_y", grid_counts.y);
 		rs->set_stat("gi_grid_z", grid_counts.z);
@@ -2136,6 +2163,9 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		RD::Uniform u_hmtex(RD::UNIFORM_TYPE_TEXTURE, 22, hm_tex_rd);
 		RD::Uniform u_em(RD::UNIFORM_TYPE_STORAGE_BUFFER, 23, em_buffer);
 		RD::Uniform u_sky(RD::UNIFORM_TYPE_STORAGE_BUFFER, 24, sky_buffer);
+		// dn2r: the pre-pass F0 target (unsigned, nearest); the white default only stands in when no target was passed.
+		RD::Uniform u_f0(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 26, Vector<RID>({ mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED), p_in.f0_tex.is_valid() ? p_in.f0_tex : ts->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE) }));
+		RD::Uniform u_dfg(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 25, Vector<RID>({ mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED), p_in.dfg_lut.is_valid() ? p_in.dfg_lut : ts->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE) }));
 		RD::Uniform u_wkeys(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, wc_keys);
 		RD::Uniform u_wcells(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, wc_cells);
 		rd->compute_list_bind_compute_pipeline(rcl, ref_pipeline);
@@ -2145,7 +2175,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 			RD::Uniform u_frame(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 2, frame_ubo);
 			rd->compute_list_bind_uniform_set(rcl, cache->get_cache(sh, 0, u_depth, u_nr, u_frame), 0);
 		}
-		rd->compute_list_bind_uniform_set(rcl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi, u_gxc, u_local, u_ies, u_acc, u_hmrec, u_hmtri, u_hmtex, u_em, u_sky), 1);
+		rd->compute_list_bind_uniform_set(rcl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi, u_gxc, u_local, u_ies, u_acc, u_hmrec, u_hmtri, u_hmtex, u_em, u_sky, u_dfg, u_f0), 1);
 		rd->compute_list_bind_uniform_set(rcl, cache->get_cache(sh, 2, u_wkeys, u_wcells), 2);
 		const bool sky_counting = (p_pc.trace_div & (1u << 10)) != 0u && (uint32_t(p_pc.step_size) & (1u << 27)) == 0u;
 		// rt_sky_build_only 1 (cost test): the table is rebuilt every frame without sky candidates using it.
@@ -2240,6 +2270,8 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	ubo.prev_cam[0] = p_prev_cam_transform.origin.x;
 	ubo.prev_cam[1] = p_prev_cam_transform.origin.y;
 	ubo.prev_cam[2] = p_prev_cam_transform.origin.z;
+	ubo.prev_cam[3] = (_p("rt_ref_masked_opaque", 0.0f) > 0.5f ? 1.0f : 0.0f) + (_p("rt_spec_rough_view", 0.0f) > 0.5f ? 2.0f : 0.0f) + ((_p("rt_spec_ratio", 0.0f) > 1.5f && _p("rt_spec_ratio", 0.0f) < 2.5f) || _p("rt_spec_ratio", 0.0f) > 3.5f ? 4.0f : 0.0f) + (p_in.f0_active ? 8.0f : 0.0f); // test switches
+	ubo.jit_delta[2] = MAX(_p("rt_spec_max_rough", 0.0f), 0.0f); // test: rt_spec traces roughness <= this (0 = all)
 	ubo.jit_delta[0] = -0.5f * (p_prev_projection.columns[2][0] - p_projection.columns[2][0]);
 	ubo.jit_delta[1] = -0.5f * (p_prev_projection.columns[2][1] - p_projection.columns[2][1]);
 		_store_basis(p_in.sky_orientation.inverse(), ubo.sky_xform);
@@ -2312,7 +2344,10 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	}
 	// Arm S (gx_mode 2): its resolve writes the half-resolution texture whatever the level; gx_rays_level sets the rays per
 	// probe instead (8 x 8 at 0, 4 x 4 at 1). One probe per 16 x 16 tile.
-	const uint32_t div = gx == 1 ? (_p("gx_rays_level", 0.0f) > 0.5f ? 4u : 2u) : (gx == 2 ? 2u : (scale <= 0.75f ? 2u : 1u));
+	// rt_refl_trace_scale <= 0.375 with rt_spec_rt (test, 2026-12-25; the presets use 0.5): one specular ray per 4 x 4 pixels
+	// (trace_jitter's Bayer order over 16 frames); the temporal pass and the resolve read the trace texture as at div 2.
+	const bool spec_quarter = !p_gather && ref_pipeline.is_valid() && _p("rt_spec_rt", 0.0f) > 0.5f && scale <= 0.375f;
+	const uint32_t div = gx == 1 ? (_p("gx_rays_level", 0.0f) > 0.5f ? 4u : 2u) : (gx == 2 ? 2u : (spec_quarter ? 4u : (scale <= 0.75f ? 2u : 1u)));
 	const Size2i tsize((size.x + int(div) - 1) / int(div), (size.y + int(div) - 1) / int(div));
 	// rt_spec_rt 1 (default 0): the real-time specular signal traced by the reference estimator (design rev 3): a GGX VNDF
 	// ray at every roughness (blend weight 1 at all roughnesses), the hit shaded with its full material (textures,
@@ -2323,7 +2358,10 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	const Size2i sp_grid((size.x + 15) / 16, (size.y + 15) / 16);
 	const Size2i sp_atlas_size(sp_grid.x * sp_r, sp_grid.y * sp_r);
 	const bool sp_atlas_stale = gx == 2 && (!p_rb->has_texture(scope, SNAME("sp_atlas")) || p_rb->get_texture_format(scope, SNAME("sp_atlas")).width != uint32_t(sp_atlas_size.x) || p_rb->get_texture_format(scope, SNAME("sp_atlas")).height != uint32_t(sp_atlas_size.y));
-	if (sp_atlas_stale || !p_rb->has_texture(scope, SNAME("noisy")) || p_rb->get_texture_format(scope, SNAME("noisy")).width != uint32_t(tsize.x) || (spec_rt && !p_rb->has_texture(scope, SNAME("hitd32"))) || (!p_gather && !p_rb->has_texture(scope, SNAME("short_a")))) {
+	const uint32_t em_now = _em_flags(); // an em_* change restarts the histories (the light they hold changed)
+	const bool em_changed = em_hist_flags[p_gather ? 1 : 0] != em_now;
+	em_hist_flags[p_gather ? 1 : 0] = em_now;
+	if (em_changed || sp_atlas_stale || !p_rb->has_texture(scope, SNAME("noisy")) || p_rb->get_texture_format(scope, SNAME("noisy")).width != uint32_t(tsize.x) || (spec_rt && !p_rb->has_texture(scope, SNAME("hitd32"))) || (!p_gather && !p_rb->has_texture(scope, SNAME("short_a")))) {
 		p_rb->clear_context(scope);
 		const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
 		RID n = p_rb->create_texture(scope, SNAME("noisy"), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, tsize, 1, 1, true);
@@ -2365,8 +2403,26 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	ubo.prev_cam[0] = p_prev_cam_transform.origin.x;
 	ubo.prev_cam[1] = p_prev_cam_transform.origin.y;
 	ubo.prev_cam[2] = p_prev_cam_transform.origin.z;
+	ubo.prev_cam[3] = (_p("rt_ref_masked_opaque", 0.0f) > 0.5f ? 1.0f : 0.0f) + (_p("rt_spec_rough_view", 0.0f) > 0.5f ? 2.0f : 0.0f) + ((_p("rt_spec_ratio", 0.0f) > 1.5f && _p("rt_spec_ratio", 0.0f) < 2.5f) || _p("rt_spec_ratio", 0.0f) > 3.5f ? 4.0f : 0.0f) + (p_in.f0_active ? 8.0f : 0.0f); // test switches
+	ubo.jit_delta[2] = MAX(_p("rt_spec_max_rough", 0.0f), 0.0f); // test: rt_spec traces roughness <= this (0 = all)
 	ubo.jit_delta[0] = -0.5f * (p_prev_projection.columns[2][0] - p_projection.columns[2][0]);
 	ubo.jit_delta[1] = -0.5f * (p_prev_projection.columns[2][1] - p_projection.columns[2][1]);
+	{
+		// rt_hist_exposure 1 (default 0): the histories hold last frame's exposure; r = E_now / E_prev (clamped, 1 without a
+		// finite, positive previous value) rescales them on read, so an exposure step does not drag through the history.
+		float &ep = hist_exposure_prev[p_gather ? 1 : 0];
+		const float en = p_in.exposure;
+		float hr = 1.0f;
+		if (_p("rt_hist_exposure", 0.0f) > 0.5f && ep > 0.0f && Math::is_finite(ep) && en > 0.0f && Math::is_finite(en)) {
+			hr = CLAMP(en / ep, 1.0f / 65504.0f, 65504.0f);
+		}
+		ep = (en > 0.0f && Math::is_finite(en)) ? en : 0.0f;
+		ubo.jit_delta[3] = hr;
+		Realism *rsx = Realism::get_singleton();
+		if (rsx) {
+			rsx->set_stat(p_gather ? "gx_hist_exp_r" : "rt_hist_exp_r", double(hr));
+		}
+	}
 	_store_basis(p_in.sky_orientation.inverse(), ubo.sky_xform);
 	ubo.sky[0] = p_in.radiance_border_size;
 	ubo.sky[1] = p_in.ibl_exposure * _p("rt_refl_sky_gain", 1.0f);
@@ -2436,6 +2492,9 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	pc.max_roughness = CLAMP(_p("rt_refl_max_roughness", 0.5f), 0.05f, 1.0f);
 	if (spec_rt) {
 		pc.max_roughness = 2.0f; // every roughness traced and composited (blend weight 1 up to roughness 1)
+		if (_p("rt_spec_max_rough", 0.0f) > 0.0f) {
+			pc.max_roughness = CLAMP(_p("rt_spec_max_rough", 0.0f), 0.05f, 1.0f); // test: the composite fades out above it
+		}
 	}
 	pc.temporal_alpha = CLAMP(_p("rt_refl_temporal_alpha", 0.12f), 0.01f, 1.0f);
 	pc.denoise_scale = CLAMP(_p("rt_refl_denoise_scale", 1.0f), 0.0f, 8.0f);
@@ -2616,7 +2675,9 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		// form (prefiltered radiance; the scene shader applies the split-sum factor as for every reflection).
 		ReflPushConstant spc = pc;
 		spc.max_roughness = MAX(_p("rt_spec_ray_length", _p("rt_refl_max_distance", 100.0f)), 1.0f);
-		spc.step_size = int32_t(uint32_t(CLAMP(int(_p("rt_spec_spp", 1.0f)), 1, 4)) | (1u << 8) | (1u << 16) | (1u << 24) | (1u << 27) | (_p("rt_spec_far", 1.0f) > 0.5f ? (1u << 30) : 0u) |
+		// rt_spec_ratio (dn2q, test, default 0): bit 28 (rt_ref_exact's) in rt mode = exact VNDF weights, demodulated by D.
+		spc.step_size = int32_t(uint32_t(CLAMP(int(_p("rt_spec_spp", 1.0f)), 1, 4)) | (1u << 8) | (1u << 16) | (1u << 24) | (1u << 27) |
+				(_p("rt_spec_ratio", 0.0f) > 0.5f && p_in.dfg_lut.is_valid() ? (1u << 28) : 0u) | (_p("rt_spec_far", 1.0f) > 0.5f ? (1u << 30) : 0u) |
 				(_p("rt_ref_cycles_side", 0.0f) > 0.5f ? (1u << 29) : 0u));
 		spc.rough_skip = 0x40000u; // GX_ON with hits H0: shaded hits with the local lights
 		spc.rough_skip |= _p("rt_ref_ng_strict", 1.0f) > 0.5f ? 0u : 0x2000000u;

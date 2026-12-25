@@ -362,6 +362,13 @@ vec3 sun_visibility(vec3 p_origin, vec3 p_dir) {
 #define REALISM_LOCAL_MODE params.local_mode
 #define REALISM_LOCAL_COUNT params.local_count
 #include "../realism_local_lights_inc.glsl"
+// em_tex / em_nee: the emitter table (RealismGI::_upload_emitters; built when one of them or a reference path is on).
+// A record's first table index + 1 is in its flags, bits 8-31 (0 = none).
+#define EM_TRIS_BINDING 18
+#define EM_LIGHT_BASE(m_inst) (gi_records.data[m_inst].flags >> 8u)
+#include "../realism_em_inc.glsl"
+#define EM_RAND(m_s) local_rand(m_s)
+#include "../realism_em_sample_inc.glsl"
 #endif // GI_RT
 
 // Probe indexing helpers for every mode; the volume sampling too in MODE_TRACE (DDGI_SAMPLER defined).
@@ -410,6 +417,9 @@ bool gi_closest_hit(vec3 p_origin, vec3 p_dir, float p_tmin, float p_tmax, out f
 		if (tr_t[k] < r_t) {
 			r_tr *= tr_f[k];
 		}
+	}
+	if ((ddgi.wc_a.x & WC_FLAG_TR_OFF) != 0u) {
+		r_tr = vec3(1.0); // gi_tr_off (diagnostic): transmissive surfaces pass the GI rays undimmed
 	}
 	return hit;
 }
@@ -467,6 +477,12 @@ vec3 gi_emission(GIRecord p_rec) {
 	return vec3(0.0);
 }
 
+// A hit's emission: the record's, or with em_tex its triangle's own mean (the emitter table).
+vec3 gi_emission_hit(GIRecord p_rec, uint p_prim) {
+	vec3 e = gi_emission(p_rec);
+	return (e.r + e.g + e.b) > 0.0 ? e * em_tex_scale(p_rec, p_prim) : e;
+}
+
 // ddgi_lightmap_hits: whether record p_rec_i has a lightmap (and the switch is on).
 bool gi_lightmapped(uint p_rec_i) {
 	return (ddgi.misc.w & DDGI_FLAG_LIGHTMAP_HITS) != 0u && lm_records.data[p_rec_i].tri_offset != LM_NONE;
@@ -497,7 +513,7 @@ vec3 gi_shade_hit(vec3 p_hit, vec3 p_n, vec3 p_to_viewer, GIRecord p_rec, uint p
 	} else if (ddgi.misc.z > 0u) {
 		radiance += ddgi_sample_irradiance(p_hit, p_n, p_to_viewer).rgb * ddgi.trace.y; // Multi-bounce (last frame's volume).
 	}
-	return radiance * p_rec.albedo + gi_emission(p_rec);
+	return radiance * p_rec.albedo + gi_emission_hit(p_rec, p_prim);
 }
 
 // A ray hit's outgoing light from its world-cache cell (cell.lo). With wc_hit_volume, a cell whose indirect term comes
@@ -508,14 +524,17 @@ vec3 gi_shade_hit(vec3 p_hit, vec3 p_n, vec3 p_to_viewer, GIRecord p_rec, uint p
 vec3 gi_cell_hit_radiance(int p_slot, vec3 p_hit, vec3 p_n, vec3 p_to_origin, GIRecord p_rec, uint p_rec_i, uint p_prim, vec2 p_bary) {
 	vec3 l = wc_cells.data[p_slot].lo.rgb;
 	vec4 e = wc_cells.data[p_slot].eind;
+	// em_hit: the cell holds reflected light only; the hit adds its own triangle's emission (a cell's anchor record
+	// need not be the hit's: at coarse LODs a lamp shade and the wall behind it share a cell).
+	const vec3 em = (ddgi.wc_a.x & WC_FLAG_EM_HIT) != 0u ? gi_emission_hit(p_rec, p_prim) : vec3(0.0);
 	if (e.a > 0.0 && gi_lightmapped(p_rec_i)) {
-		return max(l - p_rec.albedo * e.rgb, vec3(0.0)) + p_rec.albedo * gi_lightmap(p_rec_i, p_prim, p_bary);
+		return max(l - p_rec.albedo * e.rgb, vec3(0.0)) + p_rec.albedo * gi_lightmap(p_rec_i, p_prim, p_bary) + em;
 	}
 	if ((ddgi.wc_a.x & WC_FLAG_HIT_VOLUME) != 0u && e.a > 0.0) {
 		vec3 vol = ddgi.misc.z > 0u ? ddgi_sample_irradiance(p_hit, p_n, p_to_origin).rgb * ddgi.trace.y : vec3(0.0);
 		l = max(l - p_rec.albedo * e.rgb, vec3(0.0)) + p_rec.albedo * vol;
 	}
-	return l;
+	return l + em;
 }
 #endif // GI_RT
 
@@ -891,6 +910,19 @@ void main() {
 			}
 		}
 		uint nskip = 0u;
+		// em_nee: the emitters' share of E_ind / pi by resampled importance sampling over the cosine rays that hit a listed
+		// emitter and em_nee_m light samples on the table, with MIS inside the resampling weights (em_ris_w): kept sample y,
+		// estimate Le(y) / lum(Le(y)) x visibility x transmittance x the sum of the weights (the target is lum(Le) x
+		// cos / pi, the integrand Le x cos / pi). Mode 2: rays only; 3: light samples only (emitter hits count 0).
+		const uint em_mode = (ddgi.wc_a.x >> WC_EM_NEE_SHIFT) & 3u;
+		const bool em_on = em_mode != 0u && ddgi.extra.y > 0.0 && em_count() > 0u;
+		const uint em_m = (em_on && em_mode != 2u) ? ((ddgi.wc_a.x >> WC_EM_M_SHIFT) & 63u) : 0u;
+		const float em_n = em_mode == 3u ? 0.0 : float(nrays);
+		float em_wsum = 0.0;
+		vec3 em_c = vec3(0.0); // the kept sample's Le / lum(Le) (x transmittance for a ray's hit)
+		bool em_seen = false; // the kept sample is a ray's hit (visible)
+		uvec2 em_si = uvec2(0xFFFFFFFFu);
+		vec3 em_sp = vec3(0.0);
 		for (uint r = 0u; r < nrays; r++) {
 			vec2 u = fract(vec2((float(r) + 0.5) / float(nrays), float(r) * 0.61803398875) + rot);
 			float cr = sqrt(u.x);
@@ -930,6 +962,21 @@ void main() {
 				} else {
 					l = gi_shade_hit(hp, hn, -d, hr, inst, prim, bary, seed + r * 7919u);
 				}
+				if (em_on && em_index(hr.flags >> 8u, prim) != 0u) {
+					// A listed emitter: its emission leaves the ray's sum and becomes a resampling candidate.
+					vec3 le = gi_emission_hit(hr, prim);
+					l = max(l - le, vec3(0.0));
+					float ll = dot(le, vec3(0.2126, 0.7152, 0.0722));
+					float pc = max(dot(n, d), 0.0) / M_PI;
+					float w = em_mode == 3u ? 0.0 : em_ris_w(ll * pc, float(em_m), em_m > 0u ? em_pdf(inst, prim, o, hp) : 0.0, em_n, pc);
+					if (w > 0.0) {
+						em_wsum += w;
+						if (local_rand(rng) * em_wsum < w) {
+							em_c = le / ll * tr;
+							em_seen = true;
+						}
+					}
+				}
 			}
 			l *= tr;
 			// Firefly clamp (wc_ray_clamp, the volume's units): a cosine ray that finds the sky's sun disc or a small,
@@ -943,6 +990,54 @@ void main() {
 			e += l;
 		}
 		e /= float(max(nrays - nskip, 1u));
+		for (uint k = 0u; k < em_m; k++) {
+			vec3 cl;
+			float pl;
+			float lm;
+			uvec2 si;
+			vec3 sp;
+			uint spr;
+			vec2 sb;
+			if (!em_cand(o, rng, cl, pl, lm, si, sp, spr, sb)) {
+				continue;
+			}
+			float pc = dot(n, cl) / M_PI;
+			if (pc <= 0.0 || si.x >= ddgi.wc_b.w) {
+				continue;
+			}
+			vec3 le = gi_emission_hit(gi_records.data[si.x], spr);
+			float ll = dot(le, vec3(0.2126, 0.7152, 0.0722));
+			float w = ll > 0.0 ? em_ris_w(ll * pc, float(em_m), pl, em_n, pc) : 0.0;
+			if (w <= 0.0) {
+				continue;
+			}
+			em_wsum += w;
+			if (local_rand(rng) * em_wsum < w) {
+				em_c = le / ll;
+				em_seen = false;
+				em_si = si;
+				em_sp = sp;
+			}
+		}
+		if (em_wsum > 0.0) {
+			vec3 em_v = em_c;
+			if (!em_seen) {
+				// The kept light sample: visible when the first surface along it is the sampled triangle (or its copy).
+				vec3 dd = em_sp - o;
+				float dist = length(dd);
+				float t;
+				uint inst;
+				uint prim;
+				vec2 bary;
+				vec3 tr;
+				if (dist > 1e-5 && gi_closest_hit(o, dd / dist, 0.0, dist * 1.002 + 0.005, t, inst, prim, bary, tr) && em_hit_is(inst, prim, em_si)) {
+					em_v *= tr;
+				} else {
+					em_v = vec3(0.0);
+				}
+			}
+			e += em_v * em_wsum;
+		}
 	} else if (ddgi.misc.z > 0u) {
 		e = ddgi_sample_irradiance(p, n, n).rgb * ddgi.trace.y;
 	}
@@ -970,7 +1065,8 @@ void main() {
 	}
 	if (need_lo && rec_i < ddgi.wc_b.w) {
 		GIRecord rec = gi_records.data[rec_i];
-		vec3 lo = (gi_direct_light(p, n, seed ^ 0x9e3779b9u, gi_lightmapped(rec_i)) + eind) * rec.albedo + gi_emission(rec);
+		// em_hit: reflected light only (every reader adds the emission of the triangle it hit).
+		vec3 lo = (gi_direct_light(p, n, seed ^ 0x9e3779b9u, gi_lightmapped(rec_i)) + eind) * rec.albedo + ((ddgi.wc_a.x & WC_FLAG_EM_HIT) != 0u ? vec3(0.0) : gi_emission(rec));
 		float nl = c.lo.a;
 		float al = max(1.0 / (nl + 1.0), ddgi.wc_c.z);
 		if (ddgi.wc_c.w > 0.0) {

@@ -2316,6 +2316,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	_setup_lightmaps(p_render_data, *p_render_data->lightmaps, p_render_data->scene_data->cam_transform);
 	_setup_voxelgis(*p_render_data->voxel_gi_instances);
+	// Realism fork (dn2r, rt_spec_ratio 3): F0 from the depth pre-pass in the VoxelGI target, only when no VoxelGI uses it.
+	const bool realism_f0_prepass = realism_rt_refl && !is_reflection_probe && !using_voxelgi && rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED &&
+			Realism::get_singleton() && Realism::get_singleton()->get_param("rt_spec_ratio", 0.0f) > 2.5f;
+	p_render_data->scene_data->realism_flags = (p_render_data->scene_data->realism_flags & ~RenderSceneDataRD::REALISM_FLAG_F0_PREPASS) | (realism_f0_prepass ? RenderSceneDataRD::REALISM_FLAG_F0_PREPASS : 0u);
 	uint32_t depth_prepass_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, false);
 
 	// May have changed due to the above (light buffer enlarged, as an example).
@@ -2334,7 +2338,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	RD::get_singleton()->draw_command_end_label();
 
 	if (!is_reflection_probe) {
-		if (using_voxelgi) {
+		if (using_voxelgi || realism_f0_prepass) {
 			depth_pass_mode = PASS_MODE_DEPTH_NORMAL_ROUGHNESS_VOXEL_GI;
 		} else if (p_render_data->environment.is_valid()) {
 			if (using_ssr ||
@@ -2405,7 +2409,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		global_pipeline_data_required.use_lightmaps = true;
 	}
 
-	if (using_voxelgi) {
+	if (using_voxelgi || realism_f0_prepass) {
 		global_pipeline_data_required.use_voxelgi = true;
 	}
 
@@ -2648,6 +2652,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			const Color ac = environment_get_ambient_light(p_render_data->environment).srgb_to_linear();
 			const float ae = environment_get_ambient_light_energy(p_render_data->environment);
 			gi_in.ambient_color = Color(ac.r * ae, ac.g * ae, ac.b * ae);
+			gi_in.dfg_lut = dfg_lut.texture; // rt_spec_ratio (dn2q)
+			rb_data->ensure_voxelgi(); // dn2r: the trace binds it in every frame (read only with f0_active)
+			gi_in.f0_tex = rb_data->get_voxelgi();
+			gi_in.f0_active = realism_f0_prepass;
 			RID sky_rid = environment_get_sky(p_render_data->environment);
 			if (sky_rid.is_valid() && radiance_texture.is_valid()) {
 				gi_in.radiance_texture = radiance_texture;

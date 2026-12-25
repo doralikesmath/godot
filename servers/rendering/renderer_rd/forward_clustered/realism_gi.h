@@ -71,6 +71,9 @@ public:
 
 	struct FrameInputs {
 		RID radiance_texture; // Sky radiance octmap (2D, or 2D array with texture-array reflections).
+		RID dfg_lut; // The scene shader's DFG LUT (rt_spec_ratio).
+		RID f0_tex; // dn2r: the depth pre-pass's VoxelGI target (RG8UI); sqrt(F0) RGB565 when f0_active.
+		bool f0_active = false;
 		float radiance_border_size = 0.0;
 		bool radiance_valid = false;
 		Basis sky_orientation;
@@ -263,6 +266,8 @@ private:
 	RID hm_tris_buffer;
 	uint32_t hm_tris_capacity = 0;
 	bool hm_tris_dirty = false;
+	uint32_t em_hist_flags[2] = { 0, 0 }; // the em_* switches the reflection / gather histories were made under
+	float hist_exposure_prev[2] = { 0.0f, 0.0f }; // rt_hist_exposure: last frame's exposure per pass (0 = none yet)
 	bool hm_on_built = false; // the records were built with hit materials (rt_ref_mode)
 	uint64_t hm_serial = 0; // bumped on every records build with hit materials (the reference restarts its mean)
 	bool _build_hm_geometry(const RealismRT::TLASSource &p_src, const RendererSceneRender::RealismRTInstance &p_inst, HMGeometry &r_geometry);
@@ -364,7 +369,7 @@ private:
 		float refl_ext[4]; // rt_refl_clip_k, rt_refl_clip_roughness, rt_refl_hit_radius, pixel angle (realism_rt_reflections.glsl)
 		uint32_t gx_ext[4]; // M0 gather: local light count and mode for shaded hits (gx_hit_local), unused, unused
 		float prev_cam[4]; // the previous frame's camera position (rt_spec_parallax)
-		float jit_delta[4]; // xy: rt_spec_dn_nojit 2, uv offset from this frame's jitter to the previous one's
+		float jit_delta[4]; // xy: rt_spec_dn_nojit 2, uv offset from this frame's jitter to the previous one's; w: rt_hist_exposure r
 	};
 	RealismRtReflectionsShaderRD refl_shader;
 	RID refl_version;

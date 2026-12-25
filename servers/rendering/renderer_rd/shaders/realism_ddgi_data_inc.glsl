@@ -35,6 +35,11 @@ struct DDGIParamsData {
 #define WC_FLAG_HIT_VOLUME 16u // wc_hit_volume: probe / cell ray hits take the cell's direct light and emission only and
 // sample the volume's multi-bounce at the hit itself (facing the ray's origin), as inline hit shading does
 #define WC_FLAG_FILTER 32u // wc_filter: the screen reads E_ind filtered over each cell's neighbours in its plane (MODE_WC_FILTER)
+#define WC_FLAG_EM_HIT 64u // em_hit: cells store reflected light only; every hit adds the emission of the triangle it hit
+#define WC_FLAG_EM_TEX 128u // em_tex: a hit's emission is its triangle's own mean (the table), not the record's texture mean
+#define WC_FLAG_TR_OFF 256u // gi_tr_off (diagnostic): GI rays pass transmissive surfaces undimmed
+#define WC_EM_NEE_SHIFT 9u // em_nee (bits 9-10): 0 off, 1 light samples + cosine rays (MIS in the resampling), 2 rays only, 3 lights only
+#define WC_EM_M_SHIFT 11u // em_nee_m (bits 11-16): light candidates per cell update
 
 #define DDGI_FLAG_RELOCATE 1u
 #define DDGI_FLAG_CLASSIFY 2u

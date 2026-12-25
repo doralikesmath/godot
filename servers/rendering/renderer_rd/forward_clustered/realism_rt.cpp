@@ -173,6 +173,9 @@ bool RealismRT::material_may_emit(RID p_material) {
 		return explicit_e == 1 && positive("realism_gi_emission_energy") != 0;
 	}
 	for (const char *n : { "emission", "emission_color", "emissive", "emissive_color" }) {
+		if (!sd->uniforms.has(StringName(n))) {
+			continue; // a stale value (emission switched off: the shader no longer declares it)
+		}
 		const int c = positive(n);
 		if (c < 0) {
 			continue;
@@ -182,6 +185,9 @@ bool RealismRT::material_may_emit(RID p_material) {
 			return false;
 		}
 		for (const char *en : { "emission_energy", "emission_strength", "emission_multiplier", "emissive_strength" }) {
+			if (!sd->uniforms.has(StringName(en))) {
+				continue;
+			}
 			const int k = positive(en);
 			if (k >= 0) {
 				return k == 1;

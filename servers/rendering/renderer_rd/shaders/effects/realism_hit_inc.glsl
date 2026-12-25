@@ -16,6 +16,9 @@
 // p_origin / p_dir / p_t: the ray and its closest hit; p_inst / p_prim: the hit's instance and primitive; p_pix: the
 // traced pixel (the cache anchor's random seed); p_rough: the pixel's roughness (view-only emitters' share).
 // r_cached: the hit read the cache; r_shadow_rays: shadow rays traced here.
+#ifndef REALISM_HIT_EMISSION
+#define REALISM_HIT_EMISSION(m_rec, m_prim) vec3(unpackHalf2x16(m_rec.emission_rg), unpackHalf2x16(m_rec.emission_b).x)
+#endif
 vec3 realism_shade_hit(vec3 p_origin, vec3 p_dir, float p_t, uint p_inst, uint p_prim, ivec2 p_pix, float p_rough, out bool r_cached, out uint r_shadow_rays) {
 	vec3 radiance = vec3(0.0);
 	r_shadow_rays = 0u;
@@ -118,11 +121,13 @@ vec3 realism_shade_hit(vec3 p_origin, vec3 p_dir, float p_t, uint p_inst, uint p
 	if ((rec.emission_rg | rec.emission_b) != 0u) {
 		const float gain = uintBitsToFloat(params.pad0);
 #else
-	const bool add = view_only ? (params.rough_skip & RT_REFL_VIEW) != 0u : (cached ? (refl_emit && ddgi.extra.y <= 0.0) : (refl_emit || ddgi.extra.y > 0.0));
+	// em_hit: the cells hold reflected light only, so a cached hit adds its emission as a shaded one does.
+	const bool cache_glows = cached && (ddgi.wc_a.x & WC_FLAG_EM_HIT) == 0u;
+	const bool add = view_only ? (params.rough_skip & RT_REFL_VIEW) != 0u : (cache_glows ? (refl_emit && ddgi.extra.y <= 0.0) : (refl_emit || ddgi.extra.y > 0.0));
 	if (add && (rec.emission_rg | rec.emission_b) != 0u) {
 		const float gain = view_only ? uintBitsToFloat(params.pad0) * (1.0 - smoothstep(REALISM_EMITTER_SPEC_LO, REALISM_EMITTER_SPEC_HI, p_rough)) : (refl_emit ? uintBitsToFloat(params.pad0) : ddgi.extra.y / max(ddgi.local.w, 1e-20));
 #endif
-		radiance += vec3(unpackHalf2x16(rec.emission_rg), unpackHalf2x16(rec.emission_b).x) * gain;
+		radiance += REALISM_HIT_EMISSION(rec, p_prim) * gain;
 	}
 	const uint dbg = (params.rough_skip & RT_REFL_DEBUG) >> 16u;
 	if (dbg == 1u) { // R: record flag 2 (view-only), G: emission in the record, B: glow added

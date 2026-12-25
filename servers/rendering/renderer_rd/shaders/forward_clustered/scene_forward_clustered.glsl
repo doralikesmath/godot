@@ -3451,7 +3451,12 @@ void fragment_shader(in SceneData scene_data) {
 	normal_roughness_output_buffer.w = normal_roughness_output_buffer.w;
 
 #ifdef MODE_RENDER_VOXEL_GI
-	if (bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_VOXEL_GI)) { // process voxel_gi_instances
+	if (bool(scene_data.flags & SCENE_DATA_FLAGS_REALISM_F0_PREPASS)) { // Realism fork (rt_spec_ratio 3): sqrt(F0) as RGB565
+		vec3 f0s = sqrt(clamp(mix(vec3(0.16 * specular * specular), albedo, vec3(metallic)), vec3(0.0), vec3(1.0)));
+		uint q = (uint(f0s.r * 31.0 + 0.5) << 11u) | (uint(f0s.g * 63.0 + 0.5) << 5u) | uint(f0s.b * 31.0 + 0.5);
+		q = max(q, 1u); // 0 = nothing drawn here
+		voxel_gi_buffer = uvec2(q & 0xFFu, q >> 8u);
+	} else if (bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_VOXEL_GI)) { // process voxel_gi_instances
 		uint index1 = instances.data[instance_index].gi_offset & 0xFFFF;
 		uint index2 = instances.data[instance_index].gi_offset >> 16;
 		voxel_gi_buffer.x = index1 & 0xFFu;
