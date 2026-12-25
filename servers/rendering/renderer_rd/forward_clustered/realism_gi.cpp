@@ -2288,7 +2288,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	const Size2i sp_grid((size.x + 15) / 16, (size.y + 15) / 16);
 	const Size2i sp_atlas_size(sp_grid.x * sp_r, sp_grid.y * sp_r);
 	const bool sp_atlas_stale = gx == 2 && (!p_rb->has_texture(scope, SNAME("sp_atlas")) || p_rb->get_texture_format(scope, SNAME("sp_atlas")).width != uint32_t(sp_atlas_size.x) || p_rb->get_texture_format(scope, SNAME("sp_atlas")).height != uint32_t(sp_atlas_size.y));
-	if (sp_atlas_stale || !p_rb->has_texture(scope, SNAME("noisy")) || p_rb->get_texture_format(scope, SNAME("noisy")).width != uint32_t(tsize.x) || (spec_rt && !p_rb->has_texture(scope, SNAME("hitd32")))) {
+	if (sp_atlas_stale || !p_rb->has_texture(scope, SNAME("noisy")) || p_rb->get_texture_format(scope, SNAME("noisy")).width != uint32_t(tsize.x) || (spec_rt && !p_rb->has_texture(scope, SNAME("hitd32"))) || (!p_gather && !p_rb->has_texture(scope, SNAME("moments_a")))) {
 		p_rb->clear_context(scope);
 		const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
 		RID n = p_rb->create_texture(scope, SNAME("noisy"), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, tsize, 1, 1, true);
@@ -2308,6 +2308,12 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		for (const char *name : { "history_a", "history_b", "denoise_a", "denoise_b" }) {
 			RID t = p_rb->create_texture(scope, StringName(name), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size, 1, 1, true);
 			rd->texture_clear(t, Color(0, 0, 0, 0), 0, 1, 0, 1);
+		}
+		if (!p_gather) { // rt_spec_denoise: (M1, M2, history length, linear depth)
+			for (const char *name : { "moments_a", "moments_b" }) {
+				RID t = p_rb->create_texture(scope, StringName(name), RD::DATA_FORMAT_R32G32B32A32_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size, 1, 1, true);
+				rd->texture_clear(t, Color(0, 0, 0, 0), 0, 1, 0, 1);
+			}
 		}
 	}
 	uint64_t &pass_frame = p_gather ? gather_frame : refl_frame;
@@ -2349,6 +2355,13 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 			ubo.gx_ext[0] = gx_local_count; // rt_spec_rt: shaded hits take the local lights (as the reference's do)
 			ubo.gx_ext[1] = gx_local_mode;
 		}
+		// rt_spec_denoise's settings: rt_spec_hist_max (64, rough lobes) / rt_spec_hist_min (8, near-mirror) history
+		// lengths, rt_spec_dn_sigma (4) the a-trous luminance tolerance in standard deviations of the history's mean,
+		// rt_spec_clip_k (3; < 0 = no clamp) the history clamp in standard deviations.
+		ubo.gx_ext[2] = uint32_t(CLAMP(int(_p("rt_spec_hist_max", 64.0f)), 1, 255)) | (uint32_t(CLAMP(int(_p("rt_spec_hist_min", 8.0f)), 1, 255)) << 8) |
+				(uint32_t(CLAMP(int(Math::round(_p("rt_spec_dn_sigma", 4.0f) * 4.0f)), 1, 255)) << 16);
+		const float clip_k = CLAMP(_p("rt_spec_clip_k", 3.0f), -1.0f, 16.0f);
+		memcpy(&ubo.gx_ext[3], &clip_k, sizeof(float));
 	}
 	rd->buffer_update(frame_ubo, 0, sizeof(ReflFrameUBO), &ubo);
 
@@ -2389,6 +2402,10 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 			pc.rough_skip |= 0x4000u;
 		}
 		pc.rough_skip |= uint32_t(CLAMP(int(_p("rt_refl_debug", 0.0f)), 0, 3)) << 16; // one-off false colour (trace)
+		// rt_spec_denoise 1 (default 0; rt_spec_rt only): the specular denoiser (bit 24, see the shader's RT_SPEC_DN).
+		if (spec_rt && _p("rt_spec_denoise", 0.0f) > 0.5f) {
+			pc.rough_skip |= 0x1000000u;
+		}
 		const float g = p_in.exposure;
 		memcpy(&pc.last_step, &g, sizeof(float));
 	}
@@ -2547,6 +2564,10 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		spc.rough_skip |= _p("rt_ref_emitters", 0.0f) > 0.5f ? 0x80000000u : 0u;
 		// rt_spec_em_ris M (0: K = 4 MIS samples) + 64 x rt_spec_em_vertices (1 first surface, 2 hit, 3 both).
 		spc.denoise_scale = float(CLAMP(int(_p("rt_spec_em_ris", 0.0f)), 0, 32) + 64 * CLAMP(int(_p("rt_spec_em_vertices", 3.0f)), 0, 3));
+		// rt_spec_src_off (0): sources left out of the traced signal (bits: 1 sky, 2 hit emission, 4 emitter samples, 8 sun,
+		// 16 local lights, 32 DDGI beyond the hit), in temporal_alpha's bits (the reference pass does not read it).
+		const uint32_t src_off = uint32_t(CLAMP(int(_p("rt_spec_src_off", 0.0f)), 0, 63));
+		memcpy(&spc.temporal_alpha, &src_off, sizeof(uint32_t));
 		const float g = p_in.exposure;
 		memcpy(&spc.last_step, &g, sizeof(float));
 		ref_dispatch(noisy, p_rb->get_texture(scope, SNAME("hitd32")), spc, tsize);
@@ -2615,7 +2636,15 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		RD::Uniform u_out(RD::UNIFORM_TYPE_IMAGE, 2, hist_cur);
 		rd->compute_list_bind_compute_pipeline(cl, pipelines[REFL_TEMPORAL]);
 		rd->compute_list_bind_uniform_set(cl, set0(REFL_TEMPORAL), 0);
-		rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_cur, u_prev, u_out), 1);
+		if (p_gather) {
+			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_cur, u_prev, u_out), 1);
+		} else {
+			// rt_spec_denoise's moments (ping-pong with the history) and the trace's ray lengths.
+			RD::Uniform u_mprev(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear, p_rb->get_texture(scope, (pass_frame & 1) ? SNAME("moments_a") : SNAME("moments_b")) }));
+			RD::Uniform u_mout(RD::UNIFORM_TYPE_IMAGE, 4, p_rb->get_texture(scope, (pass_frame & 1) ? SNAME("moments_b") : SNAME("moments_a")));
+			RD::Uniform u_hdt(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ nearest, p_rb->get_texture(scope, spec_rt ? SNAME("hitd32") : SNAME("hitd")) }));
+			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_cur, u_prev, u_out, u_mprev, u_mout, u_hdt), 1);
+		}
 		rd->compute_list_set_push_constant(cl, &pc, sizeof(ReflPushConstant));
 		rd->compute_list_dispatch_threads(cl, size.x, size.y, 1);
 	}
@@ -2634,10 +2663,12 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		// (1; 1-3).
 		// rt_refl_denoise_steps (reflections, 2 default; 3-4 add steps 4 and 8): wider footprints for rough lobes (each
 		// pixel still stops at a step above 1.5 x its roughness radius, so glossy and mirror pixels keep their 1-2 steps).
-		const int nsteps = p_gather ? (wc_screen ? CLAMP(int(_p("wc_screen_denoise", 1.0f)), 1, 3) : 3) : CLAMP(int(_p("rt_refl_denoise_steps", 2.0f)), 1, 4);
-		const int steps[4] = { 1, 2, 4, 8 };
-		RID src[4] = { hist_cur, den_a, den_b, den_a };
-		RID dst[4] = { den_a, den_b, den_a, den_b };
+		// rt_spec_denoise: rt_spec_dn_steps (5: steps 1-16).
+		const bool spec_dn = (pc.rough_skip & 0x1000000u) != 0u;
+		const int nsteps = p_gather ? (wc_screen ? CLAMP(int(_p("wc_screen_denoise", 1.0f)), 1, 3) : 3) : (spec_dn ? CLAMP(int(_p("rt_spec_dn_steps", 5.0f)), 1, 5) : CLAMP(int(_p("rt_refl_denoise_steps", 2.0f)), 1, 4));
+		const int steps[5] = { 1, 2, 4, 8, 16 };
+		RID src[5] = { hist_cur, den_a, den_b, den_a, den_b };
+		RID dst[5] = { den_a, den_b, den_a, den_b, den_a };
 		result = dst[nsteps - 1];
 		rd->compute_list_bind_compute_pipeline(cl, pipelines[REFL_DENOISE]);
 		rd->compute_list_bind_uniform_set(cl, set0(REFL_DENOISE), 0);

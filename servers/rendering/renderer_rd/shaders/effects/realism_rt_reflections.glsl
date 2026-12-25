@@ -79,7 +79,14 @@ params;
 #define RT_REFL_EMISSIVE 0x4000u // rough_skip bit 14 (reflections only): rt_refl_emissive (hits add their glow x 1)
 #define RT_REFL_VIEW 0x8000u // rough_skip bit 15: the reflection trace (not the RT gather); view-only emitters count
 #define RT_REFL_DEBUG 0x30000u // rough_skip bits 16-17 (reflection trace): rt_refl_debug 1 / 2, false-colour hit facts (one-off)
-#define RT_REFL_FLAGS (RT_REFL_FIREFLY | RT_REFL_HASH_NOISE | RT_REFL_EMISSIVE | RT_REFL_VIEW | RT_REFL_DEBUG)
+// rt_spec_denoise (rough_skip bit 24, reflections only): the specular denoiser for rt_spec_rt (history length per pixel,
+// reprojection by hit distance for glossy surfaces, luminance moments, variance-guided a-trous and history clamp). The
+// history then holds (rgb, variance of its mean; -1 = sky) and the moments texture (M1, M2, history length, linear depth).
+// Its settings in frame.gx_ext (unused by the reflections' temporal / denoise passes): z bits 0-7 the longest history
+// (rough), 8-15 the shortest (near-mirror), 16-23 the luminance edge sigma x 4; w the history clamp's k (float bits, < 0 =
+// no clamp).
+#define RT_SPEC_DN 0x1000000u
+#define RT_REFL_FLAGS (RT_REFL_FIREFLY | RT_REFL_HASH_NOISE | RT_REFL_EMISSIVE | RT_REFL_VIEW | RT_REFL_DEBUG | RT_SPEC_DN)
 // M0 gx arms (gather only, rough_skip bits 18-23; bits 0-11 stay the gather's upsample / planar tolerance, 12-17 the trace's
 // reflection bits, read by the shared hit include): gx_mode > 0 (GX_ON); gx_ray_length > 0 (GX_LONG: a miss reads the sky
 // unless the ray's end is inside the DDGI volume); gx_hits H0-H3 (2 bits); gx_count (ray counters at set 1 binding 16);
@@ -350,6 +357,11 @@ layout(set = 1, binding = 20) uniform texture2D sp_atlas_in; // SP_INTEGRATE: th
 layout(set = 1, binding = 0) uniform sampler2D current_noisy;
 layout(set = 1, binding = 1) uniform sampler2D history_prev;
 layout(rgba16f, set = 1, binding = 2) uniform restrict writeonly image2D history_out;
+#ifndef GATHER
+layout(set = 1, binding = 3) uniform sampler2D moments_prev; // rt_spec_denoise: (M1, M2, history length, linear depth)
+layout(rgba32f, set = 1, binding = 4) uniform restrict writeonly image2D moments_out;
+layout(set = 1, binding = 5) uniform sampler2D hit_dist_t; // the trace's ray lengths (trace resolution)
+#endif
 #endif
 
 #ifdef MODE_DENOISE
@@ -921,6 +933,16 @@ void ref_main() {
 	const bool ris_v1 = ris_m > 0u && (ris_where == 0u || ris_where == 3u || ris_where == 2u);
 	const bool em_v0 = emit_on && (!rt || ris_m == 0u || ris_v0);
 	const bool em_v1 = emit_on && (!rt || ris_m == 0u || ris_v1);
+	// rt_spec_src_off (rt_spec_rt only; the bits of temporal_alpha, which this pass does not otherwise read): sources left
+	// out, to find which one a signal's outliers come from: 1 sky at a miss, 2 emission at the hit, 4 emitter light samples,
+	// 8 the sun at the hit, 16 local lights at the hit, 32 the DDGI volume beyond the hit.
+	const uint src_off = rt ? floatBitsToUint(params.temporal_alpha) & 63u : 0u;
+	const float s_sky = (src_off & 1u) != 0u ? 0.0 : 1.0;
+	const float s_hem = (src_off & 2u) != 0u ? 0.0 : 1.0;
+	const float s_ems = (src_off & 4u) != 0u ? 0.0 : 1.0;
+	const float s_sun = (src_off & 8u) != 0u ? 0.0 : 1.0;
+	const float s_loc = (src_off & 16u) != 0u ? 0.0 : 1.0;
+	const float s_far = (src_off & 32u) != 0u ? 0.0 : 1.0;
 	for (uint s = 0u; s < spp; s++) {
 		uint seed = ref_hash(uint(p.x) * 1973u + uint(p.y) * 9277u + (params.frame_index * 4u + s) * 26699u + (spec ? 0x51ed27u : 0u));
 		vec3 dir;
@@ -1061,7 +1083,7 @@ void ref_main() {
 			if (r0_on && r0_wsum > 0.0 && r0_phat > 0.0 && em_visible(o_v0, r0_pos, r0_si)) {
 				nee0 += r0_f * ref_emission(r0_si.x, r0_prim, r0_bary) * (r0_wsum / r0_phat * gain);
 			}
-			sum += furnace ? w0 : nee0;
+			sum += furnace ? w0 : nee0 * s_ems;
 			continue;
 		}
 		vec3 origin = world_pos + ng * (frame.misc.y * (1.0 + 0.02 * lin_depth));
@@ -1075,7 +1097,7 @@ void ref_main() {
 		// diffuse bounce sees no glossy / metal / specular-dielectric lobe, and the diffuse keeps its full base colour).
 		const bool no_caustics = (params.rough_skip & 0x20000000u) != 0u;
 		bool from_diffuse = !spec; // this ray left a diffuse bounce
-		vec3 L = nee0;
+		vec3 L = nee0 * s_ems;
 		vec3 x_prev = world_pos; // the previous vertex itself (light pdfs of BSDF hits are measured from it)
 		float width = lin_depth * 0.002; // the camera pixel's footprint at the first surface
 		for (uint b = 0u; b < max_b; b++) {
@@ -1083,7 +1105,7 @@ void ref_main() {
 			rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0x05, origin, 0.0005, dir, tmax); // solid + emissive
 			TRACE_QUERY(rq);
 			if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
-				L += T * ref_sky(dir);
+				L += T * ref_sky(dir) * s_sky;
 				first_t += b == 0u ? tmax : 0.0;
 				break;
 			}
@@ -1154,7 +1176,7 @@ void ref_main() {
 				float pl = em_pdf(inst, prim, x_prev, hit);
 				wem = pl > 0.0 ? (em_dbg == 1u || em_dbg == 3u ? 0.0 : (em_dbg == 2u ? 1.0 : em_mis(pdf_prev, float(EM_K) * pl))) : 1.0;
 			}
-			L += T * m.emission * (gain * hit_emit * wem);
+			L += T * m.emission * (gain * hit_emit * wem * s_hem);
 			// The continuation's lobe choice (also the light samples' MIS pdf): GGX (VNDF) with probability ~ the Fresnel
 			// share, else cosine-weighted diffuse.
 			vec3 fv = ref_fresnel(f0, dot(ns, vv));
@@ -1205,7 +1227,7 @@ void ref_main() {
 					}
 				}
 				if (wsum > 0.0 && phk > 0.0 && em_visible(hit + gn * 0.01, pk, sik)) {
-					L += T * fk * ref_emission(sik.x, prk, bck) * (wsum / phk * gain);
+					L += T * fk * ref_emission(sik.x, prk, bck) * (wsum / phk * gain * s_ems);
 				}
 			} else if (em_v1 && em_dbg != 2u) {
 				vec3 ne = vec3(0.0);
@@ -1226,7 +1248,7 @@ void ref_main() {
 					float pb = ps * ref_vndf_pdf(ns, vv, l, alpha) + (1.0 - ps) * ndl / M_PI;
 					ne += f * le * ((cont && em_dbg == 0u ? em_mis(float(EM_K) * pl, pb) : 1.0) / pl);
 				}
-				L += T * ne * (gain / float(EM_K));
+				L += T * ne * (gain / float(EM_K) * s_ems);
 			}
 			// Next-event estimation: directional lights with a shadow ray, full BRDF (diffuse + GGX).
 			vec3 lo = hit + gn * 0.01;
@@ -1244,15 +1266,15 @@ void ref_main() {
 					vis = rayQueryGetIntersectionTypeEXT(sq, true) != gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 - directional_lights.data[i].shadow_opacity : 1.0;
 				}
 				vec3 f = cd * (ndl / M_PI) + (lobe_off ? vec3(0.0) : ref_ggx(ns, vv, Ld, alpha, f0) * ndl);
-				L += T * directional_lights.data[i].color * directional_lights.data[i].energy * f * vis;
+				L += T * directional_lights.data[i].color * directional_lights.data[i].energy * f * (vis * s_sun);
 			}
 			// Local lights (the engine's list with its shadow rays): diffuse lobe.
 			if (frame.gx_ext.x > 0u) {
 				gx_local_shadow_rays = 0u;
-				L += T * cd * local_lights_radiance(hit, ns, ref_hash(seed ^ 0x68bc21ebu), false);
+				L += T * cd * local_lights_radiance(hit, ns, ref_hash(seed ^ 0x68bc21ebu), false) * s_loc;
 			}
 			if (far_ddgi) {
-				L += T * cd * ddgi_sample_irradiance(hit, ns, vv).rgb * DDGI_VIEW_SCALE(ddgi);
+				L += T * cd * ddgi_sample_irradiance(hit, ns, vv).rgb * (DDGI_VIEW_SCALE(ddgi) * s_far);
 				break;
 			}
 			// Continue (the lobe choice above).
@@ -1304,9 +1326,9 @@ void ref_main() {
 		// The first surface's reservoir: the kept candidate's contribution (a light candidate takes its visibility ray).
 		if (r0_on && r0_wsum > 0.0 && r0_phat > 0.0) {
 			if (r0_bsdf) {
-				L += r0_f * r0_le * (r0_wsum / r0_phat * gain);
+				L += r0_f * r0_le * (r0_wsum / r0_phat * gain * s_ems);
 			} else if (em_visible(o_v0, r0_pos, r0_si)) {
-				L += r0_f * ref_emission(r0_si.x, r0_prim, r0_bary) * (r0_wsum / r0_phat * gain);
+				L += r0_f * ref_emission(r0_si.x, r0_prim, r0_bary) * (r0_wsum / r0_phat * gain * s_ems);
 			}
 		}
 		sum += L;
@@ -1790,6 +1812,101 @@ void main() {
 #endif // MODE_TRACE
 
 #ifdef MODE_TEMPORAL
+#ifndef GATHER
+	if ((params.rough_skip & RT_SPEC_DN) != 0u) {
+		// rt_spec_denoise: the temporal half of the specular denoiser (after SVGF, Schied et al. 2017, and ReBLUR's
+		// hit-distance reprojection, Zhdan 2021, written from the papers).
+		if (sky) {
+			imageStore(history_out, p, vec4(0.0, 0.0, 0.0, -1.0));
+			imageStore(moments_out, p, vec4(0.0));
+			return;
+		}
+		const vec3 LW = vec3(0.2126, 0.7152, 0.0722);
+		vec4 nr = normal_roughness_at(p);
+		float rough = nr.w;
+		ivec2 tc = clamp((p - trace_jitter()) / int(params.trace_div), ivec2(0), params.trace_size - 1);
+		vec3 cur = texelFetch(current_noisy, tc, 0).rgb;
+		// The current samples' spatial moments (3x3 trace texels at this depth): the variance while the history is short.
+		vec3 s1 = vec3(0.0), s2 = vec3(0.0);
+		float sc = 0.0;
+		for (int y = -1; y <= 1; y++) {
+			for (int x = -1; x <= 1; x++) {
+				vec4 s = texelFetch(current_noisy, clamp(tc + ivec2(x, y), ivec2(0), params.trace_size - 1), 0);
+				if (s.a > 0.0 && abs(s.a - lin_depth) < 0.02 * lin_depth + 0.01) {
+					s1 += s.rgb;
+					s2 += s.rgb * s.rgb;
+					sc += 1.0;
+				}
+			}
+		}
+		vec3 mu = sc > 0.0 ? s1 / sc : cur;
+		vec3 sd = sc > 0.0 ? sqrt(max(s2 / sc - mu * mu, vec3(0.0))) : vec3(0.0);
+		float lc = dot(cur, LW);
+		// Reprojection: the surface's own motion (rough lobes), or the reflected image's (glossy: the point the reflection
+		// shows appears hit_t behind the surface along the view ray, a planar-mirror approximation).
+		vec3 wp = (frame.cam_to_world * vec4(view_pos, 1.0)).xyz;
+		vec3 vdir = normalize(wp - frame.cam_to_world[3].xyz);
+		float hit_t = texelFetch(hit_dist_t, tc, 0).r;
+		float f_rough = smoothstep(0.15, 0.45, rough); // 0 = glossy (hit distance), 1 = rough (surface motion)
+		vec4 pcs = frame.prev_world_to_clip * vec4(wp, 1.0);
+		vec4 pcv = frame.prev_world_to_clip * vec4(wp + vdir * max(hit_t, 0.0), 1.0);
+		vec2 puv_s = pcs.w > 0.0 ? (pcs.xy / pcs.w) * 0.5 + 0.5 : vec2(-1.0);
+		vec2 puv_v = pcv.w > 0.0 ? (pcv.xy / pcv.w) * 0.5 + 0.5 : vec2(-1.0);
+		float prev_lin = pcs.w; // the surface's distance in the previous frame
+		vec4 hist = vec4(0.0), mom = vec4(0.0);
+		bool valid = false;
+		vec2 puv = uv;
+		for (int k = 0; k < 2 && !valid; k++) {
+			bool use_v = (k == 0) == (f_rough < 0.5);
+			vec2 q = use_v ? puv_v : puv_s;
+			if (pcs.w <= 0.0 || any(lessThan(q, vec2(0.0))) || any(greaterThan(q, vec2(1.0)))) {
+				continue;
+			}
+			vec4 mq = textureLod(moments_prev, q, 0.0);
+			// The history's surface must be this one: its stored depth near this point's previous depth (looser for the
+			// virtual position, whose texel lies elsewhere on the surface).
+			if (mq.z > 0.0 && mq.w > 0.0 && abs(mq.w - prev_lin) < (use_v ? 0.1 : 0.05) * prev_lin + 0.02) {
+				hist = textureLod(history_prev, q, 0.0);
+				mom = mq;
+				puv = q;
+				valid = hist.a >= 0.0;
+			}
+		}
+		// History length: up to a cap that grows with roughness and shrinks with motion (glossy reflections move with the
+		// view, so their history goes stale faster); reset on disocclusion.
+		float hmax = float(frame.gx_ext.z & 0xFFu);
+		float hmin = float((frame.gx_ext.z >> 8u) & 0xFFu);
+		float clip_k = uintBitsToFloat(frame.gx_ext.w);
+		float mpx = length((puv - uv) * vec2(params.size));
+		float rf = smoothstep(0.05, 0.4, rough);
+		float cap = max(1.0, mix(hmin, hmax, rf) / (1.0 + mpx * mix(0.5, 0.02, rf)));
+		float n = valid ? min(mom.z + 1.0, cap) : 1.0;
+		vec3 h = hist.rgb;
+		float m1 = mom.x, m2 = mom.y;
+		if (valid) {
+			// The history clamp: mean +- k sigma, sigma the temporal one once the history is long enough (it includes the
+			// rare bright paths, so their energy is kept), the spatial one before; a clamped history restarts shorter.
+			float var_t = max(m2 - m1 * m1, 0.0);
+			vec3 sig = mom.z >= 4.0 ? max(sd, vec3(sqrt(var_t))) : sd;
+			if (clip_k >= 0.0) {
+				vec3 hc = clamp(h, mu - clip_k * sig, mu + clip_k * sig);
+				if (any(notEqual(hc, h))) {
+					n = min(n, 8.0);
+					h = hc;
+				}
+			}
+		}
+		float a = 1.0 / n;
+		vec3 col = valid ? mix(h, cur, a) : cur;
+		m1 = valid ? mix(m1, lc, a) : lc;
+		m2 = valid ? mix(m2, lc * lc, a) : lc * lc;
+		float ls = dot(sd, LW);
+		float var = n >= 4.0 ? max(m2 - m1 * m1, 0.0) : ls * ls;
+		imageStore(history_out, p, vec4(col, min(var / n, 60000.0))); // the variance of the history's mean
+		imageStore(moments_out, p, vec4(m1, m2, n, lin_depth));
+		return;
+	}
+#endif
 	if (sky) {
 		imageStore(history_out, p, vec4(0.0));
 		return;
@@ -1980,6 +2097,72 @@ void main() {
 #endif // MODE_TEMPORAL
 
 #ifdef MODE_DENOISE
+#ifndef GATHER
+	if ((params.rough_skip & RT_SPEC_DN) != 0u) {
+		// rt_spec_denoise: one a-trous step (3x3 taps at step_size), stopped by the tangent plane, normal, roughness and
+		// luminance, the luminance's tolerance from the variance of the history's mean (blurred 3x3); alpha carries the
+		// filtered variance between steps, the blend weight after the last.
+		const vec3 LW = vec3(0.2126, 0.7152, 0.0722);
+		bool last = params.pad0 == 1u;
+		vec4 c = texelFetch(denoise_in, p, 0);
+		if (sky || c.a < 0.0) {
+			imageStore(denoise_out, p, vec4(0.0, 0.0, 0.0, last ? 0.0 : -1.0));
+			return;
+		}
+		vec4 nr = normal_roughness_at(p);
+		float wgt = blend_weight(nr.w);
+		float radius_px = nr.w * 16.0 * params.denoise_scale;
+		if (params.denoise_scale <= 0.0 || nr.w < 0.05 || float(params.step_size) > radius_px * 1.5) {
+			imageStore(denoise_out, p, vec4(c.rgb, last ? wgt : c.a));
+			return;
+		}
+		float vb = 0.0, vbw = 0.0;
+		for (int y = -1; y <= 1; y++) {
+			for (int x = -1; x <= 1; x++) {
+				float va = texelFetch(denoise_in, clamp(p + ivec2(x, y), ivec2(0), params.size - 1), 0).a;
+				if (va >= 0.0) {
+					float k = (x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0);
+					vb += va * k;
+					vbw += k;
+				}
+			}
+		}
+		float sigma_l = float((frame.gx_ext.z >> 16u) & 0xFFu) * 0.25;
+		float tol_l = sigma_l * sqrt(max(vb / max(vbw, 1.0), 0.0)) + 1e-4;
+		float lp = dot(c.rgb, LW);
+		vec3 wp = (frame.cam_to_world * vec4(view_pos, 1.0)).xyz;
+		float plane_tol = 0.01 * lin_depth + 0.005;
+		vec3 acc = c.rgb;
+		float wsum = 1.0;
+		float vacc = c.a;
+		for (int y = -1; y <= 1; y++) {
+			for (int x = -1; x <= 1; x++) {
+				if (x == 0 && y == 0) {
+					continue;
+				}
+				ivec2 q = clamp(p + ivec2(x, y) * params.step_size, ivec2(0), params.size - 1);
+				vec4 s = texelFetch(denoise_in, q, 0);
+				float dq = texelFetch(source_depth, q, 0).r;
+				if (s.a < 0.0 || dq <= 0.0) {
+					continue;
+				}
+				vec3 wq = (frame.cam_to_world * vec4(view_from_depth((vec2(q) + 0.5) / vec2(params.size), dq), 1.0)).xyz;
+				vec4 nq = normal_roughness_at(q);
+				float wz = exp(-abs(dot(nr.xyz, wq - wp)) / plane_tol);
+				float wn = pow(max(dot(nr.xyz, nq.xyz), 0.0), 64.0);
+				float wr = exp(-abs(nq.w - nr.w) * 20.0);
+				float wl = exp(-abs(dot(s.rgb, LW) - lp) / tol_l);
+				float ws = (x == 0 || y == 0) ? 0.5 : 0.25;
+				float w = ws * wz * wn * wr * wl;
+				acc += s.rgb * w;
+				vacc += s.a * w * w;
+				wsum += w;
+			}
+		}
+		imageStore(denoise_out, p, vec4(acc / wsum, last ? wgt : vacc / (wsum * wsum)));
+		return;
+	}
+#endif
 	vec4 c = texelFetch(denoise_in, p, 0);
 	vec4 nr = normal_roughness_at(p);
 #ifdef GATHER
