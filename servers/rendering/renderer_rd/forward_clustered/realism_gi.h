@@ -98,6 +98,8 @@ public:
 		uint32_t readbacks = 0; // Surfaces read back this frame (triangle normals).
 		uint32_t hm_textures_over = 0; // rt_ref_mode: textures past MAX_HIT_TEXTURES (their factor alone)
 		uint32_t hm_records = 0; // rt_ref_mode: records with a hit material
+		uint32_t em_tris = 0; // rt_ref_mode: emissive triangles in the light-sampling table
+		uint32_t em_records = 0;
 		uint32_t lightmapped = 0; // ddgi_lightmap_hits: TLAS instances whose hits read their lightmap
 		uint32_t pending = 0; // TLAS instances still waiting for their normals.
 		uint32_t materials = 0;
@@ -170,6 +172,27 @@ private:
 		uint32_t flags = 0; // 1: roughness from the texture's channel x factor, 2: metallic likewise
 		float emission[3] = { 0, 0, 0 }; // linear emission colour x energy; x texture_emission per texel when emission_tex is set
 		uint32_t emission_tex = 0xFFFFFFFF; // hm texture slot (sRGB view) of texture_emission; 0xFFFFFFFF = none (the GI record's emission)
+		uint32_t light_base = 0xFFFFFFFF; // rt_ref_emitters: this record's first triangle in em_tris (+ primitive id); none
+		uint32_t em_pad[3] = { 0, 0, 0 };
+	};
+	// rt_ref_emitters: one emissive triangle (world space) for light sampling; em_tris[0].inst = the count, triangles from 1.
+	struct EmTri {
+		float p0[3] = { 0, 0, 0 };
+		uint32_t inst = 0; // the record (TLAS custom index)
+		float e1[3] = { 0, 0, 0 };
+		uint32_t prim = 0;
+		float e2[3] = { 0, 0, 0 };
+		uint32_t dup = 0xFFFFFFFF; // a coincident copy of this earlier triangle (0-based): never selected, its pdf is the original's
+		float q = 1.0f; // alias table: keep probability
+		uint32_t alias = 0; // alias table: the other triangle (0-based)
+		float pdf_a = 0; // selection probability / area (per square metre)
+		float area = 0;
+	};
+	struct EmGrid {
+		int w = 0;
+		int h = 0;
+		LocalVector<float> lum; // linear luminance, box-filtered
+		float mean = 0;
 	};
 	static constexpr uint32_t MAX_HIT_TEXTURES = 256;
 	static constexpr uint32_t HM_TRI_UINTS = 10; // 3 UVs (6 floats), 3 object-space vertex normals (oct snorm16x2), UV density (texels per metre at 1x1)
@@ -245,6 +268,13 @@ private:
 	bool _build_hm_geometry(const RealismRT::TLASSource &p_src, const RendererSceneRender::RealismRTInstance &p_inst, HMGeometry &r_geometry);
 	uint32_t _hm_texture_slot(RID p_texture, bool p_srgb);
 	void _hm_material(RID p_material, HMRecord &r_rec);
+	LocalVector<EmTri> em_tris; // 0-based here; uploaded after a header element
+	RID em_buffer;
+	uint32_t em_capacity = 0;
+	HashMap<RID, EmGrid> em_grids;
+	const EmGrid *_emission_grid(RID p_texture);
+	uint32_t _build_emitters(const RealismRT::TLASSource &p_src, const RendererSceneRender::RealismRTInstance &p_inst, uint32_t p_record, const HMRecord &p_hr, const Color &p_emission, RID p_emission_tex);
+	void _upload_emitters();
 	RID normals_buffer;
 	uint32_t normals_capacity = 0;
 	RID irradiance_atlas;

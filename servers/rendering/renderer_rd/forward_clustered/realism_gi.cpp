@@ -114,6 +114,11 @@ bool RealismGI::is_supported() {
 		memset(ht.ptrw(), 0, ht.size());
 		hm_tris_buffer = rd->storage_buffer_create(ht.size(), ht);
 		hm_tris_capacity = HM_TRI_UINTS;
+		Vector<uint8_t> eb; // rt_ref_emitters: the header element alone (count 0)
+		eb.resize(sizeof(EmTri));
+		memset(eb.ptrw(), 0, eb.size());
+		em_buffer = rd->storage_buffer_create(eb.size(), eb);
+		em_capacity = 1;
 	}
 	_wc_buffers(8, 1, 1); // World cache stand-ins (one bucket) until wc_enable.
 	print_line("Realism GI: DDGI probe volume ready (ray query).");
@@ -123,7 +128,7 @@ bool RealismGI::is_supported() {
 RealismGI::~RealismGI() {
 	RD *rd = RD::get_singleton();
 	_free_volume();
-	for (RID b : { params_ubo, records_buffer, normals_buffer, local_lights_buffer, wc_keys, wc_cells, wc_list, wc_count, lm_records_buffer, lm_tris_buffer, hm_records_buffer, hm_tris_buffer }) {
+	for (RID b : { params_ubo, records_buffer, normals_buffer, local_lights_buffer, wc_keys, wc_cells, wc_list, wc_count, lm_records_buffer, lm_tris_buffer, hm_records_buffer, hm_tris_buffer, em_buffer }) {
 		if (b.is_valid()) {
 			rd->free_rid(b);
 		}
@@ -749,6 +754,224 @@ bool RealismGI::_build_hm_geometry(const RealismRT::TLASSource &p_src, const Ren
 	return true;
 }
 
+const RealismGI::EmGrid *RealismGI::_emission_grid(RID p_texture) {
+	// rt_ref_emitters: the emission texture's linear luminance on a grid of at most 128 x 128 cells, box-filtered in linear
+	// from the largest mip of at most 512 texels (the selection weights only: any shape is unbiased as long as no emitting
+	// triangle gets weight 0, which the floor in _build_emitters ensures).
+	if (const EmGrid *g = em_grids.getptr(p_texture)) {
+		return g;
+	}
+	EmGrid g;
+	TextureStorage *ts = TextureStorage::get_singleton();
+	if (p_texture.is_valid() && ts->owns_texture(p_texture)) {
+		Ref<Image> img = ts->texture_2d_get(p_texture);
+		if (img.is_valid() && !img->is_empty()) {
+			int mip = 0;
+			if (img->has_mipmaps()) {
+				for (int i = 0; i <= img->get_mipmap_count(); i++) {
+					int64_t ofs, size;
+					int w, h;
+					img->get_mipmap_offset_size_and_dimensions(i, ofs, size, w, h);
+					mip = i;
+					if (MAX(w, h) <= 512) {
+						break;
+					}
+				}
+			}
+			int64_t ofs, size;
+			int w, h;
+			img->get_mipmap_offset_size_and_dimensions(mip, ofs, size, w, h);
+			Ref<Image> m = Image::create_from_data(w, h, false, img->get_format(), img->get_data().slice(ofs, ofs + size));
+			if (m.is_valid() && m->is_compressed()) {
+				m->decompress();
+			}
+			if (m.is_valid() && !m->is_compressed() && !m->is_empty()) {
+				const int mw = m->get_width(), mh = m->get_height();
+				g.w = MIN(mw, 128);
+				g.h = MIN(mh, 128);
+				g.lum.resize(g.w * g.h);
+				LocalVector<uint32_t> cnt;
+				cnt.resize(g.w * g.h);
+				for (uint32_t i = 0; i < g.lum.size(); i++) {
+					g.lum[i] = 0.0f;
+					cnt[i] = 0;
+				}
+				for (int y = 0; y < mh; y++) {
+					for (int x = 0; x < mw; x++) {
+						const Color c = m->get_pixel(x, y).srgb_to_linear();
+						const int k = (y * g.h / mh) * g.w + (x * g.w / mw);
+						g.lum[k] += 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b;
+						cnt[k]++;
+					}
+				}
+				double s = 0.0;
+				for (uint32_t i = 0; i < g.lum.size(); i++) {
+					g.lum[i] /= float(MAX(cnt[i], 1u));
+					s += g.lum[i];
+				}
+				g.mean = float(s / double(MAX(g.lum.size(), 1u)));
+			}
+		}
+	}
+	em_grids.insert(p_texture, g);
+	return em_grids.getptr(p_texture);
+}
+
+uint32_t RealismGI::_build_emitters(const RealismRT::TLASSource &p_src, const RendererSceneRender::RealismRTInstance &p_inst, uint32_t p_record, const HMRecord &p_hr, const Color &p_emission, RID p_emission_tex) {
+	// rt_ref_emitters: the record's triangles (BLAS index order, so primitive ids match) in world space, each weighted by
+	// area x luminance(emission) x the emission texture's mean over the triangle (16 fixed barycentric points on the
+	// grid, floored at 2 % of the texture's mean). Returns the record's first index in em_tris (0-based), or none.
+	const float le = 0.2126f * p_emission.r + 0.7152f * p_emission.g + 0.0722f * p_emission.b;
+	if (le <= 0.0f || !p_inst.mesh.is_valid()) {
+		return 0xFFFFFFFF;
+	}
+	LocalVector<Vector3> pos;
+	LocalVector<uint32_t> idx;
+	if (!RealismRT::read_surface_geometry(p_src.surface_ptr, pos, idx, p_src.lod) || pos.size() == 0) {
+		return 0xFFFFFFFF;
+	}
+	const uint32_t tris = idx.size() / 3;
+	if (tris == 0 || em_tris.size() + tris > (1u << 22)) {
+		return 0xFFFFFFFF;
+	}
+	const EmGrid *g = p_emission_tex.is_valid() ? _emission_grid(p_emission_tex) : nullptr;
+	if (g && g->lum.is_empty()) {
+		g = nullptr;
+	}
+	PackedVector2Array uv;
+	if (g) {
+		const MeshStorage *cms = MeshStorage::get_singleton();
+		RenderingServerTypes::SurfaceData sd = cms->mesh_get_surface(p_inst.mesh, int(p_src.surface));
+		Array arrays = RenderingServer::get_singleton()->mesh_create_arrays_from_surface_data(sd);
+		if (arrays.size() == RSE::ARRAY_MAX && arrays[RSE::ARRAY_TEX_UV].get_type() == Variant::PACKED_VECTOR2_ARRAY) {
+			uv = arrays[RSE::ARRAY_TEX_UV];
+		}
+		if (uint32_t(uv.size()) != pos.size()) {
+			g = nullptr;
+		}
+	}
+	static const float B[16][2] = { { 0, 0 }, { 1, 0 }, { 0, 1 }, { 1.0f / 3, 1.0f / 3 }, { 0.5f, 0 }, { 0.5f, 0.5f }, { 0, 0.5f },
+		{ 0.1f, 0.1f }, { 0.8f, 0.1f }, { 0.1f, 0.8f }, { 0.25f, 0.25f }, { 0.5f, 0.25f }, { 0.25f, 0.5f }, { 0.6f, 0.2f }, { 0.2f, 0.6f }, { 0.2f, 0.2f } };
+	const Transform3D &xf = p_inst.transform;
+	const uint32_t first = em_tris.size();
+	HashMap<String, uint32_t> seen; // coincident triangles (back-face copies): one is sampled, the copies share its pdf
+	for (uint32_t t = 0; t < tris; t++) {
+		uint32_t i3[3];
+		for (uint32_t k = 0; k < 3; k++) {
+			i3[k] = MIN(idx[t * 3 + k], pos.size() - 1);
+		}
+		const Vector3 a = xf.xform(pos[i3[0]]), b = xf.xform(pos[i3[1]]), cc = xf.xform(pos[i3[2]]);
+		const Vector3 e1 = b - a, e2 = cc - a;
+		const float area = 0.5f * e1.cross(e2).length();
+		float f = 1.0f;
+		if (g) {
+			float s = 0.0f;
+			for (int k = 0; k < 16; k++) {
+				const float w1 = B[k][0], w2 = B[k][1], w0 = 1.0f - w1 - w2;
+				Vector2 u = uv[i3[0]] * w0 + uv[i3[1]] * w1 + uv[i3[2]] * w2;
+				u = Vector2(u.x * p_hr.uv[0] + p_hr.uv[2], u.y * p_hr.uv[1] + p_hr.uv[3]);
+				u = Vector2(u.x - Math::floor(u.x), u.y - Math::floor(u.y));
+				const int x = CLAMP(int(u.x * g->w), 0, g->w - 1), y = CLAMP(int(u.y * g->h), 0, g->h - 1);
+				s += g->lum[y * g->w + x];
+			}
+			f = MAX(s / 16.0f, 0.02f * g->mean + 1e-6f);
+		}
+		EmTri e;
+		e.p0[0] = a.x;
+		e.p0[1] = a.y;
+		e.p0[2] = a.z;
+		e.e1[0] = e1.x;
+		e.e1[1] = e1.y;
+		e.e1[2] = e1.z;
+		e.e2[0] = e2.x;
+		e.e2[1] = e2.y;
+		e.e2[2] = e2.z;
+		e.inst = p_record;
+		e.prim = t;
+		e.area = area;
+		e.pdf_a = area * le * f; // the weight until _upload_emitters normalises it
+		{
+			Vector3 v3[3] = { a, b, cc };
+			String k3[3];
+			for (int k = 0; k < 3; k++) {
+				k3[k] = itos(int64_t(Math::round(v3[k].x * 1e4))) + "," + itos(int64_t(Math::round(v3[k].y * 1e4))) + "," + itos(int64_t(Math::round(v3[k].z * 1e4)));
+			}
+			if (k3[1] < k3[0]) {
+				SWAP(k3[0], k3[1]);
+			}
+			if (k3[2] < k3[1]) {
+				SWAP(k3[1], k3[2]);
+			}
+			if (k3[1] < k3[0]) {
+				SWAP(k3[0], k3[1]);
+			}
+			const String key = k3[0] + "|" + k3[1] + "|" + k3[2];
+			if (const uint32_t *d = seen.getptr(key)) {
+				e.dup = *d;
+				e.pdf_a = 0.0f;
+			} else {
+				seen.insert(key, em_tris.size());
+			}
+		}
+		em_tris.push_back(e);
+	}
+	return first;
+}
+
+void RealismGI::_upload_emitters() {
+	// The alias table (Vose) over the weights, then pdf_a = weight / total / area; one header element in front.
+	const uint32_t n = em_tris.size();
+	double total = 0.0;
+	for (uint32_t i = 0; i < n; i++) {
+		total += em_tris[i].pdf_a;
+	}
+	stats.em_tris = total > 0.0 ? n : 0;
+	LocalVector<EmTri> buf;
+	buf.resize(1 + (total > 0.0 ? n : 0));
+	buf[0] = EmTri();
+	buf[0].inst = stats.em_tris;
+	if (total > 0.0) {
+		LocalVector<double> pr;
+		pr.resize(n);
+		LocalVector<uint32_t> small, large;
+		for (uint32_t i = 0; i < n; i++) {
+			pr[i] = em_tris[i].pdf_a * double(n) / total;
+			(pr[i] < 1.0 ? small : large).push_back(i);
+		}
+		for (uint32_t i = 0; i < n; i++) {
+			const float w = em_tris[i].pdf_a;
+			em_tris[i].pdf_a = em_tris[i].area > 0.0f ? float(double(w) / total / double(em_tris[i].area)) : 0.0f;
+			em_tris[i].q = 1.0f;
+			em_tris[i].alias = i;
+		}
+		while (!small.is_empty() && !large.is_empty()) {
+			const uint32_t s = small[small.size() - 1];
+			small.resize(small.size() - 1);
+			const uint32_t l = large[large.size() - 1];
+			em_tris[s].q = float(pr[s]);
+			em_tris[s].alias = l;
+			pr[l] = (pr[l] + pr[s]) - 1.0;
+			if (pr[l] < 1.0) {
+				large.resize(large.size() - 1);
+				small.push_back(l);
+			}
+		}
+		for (uint32_t i = 0; i < n; i++) {
+			if (em_tris[i].dup != 0xFFFFFFFF && em_tris[i].dup < n) {
+				em_tris[i].pdf_a = em_tris[em_tris[i].dup].pdf_a; // a coincident copy: the hit's pdf is the original's (never selected itself)
+			}
+			buf[1 + i] = em_tris[i];
+		}
+	}
+	RD *rd = RD::get_singleton();
+	if (buf.size() > em_capacity) {
+		rd->free_rid(em_buffer);
+		em_capacity = Math::next_power_of_2(buf.size());
+		em_buffer = rd->storage_buffer_create(em_capacity * sizeof(EmTri));
+	}
+	rd->buffer_update(em_buffer, 0, buf.size() * sizeof(EmTri), buf.ptr());
+}
+
 uint32_t RealismGI::_hm_texture_slot(RID p_texture, bool p_srgb) {
 	if (p_texture.is_null()) {
 		return 0xFFFFFFFF;
@@ -939,6 +1162,8 @@ void RealismGI::_update_records(RealismRT *p_rt) {
 	hm_textures_srgb.clear();
 	stats.hm_textures_over = 0;
 	stats.hm_records = 0;
+	em_tris.clear();
+	stats.em_records = 0;
 	const LightStorage *lst = LightStorage::get_singleton();
 	stats.lightmapped = 0;
 	records_pending = false;
@@ -1042,8 +1267,22 @@ void RealismGI::_update_records(RealismRT *p_rt) {
 				}
 				stats.hm_records++;
 			}
+			// rt_ref_emitters: the record's emissive triangles (texel emission: the material's colour x energy and its
+			// texture; else the GI record's emission, which holds the texture's mean).
+			if (src.instance < insts.size()) {
+				const bool tx = hr.emission_tex != 0xFFFFFFFF && hr.tri_offset < 0xFFFFFFFE;
+				const Color ec = tx ? Color(hr.emission[0], hr.emission[1], hr.emission[2]) : mi.emission;
+				const uint32_t lb = _build_emitters(src, insts[src.instance], i, hr, ec, tx ? hm_textures[hr.emission_tex] : RID());
+				if (lb != 0xFFFFFFFF) {
+					hr.light_base = 1 + lb; // the uploaded index (after the header element)
+					stats.em_records++;
+				}
+			}
 			hm_records[i] = hr;
 		}
+	}
+	if (hm_on) {
+		_upload_emitters();
 	}
 	hm_on_built = hm_on;
 	if (hm_on) {
@@ -1881,6 +2120,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 			}
 		}
 		RD::Uniform u_hmtex(RD::UNIFORM_TYPE_TEXTURE, 22, hm_tex_rd);
+		RD::Uniform u_em(RD::UNIFORM_TYPE_STORAGE_BUFFER, 23, em_buffer);
 		RD::Uniform u_wkeys(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, wc_keys);
 		RD::Uniform u_wcells(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, wc_cells);
 		rd->compute_list_bind_compute_pipeline(rcl, ref_pipeline);
@@ -1890,7 +2130,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 			RD::Uniform u_frame(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 2, frame_ubo);
 			rd->compute_list_bind_uniform_set(rcl, cache->get_cache(sh, 0, u_depth, u_nr, u_frame), 0);
 		}
-		rd->compute_list_bind_uniform_set(rcl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi, u_gxc, u_local, u_ies, u_acc, u_hmrec, u_hmtri, u_hmtex), 1);
+		rd->compute_list_bind_uniform_set(rcl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi, u_gxc, u_local, u_ies, u_acc, u_hmrec, u_hmtri, u_hmtex, u_em), 1);
 		rd->compute_list_bind_uniform_set(rcl, cache->get_cache(sh, 2, u_wkeys, u_wcells), 2);
 		rd->compute_list_set_push_constant(rcl, &p_pc, sizeof(ReflPushConstant));
 		rd->compute_list_dispatch_threads(rcl, p_threads.x, p_threads.y, 1);
@@ -1991,7 +2231,8 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		pc.trace_size[0] = size.x;
 		pc.trace_size[1] = size.y;
 		pc.frame_index = st.count;
-		pc.trace_div = 1;
+		pc.trace_div = 1u | (uint32_t(CLAMP(int(_p("rt_ref_em_debug", 0.0f)), 0, 3)) << 8) | // bits 8-9: rt_ref_em_debug (REF reads no other bit)
+				(uint32_t(CLAMP(int(Math::round(_p("rt_ref_em_tol", 0.0f) * 10.0f)), 0, 65535)) << 16); // bits 16-31: rt_ref_em_tol (0.1 mm)
 		pc.max_roughness = MAX(_p("rt_ref_ray_length", 500.0f), 1.0f);
 		const uint32_t spp = uint32_t(CLAMP(int(_p("rt_ref_spp", 1.0f)), 1, 4));
 		const uint32_t bounces = uint32_t(CLAMP(int(_p("rt_ref_bounces", 4.0f)), 1, 16));
@@ -2009,6 +2250,8 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		pc.rough_skip |= _p("rt_ref_emission_texel", 1.0f) > 0.5f ? 0u : 0x8000000u; // 0: hits take the emission texture's mean
 		pc.rough_skip |= _p("rt_ref_pixel_count", 1.0f) > 0.5f ? 0u : 0x10000000u; // 0: the mean restarts on sky frames
 		pc.rough_skip |= _p("rt_ref_no_caustics", 0.0f) > 0.5f ? 0x20000000u : 0u; // 1: as Cycles with caustics_reflective off
+		pc.rough_skip |= _p("rt_ref_hit_emission", 1.0f) > 0.5f ? 0u : 0x40000000u; // 0: diagnostic, no emission at hits
+		pc.rough_skip |= _p("rt_ref_emitters", 0.0f) > 0.5f ? 0x80000000u : 0u; // 1: light samples on emissive triangles (K = 4, MIS)
 		const float ref_gain = p_in.exposure; // the hits' emission x the camera's exposure (pad0 = last_step's bits)
 		memcpy(&pc.last_step, &ref_gain, sizeof(float));
 		RENDER_TIMESTAMP(p_gather ? "Realism RT Reference Diffuse" : "Realism RT Reference Specular");
@@ -2024,6 +2267,8 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 			rs->set_stat("ref_hm_records", stats.hm_records);
 			rs->set_stat("ref_hm_textures", hm_textures.size());
 			rs->set_stat("ref_hm_textures_over", stats.hm_textures_over);
+			rs->set_stat("ref_em_tris", stats.em_tris);
+			rs->set_stat("ref_em_records", stats.em_records);
 			rs->set_stat("ref_hm_tris_mb", double(hm_tris.size()) * 4.0 / 1048576.0);
 		}
 		return out;
@@ -2297,6 +2542,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		spc.rough_skip |= _p("rt_ref_ng_strict", 1.0f) > 0.5f ? 0u : 0x2000000u;
 		spc.rough_skip |= _p("rt_ref_layered", 1.0f) > 0.5f ? 0u : 0x4000000u;
 		spc.rough_skip |= _p("rt_ref_emission_texel", 1.0f) > 0.5f ? 0u : 0x8000000u;
+		spc.rough_skip |= _p("rt_ref_emitters", 0.0f) > 0.5f ? 0x80000000u : 0u;
 		const float g = p_in.exposure;
 		memcpy(&spc.last_step, &g, sizeof(float));
 		ref_dispatch(noisy, p_rb->get_texture(scope, SNAME("hitd32")), spc, tsize);

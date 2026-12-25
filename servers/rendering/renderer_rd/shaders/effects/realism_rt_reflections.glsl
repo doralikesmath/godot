@@ -303,6 +303,10 @@ struct HMRecord {
 	uint flags;
 	vec3 emission; // x the emission texture's texel (emission_tex set); else the GI record's emission
 	uint emission_tex;
+	uint light_base; // rt_ref_emitters: this record's first triangle in em_tris (+ primitive id); 0xFFFFFFFF = none
+	uint em_pad0;
+	uint em_pad1;
+	uint em_pad2;
 };
 layout(set = 1, binding = 20, std430) restrict readonly buffer HMRecords {
 	HMRecord data[];
@@ -315,6 +319,18 @@ hm_tris;
 #define MAX_HIT_TEXTURES 256
 #define HM_TRI_UINTS 10u
 layout(set = 1, binding = 22) uniform texture2D hm_textures[MAX_HIT_TEXTURES];
+// rt_ref_emitters (realism_gi.h EmTri): data[0].p0.w = the count (uint bits); triangles 1..count. p0.w = record,
+// e1.w = primitive, sel = (alias keep probability, alias index (bits, 0-based), selection probability / area, area).
+struct EmTri {
+	vec4 p0;
+	vec4 e1;
+	vec4 e2;
+	vec4 sel;
+};
+layout(set = 1, binding = 23, std430) restrict readonly buffer EmTris {
+	EmTri data[];
+}
+em_tris;
 #endif
 #if defined(SP_TRACE) || defined(SP_INTEGRATE) || defined(SP_RESOLVE)
 #define SP_ANY
@@ -570,6 +586,136 @@ vec3 ref_ggx(vec3 n, vec3 v, vec3 l, float alpha, vec3 f0) {
 	return ref_fresnel(f0, dot(v, h)) * (D * G / (4.0 * ndv)); // x ndl / ndl: the 1 / (4 ndl ndv) and the cosine cancel
 }
 
+// The solid-angle pdf of a VNDF-sampled reflection l (Heitz 2018): G1(v) D(h) / (4 n.v).
+float ref_vndf_pdf(vec3 n, vec3 v, vec3 l, float alpha) {
+	float nv = max(dot(n, v), 1e-4);
+	vec3 h = normalize(v + l);
+	float nh = max(dot(n, h), 0.0);
+	float a2 = alpha * alpha;
+	float d = nh * nh * (a2 - 1.0) + 1.0;
+	return ref_g1(nv, a2) * (a2 / (M_PI * d * d)) / (4.0 * nv);
+}
+
+// A hit's emission as ref_material reads it (the full-resolution texel; rt_ref_emission_texel 0: the record's mean).
+vec3 ref_emission(uint inst, uint prim, vec2 bary) {
+	GIRecord rec = gi_records.data[inst];
+	vec3 e = vec3(unpackHalf2x16(rec.emission_rg), unpackHalf2x16(rec.emission_b).x);
+	HMRecord h = hm_records.data[inst];
+	if (h.tri_offset >= 0xFFFFFFFEu || h.emission_tex == 0xFFFFFFFFu || (params.rough_skip & 0x8000000u) != 0u) {
+		return e;
+	}
+	uint base = (h.tri_offset + prim) * HM_TRI_UINTS;
+	vec3 w = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
+	vec2 uv = vec2(uintBitsToFloat(hm_tris.data[base + 0u]), uintBitsToFloat(hm_tris.data[base + 1u])) * w.x +
+			vec2(uintBitsToFloat(hm_tris.data[base + 2u]), uintBitsToFloat(hm_tris.data[base + 3u])) * w.y +
+			vec2(uintBitsToFloat(hm_tris.data[base + 4u]), uintBitsToFloat(hm_tris.data[base + 5u])) * w.z;
+	uv = uv * h.uv.xy + h.uv.zw;
+	return h.emission * textureLod(sampler2D(hm_textures[nonuniformEXT(h.emission_tex)], mask_sampler), uv, 0.0).rgb;
+}
+
+#define EM_K 4u
+uint em_count() {
+	return floatBitsToUint(em_tris.data[0].p0.w);
+}
+
+// One light sample on the emissive triangles (alias table, uniform point on the triangle): direction, distance, the
+// point's emission (before the exposure gain) and the solid-angle pdf. Emitters shine from both sides, as hits see them.
+bool em_sample(vec3 x, inout uint seed, out vec3 l, out float dist, out vec3 le, out float pdf_sa, out uvec2 s_inst, out vec3 s_pos) {
+	s_inst = uvec2(0xFFFFFFFFu);
+	s_pos = x;
+	l = vec3(0.0, 0.0, 1.0);
+	dist = 0.0;
+	le = vec3(0.0);
+	pdf_sa = 0.0;
+	uint cnt = em_count();
+	uint i = min(uint(ref_rand(seed) * float(cnt)), cnt - 1u);
+	EmTri t = em_tris.data[1u + i];
+	if (ref_rand(seed) >= t.sel.x) {
+		i = min(floatBitsToUint(t.sel.y), cnt - 1u);
+		t = em_tris.data[1u + i];
+	}
+	float r1 = sqrt(ref_rand(seed));
+	float r2 = ref_rand(seed);
+	vec2 b = vec2(r1 * (1.0 - r2), r1 * r2);
+	s_pos = t.p0.xyz + t.e1.xyz * b.x + t.e2.xyz * b.y;
+	vec3 d = s_pos - x;
+	float d2 = dot(d, d);
+	vec3 nl = cross(t.e1.xyz, t.e2.xyz);
+	float nlen = length(nl);
+	if (d2 < 1e-8 || nlen < 1e-12 || t.sel.z <= 0.0) {
+		return false;
+	}
+	dist = sqrt(d2);
+	l = d / dist;
+	float cl = abs(dot(nl / nlen, l));
+	if (cl < 1e-4) {
+		return false;
+	}
+	pdf_sa = t.sel.z * d2 / cl;
+	s_inst = uvec2(floatBitsToUint(t.p0.w), 1u + i); // the record and the table index (never a coincident copy)
+	le = ref_emission(s_inst.x, floatBitsToUint(t.e1.w), b);
+	return dot(le, le) > 0.0;
+}
+
+// The light-sampling pdf (solid angle) of a BSDF ray that hit (inst, prim) at distance t; 0 when not in the table.
+float em_pdf(uint inst, uint prim, float t, vec3 dir) {
+	uint lb = hm_records.data[inst].light_base;
+	uint cnt = em_count();
+	if (lb == 0xFFFFFFFFu || cnt == 0u || lb + prim > cnt) {
+		return 0.0;
+	}
+	EmTri e = em_tris.data[lb + prim];
+	vec3 nl = cross(e.e1.xyz, e.e2.xyz);
+	float nlen = length(nl);
+	float cl = nlen > 1e-12 ? abs(dot(nl / nlen, dir)) : 0.0;
+	return cl > 1e-4 ? e.sel.z * t * t / cl : 0.0;
+}
+
+// A light sample is visible when the first surface the path's own rays would find along l (solid and emissive instances,
+// closest hit) is the sampled emitter triangle: the same visibility the BSDF rays have (a shadow ray
+// against solid surfaces alone let samples inside a closed lamp count, and blocked others the BSDF rays reach).
+bool em_visible(vec3 o, vec3 s_pos, uvec2 s_inst) {
+	if (((params.trace_div >> 8u) & 3u) == 3u && ((uint(params.step_size) >> 27u) & 1u) == 0u) {
+		return true; // rt_ref_em_debug 3: light samples alone without visibility
+	}
+	// From the offset origin o to the sampled point (the expected distance from o itself, not from the shading point).
+	vec3 d = s_pos - o;
+	float dist = length(d);
+	if (dist < 1e-5) {
+		return false;
+	}
+	vec3 l = d / dist;
+	rayQueryEXT q;
+	rayQueryInitializeEXT(q, tlas, gl_RayFlagsNoneEXT, 0x05, o, 0.0005, l, dist * 1.002 + 0.005);
+	TRACE_QUERY(q);
+	if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+		return false;
+	}
+	uint hinst = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));
+	if (hinst != s_inst.x) {
+		return false;
+	}
+	// rt_ref_em_tol > 0 (mm; trace_div bits 16-31 in 0.1 mm; diagnostic): the instance and the distance within that
+	// tolerance + 0.05 % of the distance. Default 0: identity, scale-free: the hit triangle is the sampled one or a
+	// coincident back-face copy of it (EmTri.dup), whatever the scene's size.
+	const float tol = ((uint(params.step_size) >> 27u) & 1u) != 0u ? 0.0 : float((params.trace_div >> 16u) & 0xFFFFu) * 1e-4;
+	if (tol > 0.0) {
+		return abs(rayQueryGetIntersectionTEXT(q, true) - dist) <= dist * 0.0005 + tol;
+	}
+	uint lb = hm_records.data[hinst].light_base;
+	uint hi = lb + uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true));
+	if (lb == 0xFFFFFFFFu || hi > em_count()) {
+		return false;
+	}
+	uint dup = floatBitsToUint(em_tris.data[hi].e2.w);
+	return (dup == 0xFFFFFFFFu ? hi : 1u + dup) == s_inst.y;
+}
+
+float em_mis(float a, float b) { // power heuristic, a = this strategy's pdf (x its sample count), b = the other's
+	float a2 = a * a;
+	return a2 / max(a2 + b * b, 1e-30);
+}
+
 void ref_main() {
 	// rt_spec_rt (step_size bit 27): the real-time specular signal from this same estimator (one sample per traced pixel
 	// and frame at the reflection trace's resolution, no running mean): out_radiance = radiance + linear depth at the
@@ -688,6 +834,14 @@ void ref_main() {
 	const float gain = uintBitsToFloat(params.pad0); // emission x the camera's exposure
 	vec3 sum = vec3(0.0);
 	float first_t = 0.0; // rt_spec_rt: the first rays' mean length (a miss counts as tmax)
+	// rt_ref_hit_emission 0 (rough_skip bit 30): diagnostic, the hits' emission left out (local lights and sun kept).
+	const float hit_emit = (params.rough_skip & 0x40000000u) != 0u ? 0.0 : 1.0;
+	// rt_ref_emitters 1 (rough_skip bit 31): EM_K light samples on the emissive triangles at every path vertex, MIS with
+	// the BSDF rays (power heuristic); the last vertex (no further ray) takes its light samples at full weight.
+	const bool emit_on = (params.rough_skip & 0x80000000u) != 0u && hit_emit > 0.0 && em_count() > 0u;
+	// rt_ref_em_debug (REF only, trace_div bits 8-9): 1 = light samples alone (BSDF hits on listed emitters count 0, light
+	// samples weight 1), 2 = BSDF hits alone at weight 1 (no light samples; must equal emitters off), 3 = 1 without shadow rays.
+	const uint em_dbg = rt ? 0u : (params.trace_div >> 8u) & 3u;
 	for (uint s = 0u; s < spp; s++) {
 		uint seed = ref_hash(uint(p.x) * 1973u + uint(p.y) * 9277u + (params.frame_index * 4u + s) * 26699u + (spec ? 0x51ed27u : 0u));
 		vec3 dir;
@@ -746,8 +900,48 @@ void ref_main() {
 			w0 = vec3(1.0);
 			spread = 0.0; // the camera ray's own footprint only (texture mips as the scene shader picks them)
 		}
+		// rt_ref_emitters: light samples from the first surface (its signal's weight: cosine / pi for the diffuse signal, the
+		// VNDF pdf for the specular one, x F G2 / G1 with rt_ref_exact), before the BSDF sample's own early exits.
+		vec3 nee0 = vec3(0.0);
+		float pdf_prev = 0.0; // the BSDF pdf of the ray just traced (MIS); 0 = its emitter hits count fully
+		if (emit_on && !view_probe && !furnace && em_dbg != 2u) {
+			const float alpha0 = max(nr.w * nr.w, 0.001);
+			vec3 o0 = world_pos + ng * (frame.misc.y * (1.0 + 0.02 * lin_depth));
+			for (uint k = 0u; k < EM_K; k++) {
+				vec3 l, le;
+				float dist, pl;
+				uvec2 si;
+				vec3 sp;
+				if (!em_sample(world_pos, seed, l, dist, le, pl, si, sp) || dot(l, ng) <= 0.0 || dot(l, n) <= 0.0) {
+					continue;
+				}
+				float pb;
+				vec3 f;
+				if (spec) {
+					pb = ref_vndf_pdf(n, v, l, alpha0);
+					f = vec3(pb);
+					if (exact) {
+						vec3 hh = normalize(v + l);
+						float nl = dot(l, n), nv = max(dot(v, n), 1e-4);
+						float a2 = alpha0 * alpha0;
+						float lv = 0.5 * (sqrt(1.0 + a2 * (1.0 - nv * nv) / (nv * nv)) - 1.0);
+						float ll = 0.5 * (sqrt(1.0 + a2 * (1.0 - nl * nl) / (nl * nl)) - 1.0);
+						f *= ref_fresnel(f0p, dot(v, hh)) * ((1.0 + lv) / (1.0 + lv + ll));
+					}
+				} else {
+					pb = dot(l, n) / M_PI;
+					f = vec3(pb);
+				}
+				if (pb <= 0.0 || !em_visible(o0, sp, si)) {
+					continue;
+				}
+				nee0 += f * le * ((em_dbg >= 1u ? 1.0 : em_mis(float(EM_K) * pl, pb)) / pl);
+			}
+			nee0 *= gain / float(EM_K);
+			pdf_prev = spec ? ref_vndf_pdf(n, v, dir, alpha0) : max(dot(n, dir), 0.0) / M_PI;
+		}
 		if (furnace || all(equal(w0, vec3(0.0)))) {
-			sum += furnace ? w0 : vec3(0.0);
+			sum += furnace ? w0 : nee0;
 			continue;
 		}
 		vec3 origin = world_pos + ng * (frame.misc.y * (1.0 + 0.02 * lin_depth));
@@ -761,7 +955,7 @@ void ref_main() {
 		// diffuse bounce sees no glossy / metal / specular-dielectric lobe, and the diffuse keeps its full base colour).
 		const bool no_caustics = (params.rough_skip & 0x20000000u) != 0u;
 		bool from_diffuse = !spec; // this ray left a diffuse bounce
-		vec3 L = vec3(0.0);
+		vec3 L = nee0;
 		float width = lin_depth * 0.002; // the camera pixel's footprint at the first surface
 		for (uint b = 0u; b < max_b; b++) {
 			rayQueryEXT rq;
@@ -812,8 +1006,47 @@ void ref_main() {
 				vec2 ab = vec2(-1.04, 1.04) * a004 + rr.zw;
 				cd *= clamp(vec3(1.0) - (f0 * ab.x + ab.y), vec3(0.0), vec3(1.0));
 			}
-			// The hit's own emission (emitters are found by the path's rays; no light sampling for them yet).
-			L += T * m.emission * gain;
+			// The hit's own emission (rt_ref_emitters: MIS-weighted against the light samples taken at the previous vertex).
+			float wem = 1.0;
+			if (emit_on && pdf_prev > 0.0) {
+				float pl = em_pdf(inst, prim, t, dir);
+				wem = pl > 0.0 ? (em_dbg == 1u || em_dbg == 3u ? 0.0 : (em_dbg == 2u ? 1.0 : em_mis(pdf_prev, float(EM_K) * pl))) : 1.0;
+			}
+			L += T * m.emission * (gain * hit_emit * wem);
+			// The continuation's lobe choice (also the light samples' MIS pdf): GGX (VNDF) with probability ~ the Fresnel
+			// share, else cosine-weighted diffuse.
+			vec3 fv = ref_fresnel(f0, dot(ns, vv));
+			float ls = dot(fv, vec3(0.2126, 0.7152, 0.0722));
+			float ld = dot(cd, vec3(0.2126, 0.7152, 0.0722));
+			float ps = clamp(ls / max(ls + ld, 1e-4), 0.05, 0.95);
+			if (ld <= 1e-4) {
+				ps = 1.0;
+			}
+			if (lobe_off) {
+				ps = 0.0;
+			}
+			if (emit_on && em_dbg != 2u) {
+				const bool cont = !far_ddgi && b + 1u < max_b && !(lobe_off && ld <= 1e-4);
+				vec3 ne = vec3(0.0);
+				vec3 lo0 = hit + gn * 0.01;
+				for (uint k = 0u; k < EM_K; k++) {
+					vec3 l, le;
+					float dist, pl;
+					uvec2 si;
+					vec3 sp;
+					if (!em_sample(hit, seed, l, dist, le, pl, si, sp)) {
+						continue;
+					}
+					float ndl = dot(ns, l);
+					if (ndl <= 0.0 || dot(gn, l) <= 0.0 || !em_visible(lo0, sp, si)) {
+						continue;
+					}
+					vec3 f = cd * (ndl / M_PI) + (lobe_off ? vec3(0.0) : ref_ggx(ns, vv, l, alpha, f0) * ndl);
+					float pb = ps * ref_vndf_pdf(ns, vv, l, alpha) + (1.0 - ps) * ndl / M_PI;
+					ne += f * le * ((cont && em_dbg == 0u ? em_mis(float(EM_K) * pl, pb) : 1.0) / pl);
+				}
+				L += T * ne * (gain / float(EM_K));
+			}
 			// Next-event estimation: directional lights with a shadow ray, full BRDF (diffuse + GGX).
 			vec3 lo = hit + gn * 0.01;
 			for (uint i = 0u; i < min(uint(frame.misc.x), uint(MAX_DIRECTIONAL_LIGHTS)); i++) {
@@ -841,19 +1074,9 @@ void ref_main() {
 				L += T * cd * ddgi_sample_irradiance(hit, ns, vv).rgb * DDGI_VIEW_SCALE(ddgi);
 				break;
 			}
-			// Continue: GGX (VNDF) with probability ~ the Fresnel share, else cosine-weighted diffuse.
-			vec3 fv = ref_fresnel(f0, dot(ns, vv));
-			float ls = dot(fv, vec3(0.2126, 0.7152, 0.0722));
-			float ld = dot(cd, vec3(0.2126, 0.7152, 0.0722));
-			float ps = clamp(ls / max(ls + ld, 1e-4), 0.05, 0.95);
-			if (ld <= 1e-4) {
-				ps = 1.0;
-			}
-			if (lobe_off) {
-				if (ld <= 1e-4) {
-					break; // nothing left to scatter
-				}
-				ps = 0.0;
+			// Continue (the lobe choice above).
+			if (lobe_off && ld <= 1e-4) {
+				break; // nothing left to scatter
 			}
 			from_diffuse = false;
 			vec3 nd;
@@ -888,6 +1111,10 @@ void ref_main() {
 					break;
 				}
 				T /= q;
+			}
+			if (emit_on) {
+				float ndn = max(dot(ns, nd), 0.0);
+				pdf_prev = ps * ref_vndf_pdf(ns, vv, nd, alpha) + (1.0 - ps) * ndn / M_PI;
 			}
 			origin = lo;
 			dir = nd;
