@@ -119,6 +119,10 @@ bool RealismGI::is_supported() {
 		memset(eb.ptrw(), 0, eb.size());
 		em_buffer = rd->storage_buffer_create(eb.size(), eb);
 		em_capacity = 1;
+		Vector<uint8_t> sb; // the sky table (33 + 2 x 64 x 32 floats), zero = no sky until the first build
+		sb.resize((33 + 2 * 64 * 32) * sizeof(float));
+		memset(sb.ptrw(), 0, sb.size());
+		sky_buffer = rd->storage_buffer_create(sb.size(), sb);
 	}
 	_wc_buffers(8, 1, 1); // World cache stand-ins (one bucket) until wc_enable.
 	print_line("Realism GI: DDGI probe volume ready (ray query).");
@@ -128,7 +132,7 @@ bool RealismGI::is_supported() {
 RealismGI::~RealismGI() {
 	RD *rd = RD::get_singleton();
 	_free_volume();
-	for (RID b : { params_ubo, records_buffer, normals_buffer, local_lights_buffer, wc_keys, wc_cells, wc_list, wc_count, lm_records_buffer, lm_tris_buffer, hm_records_buffer, hm_tris_buffer, em_buffer }) {
+	for (RID b : { params_ubo, records_buffer, normals_buffer, local_lights_buffer, wc_keys, wc_cells, wc_list, wc_count, lm_records_buffer, lm_tris_buffer, hm_records_buffer, hm_tris_buffer, em_buffer, sky_buffer }) {
 		if (b.is_valid()) {
 			rd->free_rid(b);
 		}
@@ -2034,6 +2038,15 @@ void RealismGI::_gx_counts_cb(const PackedByteArray &p_data, double p_lights, do
 	rs->set_stat("gx_total_rays_norefl", double(c[0]) + double(c[1]) + gx_last_cache_rays + p_gi_rays);
 }
 
+void RealismGI::_sky_counts_cb(const PackedByteArray &p_data) {
+	static uint32_t calls = 0;
+	if (p_data.size() < 16 || (calls++ % 60u) != 0u) {
+		return;
+	}
+	const uint32_t *c = (const uint32_t *)p_data.ptr();
+	print_line(vformat("REF_SKY candidates %d visible %d (%.4f) picks %d visible %d (%.4f)", c[0], c[1], c[0] > 0 ? double(c[1]) / double(c[0]) : 0.0, c[2], c[3], c[2] > 0 ? double(c[3]) / double(c[2]) : 0.0));
+}
+
 void RealismGI::_gx_wc_counts_cb(const PackedByteArray &p_data, double p_lights) {
 	Realism *rs = Realism::get_singleton();
 	if (rs == nullptr || p_data.size() < 32) {
@@ -2122,6 +2135,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		}
 		RD::Uniform u_hmtex(RD::UNIFORM_TYPE_TEXTURE, 22, hm_tex_rd);
 		RD::Uniform u_em(RD::UNIFORM_TYPE_STORAGE_BUFFER, 23, em_buffer);
+		RD::Uniform u_sky(RD::UNIFORM_TYPE_STORAGE_BUFFER, 24, sky_buffer);
 		RD::Uniform u_wkeys(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, wc_keys);
 		RD::Uniform u_wcells(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, wc_cells);
 		rd->compute_list_bind_compute_pipeline(rcl, ref_pipeline);
@@ -2131,11 +2145,25 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 			RD::Uniform u_frame(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 2, frame_ubo);
 			rd->compute_list_bind_uniform_set(rcl, cache->get_cache(sh, 0, u_depth, u_nr, u_frame), 0);
 		}
-		rd->compute_list_bind_uniform_set(rcl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi, u_gxc, u_local, u_ies, u_acc, u_hmrec, u_hmtri, u_hmtex, u_em), 1);
+		rd->compute_list_bind_uniform_set(rcl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi, u_gxc, u_local, u_ies, u_acc, u_hmrec, u_hmtri, u_hmtex, u_em, u_sky), 1);
 		rd->compute_list_bind_uniform_set(rcl, cache->get_cache(sh, 2, u_wkeys, u_wcells), 2);
+		const bool sky_counting = (p_pc.trace_div & (1u << 10)) != 0u && (uint32_t(p_pc.step_size) & (1u << 27)) == 0u;
+		// rt_sky_build_only 1 (cost test): the table is rebuilt every frame without sky candidates using it.
+		if (((uint32_t(p_pc.denoise_scale + 0.5f) >> 8) & 63u) > 0u || _p("rt_sky_build_only", 0.0f) > 0.5f) {
+			// Sky candidates: rebuild the sky table first (spp 0, one 8 x 8 group), then the trace reads it.
+			ReflPushConstant bpc = p_pc;
+			bpc.step_size = int32_t(uint32_t(p_pc.step_size) & ~0xFFu);
+			rd->compute_list_set_push_constant(rcl, &bpc, sizeof(ReflPushConstant));
+			rd->compute_list_dispatch_threads(rcl, 8, 8, 1);
+			rd->compute_list_add_barrier(rcl);
+		}
 		rd->compute_list_set_push_constant(rcl, &p_pc, sizeof(ReflPushConstant));
 		rd->compute_list_dispatch_threads(rcl, p_threads.x, p_threads.y, 1);
 		rd->compute_list_end();
+		if (sky_counting) { // rt_ref_sky_debug: the sky candidates' visibility counts (cleared after each read)
+			rd->buffer_get_data_async(gx_count_buffer, callable_mp_static(&RealismGI::_sky_counts_cb), 0, 16);
+			rd->buffer_clear(gx_count_buffer, 0, 16);
+		}
 	};
 	// rt_ref_mode 1: the reference path tracer (both signals; realism_rt_reflections.glsl REF_PT). Its own branch: full
 	// internal resolution, a 32-bit running mean restarted on any camera, parameter or RT scene change, no temporal or
@@ -2208,7 +2236,12 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		ReflFrameUBO ubo = {};
 		MaterialStorage::store_camera(p_projection.inverse(), ubo.inv_projection);
 		MaterialStorage::store_transform(p_in.cam_transform, ubo.cam_to_world);
-		MaterialStorage::store_camera(p_prev_projection * Projection(p_prev_cam_transform.affine_inverse()), ubo.prev_world_to_clip);
+		{ Projection pp = p_prev_projection; if (!p_gather && _p("rt_spec_rt", 0.0f) > 0.5f && _p("rt_spec_denoise", 0.0f) > 0.5f && _p("rt_spec_dn_nojit", 2.0f) > 0.5f) { pp.columns[2][0] = p_projection.columns[2][0]; pp.columns[2][1] = p_projection.columns[2][1]; } MaterialStorage::store_camera(pp * Projection(p_prev_cam_transform.affine_inverse()), ubo.prev_world_to_clip); } // rt_spec_dn_nojit: the previous matrix with this frame's jitter (motion without the jitter difference)
+	ubo.prev_cam[0] = p_prev_cam_transform.origin.x;
+	ubo.prev_cam[1] = p_prev_cam_transform.origin.y;
+	ubo.prev_cam[2] = p_prev_cam_transform.origin.z;
+	ubo.jit_delta[0] = -0.5f * (p_prev_projection.columns[2][0] - p_projection.columns[2][0]);
+	ubo.jit_delta[1] = -0.5f * (p_prev_projection.columns[2][1] - p_projection.columns[2][1]);
 		_store_basis(p_in.sky_orientation.inverse(), ubo.sky_xform);
 		ubo.sky[0] = p_in.radiance_border_size;
 		ubo.sky[1] = p_in.ibl_exposure * _p("rt_refl_sky_gain", 1.0f);
@@ -2234,7 +2267,9 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		pc.frame_index = st.count;
 		pc.trace_div = 1u | (uint32_t(CLAMP(int(_p("rt_ref_em_debug", 0.0f)), 0, 3)) << 8) | // bits 8-9: rt_ref_em_debug (REF reads no other bit)
 				(uint32_t(CLAMP(int(Math::round(_p("rt_ref_em_tol", 0.0f) * 10.0f)), 0, 65535)) << 16); // bits 16-31: rt_ref_em_tol (0.1 mm)
-		pc.denoise_scale = float(CLAMP(int(_p("rt_ref_em_ris", 0.0f)), 0, 32)); // rt_ref_em_ris M (0: K = 4 MIS samples at the first surface)
+		// rt_ref_em_ris M (0: K = 4 MIS samples at the first surface) + 256 x rt_ref_sky_ris (sky candidates, 0 = none).
+		pc.denoise_scale = float(CLAMP(int(_p("rt_ref_em_ris", 0.0f)), 0, 32) + 256 * CLAMP(int(_p("rt_ref_sky_ris", 0.0f)), 0, 32));
+		pc.trace_div |= _p("rt_ref_sky_debug", 0.0f) > 0.5f ? (1u << 10) : 0u; // bit 10: the sky candidates' visible share
 		pc.max_roughness = MAX(_p("rt_ref_ray_length", 500.0f), 1.0f);
 		const uint32_t spp = uint32_t(CLAMP(int(_p("rt_ref_spp", 1.0f)), 1, 4));
 		const uint32_t bounces = uint32_t(CLAMP(int(_p("rt_ref_bounces", 4.0f)), 1, 16));
@@ -2326,7 +2361,12 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	ReflFrameUBO ubo = {};
 	MaterialStorage::store_camera(p_projection.inverse(), ubo.inv_projection);
 	MaterialStorage::store_transform(p_in.cam_transform, ubo.cam_to_world);
-	MaterialStorage::store_camera(p_prev_projection * Projection(p_prev_cam_transform.affine_inverse()), ubo.prev_world_to_clip);
+	{ Projection pp = p_prev_projection; if (!p_gather && _p("rt_spec_rt", 0.0f) > 0.5f && _p("rt_spec_denoise", 0.0f) > 0.5f && _p("rt_spec_dn_nojit", 2.0f) > 0.5f) { pp.columns[2][0] = p_projection.columns[2][0]; pp.columns[2][1] = p_projection.columns[2][1]; } MaterialStorage::store_camera(pp * Projection(p_prev_cam_transform.affine_inverse()), ubo.prev_world_to_clip); } // rt_spec_dn_nojit: the previous matrix with this frame's jitter (motion without the jitter difference)
+	ubo.prev_cam[0] = p_prev_cam_transform.origin.x;
+	ubo.prev_cam[1] = p_prev_cam_transform.origin.y;
+	ubo.prev_cam[2] = p_prev_cam_transform.origin.z;
+	ubo.jit_delta[0] = -0.5f * (p_prev_projection.columns[2][0] - p_projection.columns[2][0]);
+	ubo.jit_delta[1] = -0.5f * (p_prev_projection.columns[2][1] - p_projection.columns[2][1]);
 	_store_basis(p_in.sky_orientation.inverse(), ubo.sky_xform);
 	ubo.sky[0] = p_in.radiance_border_size;
 	ubo.sky[1] = p_in.ibl_exposure * _p("rt_refl_sky_gain", 1.0f);
@@ -2338,6 +2378,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	ubo.misc[3] = ready ? 1.0f : 0.0f; // DDGI volume for hit lighting.
 	ubo.ambient[0] = p_in.ambient_color.r;
 	ubo.ambient[1] = p_in.ambient_color.g;
+	ubo.ambient[3] = 0.0f;
 	ubo.ambient[2] = p_in.ambient_color.b;
 	if (p_gather) {
 		ubo.misc[1] = _p("rt_gather_normal_bias", 0.01f);
@@ -2367,7 +2408,20 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 				(uint32_t(CLAMP(int(Math::round(_p("rt_spec_dn_sigma", 4.0f) * 4.0f)), 1, 255)) << 16) |
 				(uint32_t(CLAMP(int(_p("rt_spec_dn_debug", 0.0f)), 0, 3)) << 24) |
 				(uint32_t(CLAMP(int(Math::round(_p("rt_spec_dn_change", 3.0f) * 4.0f)), 0, 63)) << 26);
-		const float clip_k = CLAMP(_p("rt_spec_clip_k", -1.0f), -1.0f, 16.0f);
+		// rt_spec_dn_area 1 (default 0: unproven, it misses whole-floor lamp switches in the lag test): the area change
+		// test, signalled by a clip_k of -2 (the clamp stays off); with
+		// rt_spec_clip_k >= 0 the old clamp runs and the area test does not.
+		const float clip_k = _p("rt_spec_clip_k", -1.0f) >= 0.0f ? MIN(_p("rt_spec_clip_k", -1.0f), 16.0f) : (_p("rt_spec_dn_area", 0.0f) > 0.5f ? -2.0f : -1.0f);
+		if (spec_rt && _p("rt_spec_denoise", 0.0f) > 0.5f) {
+			// rt_spec_parallax k (0 = off); rt_spec_dn_blend 0 (default; 1 = blended virtual / surface history with the parallax cap: less floor ghost in the dolly, twice the step-to-step noise, unproven) = the earlier history choice, signalled by -1 (parallax
+			// off too). rt_refl_clip_roughness is the old path's.
+			ubo.refl_ext[1] = _p("rt_spec_dn_blend", 0.0f) > 0.5f ? MAX(_p("rt_spec_parallax", 0.5f), 0.0f) : -1.0f;
+			ubo.ambient[3] = (_p("rt_spec_dn_exact", 0.0f) > 0.5f ? 1.0f : 0.0f) + (_p("rt_spec_dn_lowvar", 0.0f) > 0.5f ? 2.0f : 0.0f) + (_p("rt_spec_dn_nojit", 2.0f) > 0.5f ? 4.0f : 0.0f) + (_p("rt_spec_dn_nojit", 2.0f) > 1.5f ? 8.0f : 0.0f) + (_p("rt_spec_dn_fpwide", 0.0f) > 0.5f ? 16.0f : 0.0f);
+			// bits: rt_spec_dn_exact 1 (0, unproven), rt_spec_dn_lowvar 2 (0, unproven: SVGF short-history variance), rt_spec_dn_nojit
+			// 4 + 8 (default 2: motion without the jitter difference; narrow lobes read their own texel, wide lobes keep the
+			// bilinear sharing by the history blend's lobe weight; 1 = unjittered everywhere, grainy rough floors), rt_spec_dn_fpwide
+			// 16 (0, rejected: a-trous radius from the lobe footprint).
+		}
 		memcpy(&ubo.gx_ext[3], &clip_k, sizeof(float));
 	}
 	rd->buffer_update(frame_ubo, 0, sizeof(ReflFrameUBO), &ubo);
@@ -2570,7 +2624,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		spc.rough_skip |= _p("rt_ref_emission_texel", 1.0f) > 0.5f ? 0u : 0x8000000u;
 		spc.rough_skip |= _p("rt_ref_emitters", 0.0f) > 0.5f ? 0x80000000u : 0u;
 		// rt_spec_em_ris M (0: K = 4 MIS samples) + 64 x rt_spec_em_vertices (1 first surface, 2 hit, 3 both).
-		spc.denoise_scale = float(CLAMP(int(_p("rt_spec_em_ris", 0.0f)), 0, 32) + 64 * CLAMP(int(_p("rt_spec_em_vertices", 3.0f)), 0, 3));
+		spc.denoise_scale = float(CLAMP(int(_p("rt_spec_em_ris", 0.0f)), 0, 32) + 64 * CLAMP(int(_p("rt_spec_em_vertices", 3.0f)), 0, 3) + 256 * CLAMP(int(_p("rt_spec_sky_ris", 0.0f)), 0, 32));
 		// rt_spec_src_off (0): sources left out of the traced signal (bits: 1 sky, 2 hit emission, 4 emitter samples, 8 sun,
 		// 16 local lights, 32 DDGI beyond the hit), in temporal_alpha's bits (the reference pass does not read it).
 		const uint32_t src_off = uint32_t(CLAMP(int(_p("rt_spec_src_off", 0.0f)), 0, 63));

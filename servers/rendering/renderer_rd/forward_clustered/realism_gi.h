@@ -270,6 +270,7 @@ private:
 	void _hm_material(RID p_material, HMRecord &r_rec);
 	LocalVector<EmTri> em_tris; // 0-based here; uploaded after a header element
 	RID em_buffer;
+	RID sky_buffer; // rt_ref_sky_ris / rt_spec_sky_ris: the sky's importance table (realism_rt_reflections.glsl SkyTable)
 	uint32_t em_capacity = 0;
 	HashMap<RID, EmGrid> em_grids;
 	const EmGrid *_emission_grid(RID p_texture);
@@ -362,6 +363,8 @@ private:
 		float ambient[4];
 		float refl_ext[4]; // rt_refl_clip_k, rt_refl_clip_roughness, rt_refl_hit_radius, pixel angle (realism_rt_reflections.glsl)
 		uint32_t gx_ext[4]; // M0 gather: local light count and mode for shaded hits (gx_hit_local), unused, unused
+		float prev_cam[4]; // the previous frame's camera position (rt_spec_parallax)
+		float jit_delta[4]; // xy: rt_spec_dn_nojit 2, uv offset from this frame's jitter to the previous one's
 	};
 	RealismRtReflectionsShaderRD refl_shader;
 	RID refl_version;
@@ -409,6 +412,7 @@ private:
 	uint32_t gx_local_count = 0; // ddgi_local_lights' lights in local_lights_buffer this frame, and their mode bits
 	uint32_t gx_local_mode = 0;
 	static void _gx_counts_cb(const PackedByteArray &p_data, double p_lights, double p_gi_rays);
+	static void _sky_counts_cb(const PackedByteArray &p_data);
 	static void _gx_wc_counts_cb(const PackedByteArray &p_data, double p_lights);
 	uint32_t gpu_error_epoch_seen = 0; // Realism::gpu_error_epoch when the volume was last (re)created.
 
