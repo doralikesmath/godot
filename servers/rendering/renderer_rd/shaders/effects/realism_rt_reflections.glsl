@@ -83,8 +83,9 @@ params;
 // reprojection by hit distance for glossy surfaces, luminance moments, variance-guided a-trous and history clamp). The
 // history then holds (rgb, variance of its mean; -1 = sky) and the moments texture (M1, M2, history length, linear depth).
 // Its settings in frame.gx_ext (unused by the reflections' temporal / denoise passes): z bits 0-7 the longest history
-// (rough), 8-15 the shortest (near-mirror), 16-23 the luminance edge sigma x 4; w the history clamp's k (float bits, < 0 =
-// no clamp).
+// (rough), 8-15 the shortest (near-mirror), 16-23 the luminance edge sigma x 4, 24-25 rt_spec_dn_debug (1 = history
+// length / longest as grey, 2 = red: change test fired, green: clamp moved the history; set rt_refl_denoise_scale 0 to
+// see them unfiltered), 26-31 the change test's threshold x 4; w the history clamp's k (float bits, < 0 = no clamp).
 #define RT_SPEC_DN 0x1000000u
 #define RT_REFL_FLAGS (RT_REFL_FIREFLY | RT_REFL_HASH_NOISE | RT_REFL_EMISSIVE | RT_REFL_VIEW | RT_REFL_DEBUG | RT_SPEC_DN)
 // M0 gx arms (gather only, rough_skip bits 18-23; bits 0-11 stay the gather's upsample / planar tolerance, 12-17 the trace's
@@ -361,6 +362,8 @@ layout(rgba16f, set = 1, binding = 2) uniform restrict writeonly image2D history
 layout(set = 1, binding = 3) uniform sampler2D moments_prev; // rt_spec_denoise: (M1, M2, history length, linear depth)
 layout(rgba32f, set = 1, binding = 4) uniform restrict writeonly image2D moments_out;
 layout(set = 1, binding = 5) uniform sampler2D hit_dist_t; // the trace's ray lengths (trace resolution)
+layout(set = 1, binding = 6) uniform sampler2D short_prev; // rt_spec_denoise: x = the short running mean of luminance (change test)
+layout(rgba16f, set = 1, binding = 7) uniform restrict writeonly image2D short_out;
 #endif
 #endif
 
@@ -1819,6 +1822,7 @@ void main() {
 		if (sky) {
 			imageStore(history_out, p, vec4(0.0, 0.0, 0.0, -1.0));
 			imageStore(moments_out, p, vec4(0.0));
+			imageStore(short_out, p, vec4(0.0));
 			return;
 		}
 		const vec3 LW = vec3(0.2126, 0.7152, 0.0722);
@@ -1854,6 +1858,7 @@ void main() {
 		vec2 puv_v = pcv.w > 0.0 ? (pcv.xy / pcv.w) * 0.5 + 0.5 : vec2(-1.0);
 		float prev_lin = pcs.w; // the surface's distance in the previous frame
 		vec4 hist = vec4(0.0), mom = vec4(0.0);
+		float s_prev = 0.0;
 		bool valid = false;
 		vec2 puv = uv;
 		for (int k = 0; k < 2 && !valid; k++) {
@@ -1867,6 +1872,7 @@ void main() {
 			// virtual position, whose texel lies elsewhere on the surface).
 			if (mq.z > 0.0 && mq.w > 0.0 && abs(mq.w - prev_lin) < (use_v ? 0.1 : 0.05) * prev_lin + 0.02) {
 				hist = textureLod(history_prev, q, 0.0);
+				s_prev = textureLod(short_prev, q, 0.0).x;
 				mom = mq;
 				puv = q;
 				valid = hist.a >= 0.0;
@@ -1883,14 +1889,30 @@ void main() {
 		float n = valid ? min(mom.z + 1.0, cap) : 1.0;
 		vec3 h = hist.rgb;
 		float m1 = mom.x, m2 = mom.y;
+		bool fired = false, clamped = false;
+		float s_new = lc;
 		if (valid) {
-			// The history clamp: mean +- k sigma, sigma the temporal one once the history is long enough (it includes the
-			// rare bright paths, so their energy is kept), the spatial one before; a clamped history restarts shorter.
 			float var_t = max(m2 - m1 * m1, 0.0);
-			vec3 sig = mom.z >= 4.0 ? max(sd, vec3(sqrt(var_t))) : sd;
+			float sig_t = sqrt(var_t);
+			// Change test (real lighting changes, which the long history's own sigma cannot see): a short running mean
+			// (alpha 1/4) of the samples, each first limited to the long mean + 2 sigma (inside the test only; the signal
+			// keeps every sample), against the long mean. A lone bright sample moves it by at most sigma / 2, a lasting
+			// change past the threshold (rt_spec_dn_change sigmas of the short mean, sigma / sqrt(7)) within a few frames;
+			// then the history restarts at 4 frames. Needs a settled history (n >= 8) to judge.
+			float thr = float((frame.gx_ext.z >> 26u) & 0x3Fu) * 0.25;
+			s_new = mix(s_prev, min(lc, m1 + 2.0 * sig_t), 0.25);
+			if (thr > 0.0 && mom.z >= 8.0 && abs(s_new - m1) > thr * sig_t * 0.378 + 1e-4 * m1) {
+				fired = true;
+				n = min(n, 4.0);
+				s_new = lc;
+			}
+			// rt_spec_clip_k >= 0 (default -1 = off): the old history clamp, mean +- k sigma (it adds energy where
+			// clamp events follow bright samples: dn1's band along the back wall).
 			if (clip_k >= 0.0) {
+				vec3 sig = mom.z >= 4.0 ? max(sd, vec3(sig_t)) : sd;
 				vec3 hc = clamp(h, mu - clip_k * sig, mu + clip_k * sig);
 				if (any(notEqual(hc, h))) {
+					clamped = true;
 					n = min(n, 8.0);
 					h = hc;
 				}
@@ -1902,8 +1924,15 @@ void main() {
 		m2 = valid ? mix(m2, lc * lc, a) : lc * lc;
 		float ls = dot(sd, LW);
 		float var = n >= 4.0 ? max(m2 - m1 * m1, 0.0) : ls * ls;
-		imageStore(history_out, p, vec4(col, min(var / n, 60000.0))); // the variance of the history's mean
+		uint dbg = (frame.gx_ext.z >> 24u) & 3u;
+		if (dbg == 1u) {
+			col = vec3(n / max(hmax, 1.0));
+		} else if (dbg == 2u) {
+			col = vec3(fired ? 1.0 : 0.0, clamped ? 1.0 : 0.0, valid ? 0.0 : 1.0); // blue: no history (disocclusion)
+		}
+		imageStore(history_out, p, vec4(col, dbg != 0u ? 0.0 : min(var / n, 60000.0))); // the variance of the history's mean
 		imageStore(moments_out, p, vec4(m1, m2, n, lin_depth));
+		imageStore(short_out, p, vec4(s_new, 0.0, 0.0, 0.0));
 		return;
 	}
 #endif

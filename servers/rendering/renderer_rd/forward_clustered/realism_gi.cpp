@@ -2288,7 +2288,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	const Size2i sp_grid((size.x + 15) / 16, (size.y + 15) / 16);
 	const Size2i sp_atlas_size(sp_grid.x * sp_r, sp_grid.y * sp_r);
 	const bool sp_atlas_stale = gx == 2 && (!p_rb->has_texture(scope, SNAME("sp_atlas")) || p_rb->get_texture_format(scope, SNAME("sp_atlas")).width != uint32_t(sp_atlas_size.x) || p_rb->get_texture_format(scope, SNAME("sp_atlas")).height != uint32_t(sp_atlas_size.y));
-	if (sp_atlas_stale || !p_rb->has_texture(scope, SNAME("noisy")) || p_rb->get_texture_format(scope, SNAME("noisy")).width != uint32_t(tsize.x) || (spec_rt && !p_rb->has_texture(scope, SNAME("hitd32"))) || (!p_gather && !p_rb->has_texture(scope, SNAME("moments_a")))) {
+	if (sp_atlas_stale || !p_rb->has_texture(scope, SNAME("noisy")) || p_rb->get_texture_format(scope, SNAME("noisy")).width != uint32_t(tsize.x) || (spec_rt && !p_rb->has_texture(scope, SNAME("hitd32"))) || (!p_gather && !p_rb->has_texture(scope, SNAME("short_a")))) {
 		p_rb->clear_context(scope);
 		const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
 		RID n = p_rb->create_texture(scope, SNAME("noisy"), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, tsize, 1, 1, true);
@@ -2312,6 +2312,10 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		if (!p_gather) { // rt_spec_denoise: (M1, M2, history length, linear depth)
 			for (const char *name : { "moments_a", "moments_b" }) {
 				RID t = p_rb->create_texture(scope, StringName(name), RD::DATA_FORMAT_R32G32B32A32_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size, 1, 1, true);
+				rd->texture_clear(t, Color(0, 0, 0, 0), 0, 1, 0, 1);
+			}
+			for (const char *name : { "short_a", "short_b" }) { // the change test's short running mean
+				RID t = p_rb->create_texture(scope, StringName(name), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size, 1, 1, true);
 				rd->texture_clear(t, Color(0, 0, 0, 0), 0, 1, 0, 1);
 			}
 		}
@@ -2357,10 +2361,13 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		}
 		// rt_spec_denoise's settings: rt_spec_hist_max (64, rough lobes) / rt_spec_hist_min (8, near-mirror) history
 		// lengths, rt_spec_dn_sigma (4) the a-trous luminance tolerance in standard deviations of the history's mean,
-		// rt_spec_clip_k (3; < 0 = no clamp) the history clamp in standard deviations.
+		// rt_spec_dn_debug (0; 1 history length, 2 change test / clamp / disocclusion masks), rt_spec_dn_change (3; 0 = off)
+		// the change test's threshold in standard deviations of the short mean, rt_spec_clip_k (-1 = off) the old clamp.
 		ubo.gx_ext[2] = uint32_t(CLAMP(int(_p("rt_spec_hist_max", 64.0f)), 1, 255)) | (uint32_t(CLAMP(int(_p("rt_spec_hist_min", 8.0f)), 1, 255)) << 8) |
-				(uint32_t(CLAMP(int(Math::round(_p("rt_spec_dn_sigma", 4.0f) * 4.0f)), 1, 255)) << 16);
-		const float clip_k = CLAMP(_p("rt_spec_clip_k", 3.0f), -1.0f, 16.0f);
+				(uint32_t(CLAMP(int(Math::round(_p("rt_spec_dn_sigma", 4.0f) * 4.0f)), 1, 255)) << 16) |
+				(uint32_t(CLAMP(int(_p("rt_spec_dn_debug", 0.0f)), 0, 3)) << 24) |
+				(uint32_t(CLAMP(int(Math::round(_p("rt_spec_dn_change", 3.0f) * 4.0f)), 0, 63)) << 26);
+		const float clip_k = CLAMP(_p("rt_spec_clip_k", -1.0f), -1.0f, 16.0f);
 		memcpy(&ubo.gx_ext[3], &clip_k, sizeof(float));
 	}
 	rd->buffer_update(frame_ubo, 0, sizeof(ReflFrameUBO), &ubo);
@@ -2643,7 +2650,9 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 			RD::Uniform u_mprev(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear, p_rb->get_texture(scope, (pass_frame & 1) ? SNAME("moments_a") : SNAME("moments_b")) }));
 			RD::Uniform u_mout(RD::UNIFORM_TYPE_IMAGE, 4, p_rb->get_texture(scope, (pass_frame & 1) ? SNAME("moments_b") : SNAME("moments_a")));
 			RD::Uniform u_hdt(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ nearest, p_rb->get_texture(scope, spec_rt ? SNAME("hitd32") : SNAME("hitd")) }));
-			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_cur, u_prev, u_out, u_mprev, u_mout, u_hdt), 1);
+			RD::Uniform u_sprev(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ linear, p_rb->get_texture(scope, (pass_frame & 1) ? SNAME("short_a") : SNAME("short_b")) }));
+			RD::Uniform u_sout(RD::UNIFORM_TYPE_IMAGE, 7, p_rb->get_texture(scope, (pass_frame & 1) ? SNAME("short_b") : SNAME("short_a")));
+			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_cur, u_prev, u_out, u_mprev, u_mout, u_hdt, u_sprev, u_sout), 1);
 		}
 		rd->compute_list_set_push_constant(cl, &pc, sizeof(ReflPushConstant));
 		rd->compute_list_dispatch_threads(cl, size.x, size.y, 1);
