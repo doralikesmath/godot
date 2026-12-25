@@ -658,7 +658,10 @@ bool em_sample(vec3 x, inout uint seed, out vec3 l, out float dist, out vec3 le,
 }
 
 // The light-sampling pdf (solid angle) of a BSDF ray that hit (inst, prim) at distance t; 0 when not in the table.
-float em_pdf(uint inst, uint prim, float t, vec3 dir) {
+float em_pdf(uint inst, uint prim, vec3 x_prev, vec3 hitp) { // x_prev: the previous vertex itself (not the offset ray origin)
+	vec3 dd = hitp - x_prev;
+	float t = length(dd);
+	vec3 dir = dd / max(t, 1e-8);
 	uint lb = hm_records.data[inst].light_base;
 	uint cnt = em_count();
 	if (lb == 0xFFFFFFFFu || cnt == 0u || lb + prim > cnt) {
@@ -669,6 +672,70 @@ float em_pdf(uint inst, uint prim, float t, vec3 dir) {
 	float nlen = length(nl);
 	float cl = nlen > 1e-12 ? abs(dot(nl / nlen, dir)) : 0.0;
 	return cl > 1e-4 ? e.sel.z * t * t / cl : 0.0;
+}
+
+// rt_ref_em_ris / rt_spec_em_ris: one candidate for resampled importance sampling (Talbot 2005; Bitterli et al. 2020):
+// as em_sample, without the texture read: the emission's luminance is the triangle's mean (sel.z x the table's total
+// weight, header p0.x), the texel is read for the kept candidate only.
+bool em_cand(vec3 x, inout uint seed, out vec3 l, out float pdf_sa, out float lmean, out uvec2 s_inst, out vec3 s_pos, out uint s_prim, out vec2 s_bary) {
+	l = vec3(0.0, 0.0, 1.0);
+	pdf_sa = 0.0;
+	lmean = 0.0;
+	s_inst = uvec2(0xFFFFFFFFu);
+	s_pos = x;
+	s_prim = 0u;
+	s_bary = vec2(0.0);
+	uint cnt = em_count();
+	uint i = min(uint(ref_rand(seed) * float(cnt)), cnt - 1u);
+	EmTri t = em_tris.data[1u + i];
+	if (ref_rand(seed) >= t.sel.x) {
+		i = min(floatBitsToUint(t.sel.y), cnt - 1u);
+		t = em_tris.data[1u + i];
+	}
+	float r1 = sqrt(ref_rand(seed));
+	float r2 = ref_rand(seed);
+	s_bary = vec2(r1 * (1.0 - r2), r1 * r2);
+	s_pos = t.p0.xyz + t.e1.xyz * s_bary.x + t.e2.xyz * s_bary.y;
+	vec3 d = s_pos - x;
+	float d2 = dot(d, d);
+	vec3 nl = cross(t.e1.xyz, t.e2.xyz);
+	float nlen = length(nl);
+	if (d2 < 1e-8 || nlen < 1e-12 || t.sel.z <= 0.0) {
+		return false;
+	}
+	l = d * inversesqrt(d2);
+	float cl = abs(dot(nl / nlen, l));
+	if (cl < 1e-4) {
+		return false;
+	}
+	pdf_sa = t.sel.z * d2 / cl;
+	lmean = t.sel.z * em_tris.data[0].p0.x;
+	s_inst = uvec2(floatBitsToUint(t.p0.w), 1u + i);
+	s_prim = floatBitsToUint(t.e1.w);
+	return true;
+}
+
+// The first surface's signal weight for a light direction l (rgb) and its BSDF pdf (a): cosine / pi for the diffuse
+// signal; the VNDF pdf for the specular one, x F G2 / G1 with rt_ref_exact. 0 below the shading or geometric plane.
+vec4 ref_v0_weight(bool p_spec, bool p_exact, vec3 n, vec3 ng, vec3 v, float alpha0, vec3 f0p, vec3 l) {
+	float nl = dot(l, n);
+	if (nl <= 0.0 || dot(l, ng) <= 0.0) {
+		return vec4(0.0);
+	}
+	if (!p_spec) {
+		return vec4(vec3(nl / M_PI), nl / M_PI);
+	}
+	float pb = ref_vndf_pdf(n, v, l, alpha0);
+	vec3 f = vec3(pb);
+	if (p_exact) {
+		vec3 hh = normalize(v + l);
+		float nv = max(dot(v, n), 1e-4);
+		float a2 = alpha0 * alpha0;
+		float lv = 0.5 * (sqrt(1.0 + a2 * (1.0 - nv * nv) / (nv * nv)) - 1.0);
+		float ll = 0.5 * (sqrt(1.0 + a2 * (1.0 - nl * nl) / (nl * nl)) - 1.0);
+		f *= ref_fresnel(f0p, dot(v, hh)) * ((1.0 + lv) / (1.0 + lv + ll));
+	}
+	return vec4(f, pb);
 }
 
 // A light sample is visible when the first surface the path's own rays would find along l (solid and emissive instances,
@@ -842,6 +909,18 @@ void ref_main() {
 	// rt_ref_em_debug (REF only, trace_div bits 8-9): 1 = light samples alone (BSDF hits on listed emitters count 0, light
 	// samples weight 1), 2 = BSDF hits alone at weight 1 (no light samples; must equal emitters off), 3 = 1 without shadow rays.
 	const uint em_dbg = rt ? 0u : (params.trace_div >> 8u) & 3u;
+	// Resampled light sampling (denoise_scale, unused by this pass, = M + 64 x vertices): M > 0: M candidates by emitted
+	// power, resampled by their unshadowed contribution, one visibility ray. At the first surface the BSDF ray's hit is
+	// one more candidate (MIS-weighted resampling, balance heuristic over the M + 1 candidates); at a vertex whose BSDF
+	// ray is not traced (rt_spec_rt's hit, the reference's last vertex) the M light candidates alone. Reference path
+	// vertices with a further ray keep the K = 4 MIS samples. vertices (rt_spec_rt): 1 = first surface, 2 = hit, 0/3 = both.
+	const uint ris_enc = uint(max(params.denoise_scale, 0.0) + 0.5);
+	const uint ris_m = emit_on ? min(ris_enc & 63u, 32u) : 0u;
+	const uint ris_where = (ris_enc >> 6u) & 3u;
+	const bool ris_v0 = ris_m > 0u && (ris_where == 0u || ris_where == 3u || ris_where == 1u);
+	const bool ris_v1 = ris_m > 0u && (ris_where == 0u || ris_where == 3u || ris_where == 2u);
+	const bool em_v0 = emit_on && (!rt || ris_m == 0u || ris_v0);
+	const bool em_v1 = emit_on && (!rt || ris_m == 0u || ris_v1);
 	for (uint s = 0u; s < spp; s++) {
 		uint seed = ref_hash(uint(p.x) * 1973u + uint(p.y) * 9277u + (params.frame_index * 4u + s) * 26699u + (spec ? 0x51ed27u : 0u));
 		vec3 dir;
@@ -904,7 +983,43 @@ void ref_main() {
 		// VNDF pdf for the specular one, x F G2 / G1 with rt_ref_exact), before the BSDF sample's own early exits.
 		vec3 nee0 = vec3(0.0);
 		float pdf_prev = 0.0; // the BSDF pdf of the ray just traced (MIS); 0 = its emitter hits count fully
-		if (emit_on && !view_probe && !furnace && em_dbg != 2u) {
+		// The first surface's reservoir (resampled form): the kept candidate and the running sum of resampling weights.
+		const bool r0_on = ris_v0 && !view_probe && !furnace && em_dbg != 2u;
+		const float alpha_v0 = max(nr.w * nr.w, 0.001);
+		float r0_wsum = 0.0, r0_phat = 0.0;
+		vec3 r0_pos = vec3(0.0), r0_f = vec3(0.0), r0_le = vec3(0.0);
+		uvec2 r0_si = uvec2(0xFFFFFFFFu);
+		uint r0_prim = 0u;
+		vec2 r0_bary = vec2(0.0);
+		bool r0_bsdf = false; // the kept candidate is the BSDF ray's hit (visible, emission known)
+		if (r0_on) {
+			for (uint k = 0u; k < ris_m; k++) {
+				vec3 l, sp;
+				float pl, lm;
+				uvec2 si;
+				uint pr;
+				vec2 bc;
+				if (!em_cand(world_pos, seed, l, pl, lm, si, sp, pr, bc)) {
+					continue;
+				}
+				vec4 fw = ref_v0_weight(spec, exact, n, ng, v, alpha_v0, f0p, l);
+				float ph = dot(fw.rgb, vec3(0.2126, 0.7152, 0.0722)) * lm;
+				float w = ph / (float(ris_m) * pl + fw.a);
+				if (w <= 0.0) {
+					continue;
+				}
+				r0_wsum += w;
+				if (ref_rand(seed) * r0_wsum < w) {
+					r0_pos = sp;
+					r0_si = si;
+					r0_prim = pr;
+					r0_bary = bc;
+					r0_f = fw.rgb;
+					r0_phat = ph;
+				}
+			}
+			pdf_prev = spec ? ref_vndf_pdf(n, v, dir, alpha_v0) : max(dot(n, dir), 0.0) / M_PI;
+		} else if (em_v0 && !view_probe && !furnace && em_dbg != 2u) {
 			const float alpha0 = max(nr.w * nr.w, 0.001);
 			vec3 o0 = world_pos + ng * (frame.misc.y * (1.0 + 0.02 * lin_depth));
 			for (uint k = 0u; k < EM_K; k++) {
@@ -940,7 +1055,12 @@ void ref_main() {
 			nee0 *= gain / float(EM_K);
 			pdf_prev = spec ? ref_vndf_pdf(n, v, dir, alpha0) : max(dot(n, dir), 0.0) / M_PI;
 		}
+		vec3 o_v0 = world_pos + ng * (frame.misc.y * (1.0 + 0.02 * lin_depth));
 		if (furnace || all(equal(w0, vec3(0.0)))) {
+			// No BSDF candidate (its sample carries nothing): the reservoir as it is.
+			if (r0_on && r0_wsum > 0.0 && r0_phat > 0.0 && em_visible(o_v0, r0_pos, r0_si)) {
+				nee0 += r0_f * ref_emission(r0_si.x, r0_prim, r0_bary) * (r0_wsum / r0_phat * gain);
+			}
 			sum += furnace ? w0 : nee0;
 			continue;
 		}
@@ -956,6 +1076,7 @@ void ref_main() {
 		const bool no_caustics = (params.rough_skip & 0x20000000u) != 0u;
 		bool from_diffuse = !spec; // this ray left a diffuse bounce
 		vec3 L = nee0;
+		vec3 x_prev = world_pos; // the previous vertex itself (light pdfs of BSDF hits are measured from it)
 		float width = lin_depth * 0.002; // the camera pixel's footprint at the first surface
 		for (uint b = 0u; b < max_b; b++) {
 			rayQueryEXT rq;
@@ -1008,8 +1129,29 @@ void ref_main() {
 			}
 			// The hit's own emission (rt_ref_emitters: MIS-weighted against the light samples taken at the previous vertex).
 			float wem = 1.0;
-			if (emit_on && pdf_prev > 0.0) {
-				float pl = em_pdf(inst, prim, t, dir);
+			if (b == 0u && r0_on) {
+				// The first surface's resampled form: a hit on a listed emitter is the BSDF candidate; its emission is
+				// counted through the reservoir (weight 0 here).
+				float pl = em_pdf(inst, prim, x_prev, hit);
+				if (pl > 0.0) {
+					wem = 0.0;
+					vec4 fw = ref_v0_weight(spec, exact, n, ng, v, alpha_v0, f0p, dir);
+					uint lb = hm_records.data[inst].light_base;
+					float lm = em_tris.data[lb + prim].sel.z * em_tris.data[0].p0.x;
+					float ph = dot(fw.rgb, vec3(0.2126, 0.7152, 0.0722)) * lm;
+					float w = ph / (float(ris_m) * pl + pdf_prev);
+					if (w > 0.0) {
+						r0_wsum += w;
+						if (ref_rand(seed) * r0_wsum < w) {
+							r0_bsdf = true;
+							r0_f = fw.rgb;
+							r0_phat = ph;
+							r0_le = m.emission;
+						}
+					}
+				}
+			} else if (emit_on && pdf_prev > 0.0) {
+				float pl = em_pdf(inst, prim, x_prev, hit);
 				wem = pl > 0.0 ? (em_dbg == 1u || em_dbg == 3u ? 0.0 : (em_dbg == 2u ? 1.0 : em_mis(pdf_prev, float(EM_K) * pl))) : 1.0;
 			}
 			L += T * m.emission * (gain * hit_emit * wem);
@@ -1025,8 +1167,47 @@ void ref_main() {
 			if (lobe_off) {
 				ps = 0.0;
 			}
-			if (emit_on && em_dbg != 2u) {
-				const bool cont = !far_ddgi && b + 1u < max_b && !(lobe_off && ld <= 1e-4);
+			const bool cont = !far_ddgi && b + 1u < max_b && !(lobe_off && ld <= 1e-4);
+			if (em_v1 && em_dbg != 2u && ris_m > 0u && !cont) {
+				// A vertex whose BSDF ray is not traced: M light candidates, one kept, one visibility ray.
+				float wsum = 0.0, phk = 0.0;
+				vec3 fk = vec3(0.0), pk = vec3(0.0);
+				uvec2 sik = uvec2(0xFFFFFFFFu);
+				uint prk = 0u;
+				vec2 bck = vec2(0.0);
+				for (uint k = 0u; k < ris_m; k++) {
+					vec3 l, sp;
+					float pl, lm;
+					uvec2 si;
+					uint pr;
+					vec2 bc;
+					if (!em_cand(hit, seed, l, pl, lm, si, sp, pr, bc)) {
+						continue;
+					}
+					float ndl = dot(ns, l);
+					if (ndl <= 0.0 || dot(gn, l) <= 0.0) {
+						continue;
+					}
+					vec3 f = cd * (ndl / M_PI) + (lobe_off ? vec3(0.0) : ref_ggx(ns, vv, l, alpha, f0) * ndl);
+					float ph = dot(f, vec3(0.2126, 0.7152, 0.0722)) * lm;
+					float w = ph / (float(ris_m) * pl);
+					if (w <= 0.0) {
+						continue;
+					}
+					wsum += w;
+					if (ref_rand(seed) * wsum < w) {
+						fk = f;
+						phk = ph;
+						pk = sp;
+						sik = si;
+						prk = pr;
+						bck = bc;
+					}
+				}
+				if (wsum > 0.0 && phk > 0.0 && em_visible(hit + gn * 0.01, pk, sik)) {
+					L += T * fk * ref_emission(sik.x, prk, bck) * (wsum / phk * gain);
+				}
+			} else if (em_v1 && em_dbg != 2u) {
 				vec3 ne = vec3(0.0);
 				vec3 lo0 = hit + gn * 0.01;
 				for (uint k = 0u; k < EM_K; k++) {
@@ -1117,7 +1298,16 @@ void ref_main() {
 				pdf_prev = ps * ref_vndf_pdf(ns, vv, nd, alpha) + (1.0 - ps) * ndn / M_PI;
 			}
 			origin = lo;
+			x_prev = hit;
 			dir = nd;
+		}
+		// The first surface's reservoir: the kept candidate's contribution (a light candidate takes its visibility ray).
+		if (r0_on && r0_wsum > 0.0 && r0_phat > 0.0) {
+			if (r0_bsdf) {
+				L += r0_f * r0_le * (r0_wsum / r0_phat * gain);
+			} else if (em_visible(o_v0, r0_pos, r0_si)) {
+				L += r0_f * ref_emission(r0_si.x, r0_prim, r0_bary) * (r0_wsum / r0_phat * gain);
+			}
 		}
 		sum += L;
 	}

@@ -930,6 +930,7 @@ void RealismGI::_upload_emitters() {
 	buf.resize(1 + (total > 0.0 ? n : 0));
 	buf[0] = EmTri();
 	buf[0].inst = stats.em_tris;
+	buf[0].p0[0] = float(total); // the total weight: a triangle's mean emission luminance = pdf_a x total
 	if (total > 0.0) {
 		LocalVector<double> pr;
 		pr.resize(n);
@@ -2233,6 +2234,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		pc.frame_index = st.count;
 		pc.trace_div = 1u | (uint32_t(CLAMP(int(_p("rt_ref_em_debug", 0.0f)), 0, 3)) << 8) | // bits 8-9: rt_ref_em_debug (REF reads no other bit)
 				(uint32_t(CLAMP(int(Math::round(_p("rt_ref_em_tol", 0.0f) * 10.0f)), 0, 65535)) << 16); // bits 16-31: rt_ref_em_tol (0.1 mm)
+		pc.denoise_scale = float(CLAMP(int(_p("rt_ref_em_ris", 0.0f)), 0, 32)); // rt_ref_em_ris M (0: K = 4 MIS samples at the first surface)
 		pc.max_roughness = MAX(_p("rt_ref_ray_length", 500.0f), 1.0f);
 		const uint32_t spp = uint32_t(CLAMP(int(_p("rt_ref_spp", 1.0f)), 1, 4));
 		const uint32_t bounces = uint32_t(CLAMP(int(_p("rt_ref_bounces", 4.0f)), 1, 16));
@@ -2543,6 +2545,8 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		spc.rough_skip |= _p("rt_ref_layered", 1.0f) > 0.5f ? 0u : 0x4000000u;
 		spc.rough_skip |= _p("rt_ref_emission_texel", 1.0f) > 0.5f ? 0u : 0x8000000u;
 		spc.rough_skip |= _p("rt_ref_emitters", 0.0f) > 0.5f ? 0x80000000u : 0u;
+		// rt_spec_em_ris M (0: K = 4 MIS samples) + 64 x rt_spec_em_vertices (1 first surface, 2 hit, 3 both).
+		spc.denoise_scale = float(CLAMP(int(_p("rt_spec_em_ris", 0.0f)), 0, 32) + 64 * CLAMP(int(_p("rt_spec_em_vertices", 3.0f)), 0, 3));
 		const float g = p_in.exposure;
 		memcpy(&spc.last_step, &g, sizeof(float));
 		ref_dispatch(noisy, p_rb->get_texture(scope, SNAME("hitd32")), spc, tsize);
