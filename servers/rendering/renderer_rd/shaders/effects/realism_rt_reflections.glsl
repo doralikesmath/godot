@@ -1083,6 +1083,7 @@ bool sky_visible(vec3 o, vec3 d, float tmax) {
 	return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT;
 }
 
+bool fg_jrej = true; // fg_pass: the Jacobian's ratio rejection (rt_diff_jrej)
 struct FgRes {
 	vec3 xs;
 	float W;
@@ -1148,7 +1149,15 @@ float fg_jacobian(FgRes y, vec3 xq, vec3 xc) {
 		return 0.0;
 	}
 	float j = (cc / cq) * (lq / lc);
-	return (j > 10.0 || j < 0.1) ? 0.0 : j;
+	return (fg_jrej && (j > 10.0 || j < 0.1)) ? 0.0 : j;
+}
+// The target at receiver xi (normal ni) for the sample y, as a domain test for Z: > 0 when that receiver could have kept y
+// (cosine > 0, the Jacobian from y's receiver yx to xi accepted; visibility apart).
+bool fg_could(FgRes y, vec3 yx, vec3 xi, vec3 ni) {
+	if (y.kind == 0u || dot(ni, fg_dir(y, xi)) <= 0.0) {
+		return false;
+	}
+	return fg_jacobian(y, yx, xi) > 0.0;
 }
 bool fg_visible(FgRes y, vec3 xr, vec3 nr, float lin) {
 	vec3 o = xr + nr * (0.01 + 0.002 * lin);
@@ -1185,8 +1194,16 @@ void fg_pass(uint pass) {
 	const float cap = float(max(enc & 255u, 1u));
 	const uint kn = (enc >> 8u) & 7u;
 	const float radius = float(max((enc >> 11u) & 63u, 1u));
+	// rt_diff_unbiased (bits 17-18; test, default 0): 1 = the unbiased combination (Bitterli et al. 2020, Alg. 6; ReSTIR
+	// GI, Ouyang et al. 2021, sec. 4): W = wsum / (Z p_c(y)) with Z the M of only those candidates whose domain could have
+	// produced the kept sample y (target > 0 there: cosine, the reconnection Jacobian's test and, spatial, a visibility ray
+	// from that receiver to y); 2 = as 1 without the visibility rays for Z (cheaper, biased where occluded). 0 = 1 / M.
+	const uint ub = (enc >> 17u) & 3u;
+	// rt_diff_jrej 0 (bit 19; test): no Jacobian ratio rejection (only the grazing guard).
+	const bool jrej = ((enc >> 19u) & 1u) == 0u;
 	const float ndot = uintBitsToFloat(params.pad0); // last_step on the C++ side
 	uint seed = ref_hash(uint(tp.x) * 1973u + uint(tp.y) * 9277u + params.frame_index * 26699u + pass * 0x9e3779b9u);
+	fg_jrej = jrej;
 	FgRes c = fg_load_in(tp);
 	if (pass == 3u) {
 		vec3 li = vec3(0.0);
@@ -1222,6 +1239,8 @@ void fg_pass(uint pass) {
 	FgRes y = c;
 	float py = pc_c;
 	float M = c.M;
+	vec3 yx = c.xr; // the kept sample's own receiver (its W is in that receiver's measure)
+	float Z = c.M; // ub: the canonical domain (this receiver) can always keep its own sample or one it accepted
 	if (pass == 1u) {
 		vec4 cl = frame.prev_world_to_clip * vec4(c.xr, 1.0);
 		if (cl.w > 0.0) {
@@ -1236,14 +1255,24 @@ void fg_pass(uint pass) {
 					float w = p2 * r.W * mp * j;
 					wsum += w;
 					M += mp;
+					bool took = false;
 					if (w > 0.0 && ref_rand(seed) * wsum < w) {
 						y = r;
 						py = p2;
+						yx = r.xr;
+						took = true;
+					}
+					if (ub != 0u && (took || fg_could(y, yx, r.xr, r.nr))) {
+						Z += mp; // the previous receiver's domain holds y (its own sample, or the current one seen from there)
 					}
 				}
 			}
 		}
 	} else {
+		vec3 qx[7], qn[7];
+		float ql[7], qm[7];
+		int qs = -1; // the candidate y came from (-1: this receiver's own)
+		uint nq = 0u;
 		for (uint k = 0u; k < kn; k++) {
 			float a = 2.0 * M_PI * ref_rand(seed), rr = radius * sqrt(ref_rand(seed));
 			ivec2 q = clamp(tp + ivec2(round(vec2(cos(a), sin(a)) * rr)), ivec2(0), params.trace_size - 1);
@@ -1255,6 +1284,10 @@ void fg_pass(uint pass) {
 				continue;
 			}
 			M += r.M;
+			qx[nq] = r.xr;
+			qn[nq] = r.nr;
+			ql[nq] = r.lin;
+			qm[nq] = r.M;
 			float j = fg_jacobian(r, r.xr, c.xr);
 			float p2 = j > 0.0 ? fg_phat(r, c.xr, c.nr, false) : 0.0;
 			if (p2 > 0.0 && !fg_visible(r, c.xr, c.nr, c.lin)) {
@@ -1265,16 +1298,30 @@ void fg_pass(uint pass) {
 			if (w > 0.0 && ref_rand(seed) * wsum < w) {
 				y = r;
 				py = p2;
+				yx = r.xr;
+				qs = int(nq);
+			}
+			nq++;
+		}
+		if (ub != 0u) {
+			// Z: the candidates' M whose receiver could have kept y. The one y came from holds it by construction.
+			for (uint i = 0u; i < nq; i++) {
+				if (int(i) == qs) {
+					Z += qm[i];
+				} else if (fg_could(y, yx, qx[i], qn[i]) && (ub == 2u || fg_visible(y, qx[i], qn[i], ql[i]))) {
+					Z += qm[i];
+				}
 			}
 		}
 	}
+	const float md = ub != 0u ? Z : M; // the combination's normaliser (M stays the candidates' total for later reuse)
 	// The kept sample, seen from this receiver.
 	FgRes o = y;
 	o.xr = c.xr;
 	o.lin = c.lin;
 	o.nr = c.nr;
 	o.M = M;
-	o.W = py > 0.0 ? wsum / (M * py) : 0.0;
+	o.W = py > 0.0 && md > 0.0 ? wsum / (md * py) : 0.0;
 	fg_store(tp, o);
 }
 
@@ -1491,6 +1538,9 @@ void ref_main() {
 	const float s_sun = (src_off & 8u) != 0u ? 0.0 : 1.0;
 	const float s_loc = (src_off & 16u) != 0u ? 0.0 : 1.0;
 	const float s_far = (src_off & 32u) != 0u ? 0.0 : 1.0;
+	// rt_diff_em_cap (diffuse rt only, test; temporal_alpha bits 16-31 = cap x 64, 0 = off): each emitter light sample at
+	// the gather's hit limited to this luminance (exposed units); the energy it removes shows as the fg_acc mean's drop.
+	const float em_cap = rt ? float(floatBitsToUint(params.temporal_alpha) >> 16u) / 64.0 : 0.0;
 	for (uint s = 0u; s < spp; s++) {
 		uint seed = ref_hash(uint(p.x) * 1973u + uint(p.y) * 9277u + (params.frame_index * 4u + s) * 26699u + (spec ? 0x51ed27u : 0u));
 		if ((ddgi.wc_a.x & WC_FLAG_LG) != 0u) {
@@ -1915,7 +1965,12 @@ void ref_main() {
 					}
 					vec3 f = cd * (ndl / M_PI) + (lobe_off ? vec3(0.0) : ref_ggx(ns, vv, l, alpha, f0) * ndl);
 					float pb = ps * ref_vndf_pdf(ns, vv, l, alpha) + (1.0 - ps) * ndl / M_PI;
-					ne += f * le * ((cont && em_dbg == 0u ? em_mis(float(EM_K) * pl, pb) : 1.0) / pl);
+					vec3 t = f * le * ((cont && em_dbg == 0u ? em_mis(float(EM_K) * pl, pb) : 1.0) / pl);
+					if (em_cap > 0.0) {
+						float ty = dot(t, vec3(0.2126, 0.7152, 0.0722)) * (gain / float(EM_K));
+						t *= ty > em_cap ? em_cap / ty : 1.0;
+					}
+					ne += t;
 				}
 				L += T * ne * (gain / float(EM_K) * s_ems);
 			}

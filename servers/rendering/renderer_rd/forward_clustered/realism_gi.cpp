@@ -2888,6 +2888,9 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		pc.max_roughness = dist > 0.0f ? dist : MAX(_p("rt_gather_cells", 1.0f), 0.1f) * min_spacing;
 		pc.temporal_alpha = CLAMP(_p("rt_gather_temporal_alpha", 0.1f), 0.01f, 1.0f);
 		pc.denoise_scale = CLAMP(_p("rt_gather_denoise", 1.0f), 0.0f, 8.0f);
+		if (diff_rt && _p("rt_diff_clamp", 1.0f) < 0.5f) {
+			pc.rough_skip |= 0x800000u; // rt_diff_clamp 0 (test): the gather's history unclamped (GX_NOCLAMP), as gx_clamp_p 0
+		}
 		if (gx == 0 && wc_screen_active() && _p("wc_screen", 0.0f) > 0.5f) {
 			// The cache's screen pass is smooth (cells blended bilinearly, no ray noise): a faster history.
 			pc.temporal_alpha = CLAMP(_p("wc_screen_temporal_alpha", 0.25f), 0.01f, 1.0f);
@@ -3053,7 +3056,8 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		dpc.denoise_scale = float(CLAMP(int(_p("rt_ref_em_ris", 0.0f)), 0, 32) + 256 * CLAMP(int(_p("rt_ref_sky_ris", 0.0f)), 0, 32));
 		// rt_diff_src_off (0, debug): sources left out of the traced diffuse signal, as rt_spec_src_off (1 sky, 2 hit
 		// emission, 4 emitter samples, 8 sun at the hit, 16 local lights at the hit, 32 the cache / volume at the hit).
-		const uint32_t src_off = uint32_t(CLAMP(int(_p("rt_diff_src_off", 0.0f)), 0, 63));
+		// rt_diff_em_cap (0 = off; test): the emitter light samples at the hit limited to this luminance (bits 16-31, x 64).
+		const uint32_t src_off = uint32_t(CLAMP(int(_p("rt_diff_src_off", 0.0f)), 0, 63)) | (uint32_t(CLAMP(int(_p("rt_diff_em_cap", 0.0f) * 64.0f + 0.5f), 0, 65535)) << 16);
 		memcpy(&dpc.temporal_alpha, &src_off, sizeof(uint32_t));
 		const float g = p_in.exposure;
 		memcpy(&dpc.last_step, &g, sizeof(float));
@@ -3109,7 +3113,12 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		LocalVector<FgPass> passes;
 		ReflPushConstant ppc = dpc;
 		ppc.step_size = int32_t(uint32_t(dpc.step_size) & ~0xFFu); // spp 0: a pass
-		ppc.denoise_scale = float(CLAMP(int(_p("rt_diff_tcap", 20.0f)), 1, 255) + 256 * f_k + 2048 * CLAMP(int(_p("rt_diff_radius", 16.0f)), 1, 63));
+		// rt_diff_unbiased (0; test): 1 = the unbiased combination (1 / Z: only candidates whose receiver could have kept the
+		// sample count, visibility rays included: k more rays per pixel in the spatial pass), 2 = 1 / Z without those rays.
+		// rt_diff_jrej 0 (test): no Jacobian ratio rejection.
+		const int f_ub = CLAMP(int(_p("rt_diff_unbiased", 0.0f)), 0, 2);
+		const int f_nojr = _p("rt_diff_jrej", 1.0f) < 0.5f ? 1 : 0;
+		ppc.denoise_scale = float(CLAMP(int(_p("rt_diff_tcap", 20.0f)), 1, 255) + 256 * f_k + 2048 * CLAMP(int(_p("rt_diff_radius", 16.0f)), 1, 63) + 131072 * f_ub + 524288 * f_nojr);
 		const float ndot = _p("rt_diff_ndot", 0.8f);
 		memcpy(&ppc.last_step, &ndot, sizeof(float));
 		int fin = 0; // the set the resolve reads
