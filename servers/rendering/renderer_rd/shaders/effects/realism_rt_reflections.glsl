@@ -332,6 +332,30 @@ hm_tris;
 #define MAX_HIT_TEXTURES 256
 #define HM_TRI_UINTS 10u
 layout(set = 1, binding = 22) uniform texture2D hm_textures[MAX_HIT_TEXTURES];
+// rt_diff_rt's reservoirs (traced final gather, step 2: reuse in the ReSTIR GI style). Per trace texel: a = (the sample
+// point x_s, or a miss's direction; W), b = (its outgoing radiance Lo toward the receiver, output units; M), c = (the
+// sample's geometric normal; kind: 0 none, 1 hit, 2 miss), d = (the receiver x_r; its linear depth, <= 0 = none), e = (the
+// receiver's mapped normal). Set 3: this pass's input 0-4, output 5-9, the previous frame's reservoirs 10-14, the pixel's
+// own emitter light 15 (the em_px texture: v2's history path) and the gate's moments 16. Other dispatches bind dummies.
+layout(rgba32f, set = 3, binding = 0) uniform restrict image2D fg_in_a;
+layout(rgba16f, set = 3, binding = 1) uniform restrict image2D fg_in_b;
+layout(rgba16f, set = 3, binding = 2) uniform restrict image2D fg_in_c;
+layout(rgba32f, set = 3, binding = 3) uniform restrict image2D fg_in_d;
+layout(rgba16f, set = 3, binding = 4) uniform restrict image2D fg_in_e;
+layout(rgba32f, set = 3, binding = 5) uniform restrict image2D fg_out_a;
+layout(rgba16f, set = 3, binding = 6) uniform restrict image2D fg_out_b;
+layout(rgba16f, set = 3, binding = 7) uniform restrict image2D fg_out_c;
+layout(rgba32f, set = 3, binding = 8) uniform restrict image2D fg_out_d;
+layout(rgba16f, set = 3, binding = 9) uniform restrict image2D fg_out_e;
+layout(rgba32f, set = 3, binding = 10) uniform restrict image2D fg_prev_a;
+layout(rgba16f, set = 3, binding = 11) uniform restrict image2D fg_prev_b;
+layout(rgba16f, set = 3, binding = 12) uniform restrict image2D fg_prev_c;
+layout(rgba32f, set = 3, binding = 13) uniform restrict image2D fg_prev_d;
+layout(rgba16f, set = 3, binding = 14) uniform restrict image2D fg_prev_e;
+layout(rgba16f, set = 3, binding = 15) uniform restrict image2D fg_em;
+layout(rgba32f, set = 3, binding = 16) uniform restrict image2D fg_mom;
+#define FG_RES 0x10000000u // rough_skip (rt diffuse): the reservoir pipeline (the trace writes reservoirs, passes follow)
+#define FG_LD_NOISY 0x20000000u // rough_skip (resolve): the pixel's emitter light goes into the gather slot too
 #endif // REF_PT (reopened below)
 #if defined(REF_PT) || defined(WC_SCREEN)
 // rt_ref_emitters (REF_PT) / em_pixel (WC_SCREEN): the emitter table (realism_em_inc.glsl). Included at one place for
@@ -390,6 +414,56 @@ layout(set = 1, binding = 20) uniform texture2D sp_atlas_in; // SP_INTEGRATE: th
 layout(set = 1, binding = 0) uniform sampler2D current_noisy;
 layout(set = 1, binding = 1) uniform sampler2D history_prev;
 layout(rgba16f, set = 1, binding = 2) uniform restrict writeonly image2D history_out;
+// rt_gather_nojit (frame.ambient.w bit 32; the gather's passes only): the previous matrix carries this frame's jitter, so a
+// still surface reprojects onto its own texel. hist_sharp reads history h at q (full resolution): the own texel when q lands
+// on it (no resampling at all); otherwise a 4x4 Catmull-Rom over the texels whose stored linear depth (dt's alpha) lies
+// within tol of prev_lin, all four channels clamped to the inner 2x2's range (no ringing). False when an inner texel fails
+// the depth test (an edge): the caller keeps its bilinear path.
+#define GATHER_NOJIT ((uint(frame.ambient.w) & 32u) != 0u)
+#define GATHER_NOJIT_LEN ((uint(frame.ambient.w) & 128u) != 0u) // rt_gather_nojit 2: em_px's own-texel share by history length
+bool hist_sharp(sampler2D h, sampler2D dt, vec2 q, float prev_lin, float tol, out vec4 r, out bool own, out ivec2 nc) {
+	const vec2 t = q * vec2(params.size) - 0.5;
+	nc = clamp(ivec2(round(t)), ivec2(0), params.size - 1);
+	own = length(t - vec2(nc)) < 0.01;
+	r = vec4(0.0);
+	if (own) {
+		const float d = texelFetch(dt, nc, 0).a;
+		r = texelFetch(h, nc, 0);
+		return d > 0.0 && abs(d - prev_lin) < tol;
+	}
+	const ivec2 b = ivec2(floor(t)) - 1;
+	const vec2 f = t - floor(t);
+	const vec2 wx[4] = vec2[](f * (-0.5 + f * (1.0 - 0.5 * f)), 1.0 + f * f * (-2.5 + 1.5 * f), f * (0.5 + f * (2.0 - 1.5 * f)), f * f * (-0.5 + 0.5 * f));
+	vec4 acc = vec4(0.0), lo = vec4(1e30), hi = vec4(-1e30);
+	float ws = 0.0;
+	for (int j = 0; j < 4; j++) {
+		for (int i = 0; i < 4; i++) {
+			const ivec2 c = clamp(b + ivec2(i, j), ivec2(0), params.size - 1);
+			const float d = texelFetch(dt, c, 0).a;
+			const bool ok = d > 0.0 && abs(d - prev_lin) < tol;
+			const bool inner = i >= 1 && i <= 2 && j >= 1 && j <= 2;
+			if (!ok) {
+				if (inner) {
+					return false;
+				}
+				continue;
+			}
+			const vec4 v = texelFetch(h, c, 0);
+			const float w = wx[i].x * wx[j].y;
+			acc += v * w;
+			ws += w;
+			if (inner) {
+				lo = min(lo, v);
+				hi = max(hi, v);
+			}
+		}
+	}
+	if (ws <= 1e-4) {
+		return false;
+	}
+	r = clamp(acc / ws, lo, hi);
+	return true;
+}
 #ifdef EM_PX
 // em_px_filter (em_pixel v2 step 3): the pixel term's own history. current_noisy = the screen pass's em_px (trace
 // resolution, a = linear depth, 0 = not written); history rgb = mean, a = short running mean of luminance (change test);
@@ -1009,8 +1083,208 @@ bool sky_visible(vec3 o, vec3 d, float tmax) {
 	return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT;
 }
 
+struct FgRes {
+	vec3 xs;
+	float W;
+	vec3 lo;
+	float M;
+	vec3 ns;
+	uint kind;
+	vec3 xr;
+	float lin;
+	vec3 nr;
+};
+FgRes fg_unpack(vec4 a, vec4 b, vec4 c, vec4 d, vec4 e) {
+	FgRes r;
+	r.xs = a.xyz;
+	r.W = a.w;
+	r.lo = b.rgb;
+	r.M = b.a;
+	r.ns = c.xyz;
+	r.kind = uint(c.w + 0.5);
+	r.xr = d.xyz;
+	r.lin = d.w;
+	r.nr = e.xyz;
+	return r;
+}
+FgRes fg_load_in(ivec2 q) {
+	return fg_unpack(imageLoad(fg_in_a, q), imageLoad(fg_in_b, q), imageLoad(fg_in_c, q), imageLoad(fg_in_d, q), imageLoad(fg_in_e, q));
+}
+FgRes fg_load_prev(ivec2 q) {
+	return fg_unpack(imageLoad(fg_prev_a, q), imageLoad(fg_prev_b, q), imageLoad(fg_prev_c, q), imageLoad(fg_prev_d, q), imageLoad(fg_prev_e, q));
+}
+void fg_store(ivec2 q, FgRes r) {
+	imageStore(fg_out_a, q, vec4(r.xs, r.W));
+	imageStore(fg_out_b, q, vec4(r.lo, r.M));
+	imageStore(fg_out_c, q, vec4(r.ns, float(r.kind)));
+	imageStore(fg_out_d, q, vec4(r.xr, r.lin));
+	imageStore(fg_out_e, q, vec4(r.nr, 0.0));
+}
+vec3 fg_dir(FgRes y, vec3 xr) {
+	return y.kind == 1u ? normalize(y.xs - xr) : y.xs;
+}
+// The target function at a receiver: luminance of Lo x cos / pi (the gather slot's integrand, albedo out). own: the
+// receiver's own sample keeps a floor on the cosine (so with no reuse the resolve returns the raw estimate exactly).
+float fg_phat(FgRes y, vec3 xr, vec3 nr, bool own) {
+	if (y.kind == 0u) {
+		return 0.0;
+	}
+	float c = dot(nr, fg_dir(y, xr));
+	if (!own && c <= 0.0) {
+		return 0.0;
+	}
+	return dot(max(y.lo, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722)) * max(c, 1e-4) / M_PI;
+}
+// W from receiver xq's solid-angle measure to xc's: x (cos at x_s toward xc / cos toward xq) x (|xq - x_s|^2 / |xc - x_s|^2);
+// 1 for a miss (a direction). 0 = reject (grazing, or a ratio beyond 10).
+float fg_jacobian(FgRes y, vec3 xq, vec3 xc) {
+	if (y.kind != 1u) {
+		return 1.0;
+	}
+	vec3 dq = xq - y.xs, dc = xc - y.xs;
+	float lq = max(dot(dq, dq), 1e-8), lc = max(dot(dc, dc), 1e-8);
+	float cq = abs(dot(y.ns, dq)) * inversesqrt(lq), cc = abs(dot(y.ns, dc)) * inversesqrt(lc);
+	if (cq < 1e-3) {
+		return 0.0;
+	}
+	float j = (cc / cq) * (lq / lc);
+	return (j > 10.0 || j < 0.1) ? 0.0 : j;
+}
+bool fg_visible(FgRes y, vec3 xr, vec3 nr, float lin) {
+	vec3 o = xr + nr * (0.01 + 0.002 * lin);
+	vec3 d;
+	float tm;
+	if (y.kind == 1u) {
+		vec3 dv = y.xs - o;
+		float l = length(dv);
+		d = dv / max(l, 1e-6);
+		tm = max(l * 0.98 - 0.01, 0.0);
+		if (tm <= 0.0005) {
+			return true;
+		}
+	} else {
+		d = y.xs;
+		tm = params.max_roughness;
+	}
+	rayQueryEXT q;
+	rayQueryInitializeEXT(q, tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0x01, o, 0.0005, d, tm);
+	TRACE_QUERY(q);
+	return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+}
+// rt_diff_rt's reuse passes (spp 0, rt bit, FG_RES, pass in temporal_alpha's bits 8-9): 1 temporal (this frame's sample with
+// the previous frame's reservoir at the reprojected texel; M capped), 2 spatial (k neighbours in a disk, depth / normal
+// tests, the Jacobian, a visibility ray each), 3 resolve (the estimate into the gather slot; the gate's running means).
+// Biased combination (1 / M, no MIS weights); its bias is measured against arm A2 by the gate. denoise_scale = cap +
+// 256 x k + 2048 x radius (trace texels); last_step's bits = the normal test (cos).
+void fg_pass(uint pass) {
+	const ivec2 tp = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(tp, params.trace_size))) {
+		return;
+	}
+	const uint enc = uint(max(params.denoise_scale, 0.0) + 0.5);
+	const float cap = float(max(enc & 255u, 1u));
+	const uint kn = (enc >> 8u) & 7u;
+	const float radius = float(max((enc >> 11u) & 63u, 1u));
+	const float ndot = uintBitsToFloat(params.pad0); // last_step on the C++ side
+	uint seed = ref_hash(uint(tp.x) * 1973u + uint(tp.y) * 9277u + params.frame_index * 26699u + pass * 0x9e3779b9u);
+	FgRes c = fg_load_in(tp);
+	if (pass == 3u) {
+		vec3 li = vec3(0.0);
+		if (c.lin > 0.0 && c.kind != 0u && c.W > 0.0) {
+			float cs = max(dot(c.nr, fg_dir(c, c.xr)), 1e-4);
+			li = max(c.lo, vec3(0.0)) * (cs / M_PI) * c.W;
+		}
+		if (any(isnan(li)) || any(isinf(li))) {
+			li = vec3(0.0);
+		}
+		vec3 ld = imageLoad(fg_em, tp).rgb;
+		vec3 o = li + ((params.rough_skip & FG_LD_NOISY) != 0u ? ld : vec3(0.0));
+		imageStore(out_radiance, tp, c.lin > 0.0 ? vec4(o, c.lin) : vec4(0.0, 0.0, 0.0, -1.0));
+		if ((params.rough_skip & 0x1000000u) != 0u && c.lin > 0.0) {
+			// fg_acc (debug): running means of the whole term (reused + the pixel's emitter light, before any filter) and the
+			// moments of its luminance (x, x^2) and of the reused part's (x, x^2), for the per-frame noise.
+			vec3 tot = li + ld;
+			vec4 old = imageLoad(ref_accum, tp);
+			float n1 = old.a + 1.0;
+			imageStore(ref_accum, tp, vec4(old.rgb + (tot - old.rgb) / n1, n1));
+			float lt = dot(tot, vec3(0.2126, 0.7152, 0.0722)), lr = dot(li, vec3(0.2126, 0.7152, 0.0722));
+			vec4 om = imageLoad(fg_mom, tp);
+			imageStore(fg_mom, tp, om + (vec4(lt, lt * lt, lr, lr * lr) - om) / n1);
+		}
+		return;
+	}
+	if (c.lin <= 0.0) {
+		fg_store(tp, c);
+		return;
+	}
+	float pc_c = fg_phat(c, c.xr, c.nr, true);
+	float wsum = pc_c * c.W * c.M;
+	FgRes y = c;
+	float py = pc_c;
+	float M = c.M;
+	if (pass == 1u) {
+		vec4 cl = frame.prev_world_to_clip * vec4(c.xr, 1.0);
+		if (cl.w > 0.0) {
+			vec2 uv = (cl.xy / cl.w) * 0.5 + 0.5;
+			ivec2 q = ivec2(floor(uv * vec2(params.trace_size)));
+			if (all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, params.trace_size))) {
+				FgRes r = fg_load_prev(q);
+				if (r.lin > 0.0 && r.kind != 0u && distance(r.xr, c.xr) < 0.02 * c.lin + 0.01 && dot(r.nr, c.nr) > ndot) {
+					float mp = min(r.M, cap);
+					float j = fg_jacobian(r, r.xr, c.xr);
+					float p2 = fg_phat(r, c.xr, c.nr, false);
+					float w = p2 * r.W * mp * j;
+					wsum += w;
+					M += mp;
+					if (w > 0.0 && ref_rand(seed) * wsum < w) {
+						y = r;
+						py = p2;
+					}
+				}
+			}
+		}
+	} else {
+		for (uint k = 0u; k < kn; k++) {
+			float a = 2.0 * M_PI * ref_rand(seed), rr = radius * sqrt(ref_rand(seed));
+			ivec2 q = clamp(tp + ivec2(round(vec2(cos(a), sin(a)) * rr)), ivec2(0), params.trace_size - 1);
+			if (q == tp) {
+				continue;
+			}
+			FgRes r = fg_load_in(q);
+			if (r.lin <= 0.0 || r.kind == 0u || abs(r.lin - c.lin) > 0.05 * c.lin || dot(r.nr, c.nr) < ndot) {
+				continue;
+			}
+			M += r.M;
+			float j = fg_jacobian(r, r.xr, c.xr);
+			float p2 = j > 0.0 ? fg_phat(r, c.xr, c.nr, false) : 0.0;
+			if (p2 > 0.0 && !fg_visible(r, c.xr, c.nr, c.lin)) {
+				p2 = 0.0;
+			}
+			float w = p2 * r.W * r.M * j;
+			wsum += w;
+			if (w > 0.0 && ref_rand(seed) * wsum < w) {
+				y = r;
+				py = p2;
+			}
+		}
+	}
+	// The kept sample, seen from this receiver.
+	FgRes o = y;
+	o.xr = c.xr;
+	o.lin = c.lin;
+	o.nr = c.nr;
+	o.M = M;
+	o.W = py > 0.0 ? wsum / (M * py) : 0.0;
+	fg_store(tp, o);
+}
+
 void ref_main() {
 	if ((uint(params.step_size) & 0xFFu) == 0u) {
+		const uint fgp = (floatBitsToUint(params.temporal_alpha) >> 8u) & 3u;
+		if (((uint(params.step_size) >> 27u) & 1u) != 0u && (params.rough_skip & FG_RES) != 0u && fgp != 0u) {
+			fg_pass(fgp); // rt_diff_rt's reuse passes
+			return;
+		}
 		if ((params.trace_div & (1u << 11u)) != 0u) {
 			lg_refresh(); // spp 0 + trace_div bit 11: the light grid's queued cells
 		} else {
@@ -1042,6 +1316,20 @@ void ref_main() {
 			imageStore(ref_accum, tp, vec4(0.0));
 		}
 		imageStore(out_radiance, tp, rt ? vec4(0.0, 0.0, 0.0, -1.0) : vec4(0.0));
+		if (rt && (params.rough_skip & FG_RES) != 0u && ((uint(params.step_size) >> 24u) & 1u) == 0u) {
+			FgRes e;
+			e.xs = vec3(0.0);
+			e.W = 0.0;
+			e.lo = vec3(0.0);
+			e.M = 0.0;
+			e.ns = vec3(0.0);
+			e.kind = 0u;
+			e.xr = vec3(0.0);
+			e.lin = -1.0;
+			e.nr = vec3(0.0);
+			fg_store(tp, e);
+			imageStore(fg_em, tp, vec4(0.0));
+		}
 		return;
 	}
 	vec3 view_pos = view_from_depth(uv, depth);
@@ -1153,6 +1441,10 @@ void ref_main() {
 	const float gain = uintBitsToFloat(params.pad0); // emission x the camera's exposure
 	vec3 sum = vec3(0.0);
 	float first_t = 0.0; // rt_spec_rt: the first rays' mean length (a miss counts as tmax)
+	// rt_diff_rt reservoirs: the first vertex's own emitter light (light samples + the MIS-weighted emission of the first hit:
+	// the pixel term), the first ray's direction and its hit (point, geometric normal facing the receiver) or miss.
+	vec3 fg_ld = vec3(0.0), fg_dir0 = n, fg_xs = vec3(0.0), fg_ns = vec3(0.0);
+	uint fg_kind = 0u;
 	// rt_ref_hit_emission 0 (rough_skip bit 30): diagnostic, the hits' emission left out (local lights and sun kept).
 	const float hit_emit = (params.rough_skip & 0x40000000u) != 0u ? 0.0 : 1.0;
 	// rt_ref_emitters 1 (rough_skip bit 31): EM_K light samples on the emissive triangles at every path vertex, MIS with
@@ -1161,6 +1453,15 @@ void ref_main() {
 	// rt_ref_em_debug (REF only, trace_div bits 8-9): 1 = light samples alone (BSDF hits on listed emitters count 0, light
 	// samples weight 1), 2 = BSDF hits alone at weight 1 (no light samples; must equal emitters off), 3 = 1 without shadow rays.
 	const uint em_dbg = rt ? 0u : (params.trace_div >> 8u) & 3u;
+	// rt_ref_first_hit (REF only, trace_div bits 12-13; bounce experiment): at the first bounce's hit the path stops and
+	// returns 1 = the cache's L_o there, 2 = the hit's own direct light (emitters, sun, local lights) + albedo x the
+	// cache's E_ind there (the cells must hold only the rest: em_pixel on), 3 = as 2 (run with finer wc_cell_size).
+	// Cells: the screen's LOD (bias 0), claimed and touched at the hit (live as the screen's), the volume where they
+	// cover less (cw as the screen pass). rt_ref_first_tmax (temporal_alpha, REF only): first-bounce hits farther than
+	// this add their emission only (the bounce from nearer hits alone; 0 = off).
+	// rt_diff_rt (the diffuse signal in rt mode: the traced final gather) always takes form 2 at its first hit.
+	const uint fh_mode = rt ? (spec ? 0u : 2u) : (params.trace_div >> 12u) & 3u;
+	const float fh_tmax = rt ? 0.0 : params.temporal_alpha;
 	// Resampled light sampling (denoise_scale, unused by this pass, = M + 64 x vertices): M > 0: M candidates by emitted
 	// power, resampled by their unshadowed contribution, one visibility ray. At the first surface the BSDF ray's hit is
 	// one more candidate (MIS-weighted resampling, balance heuristic over the M + 1 candidates); at a vertex whose BSDF
@@ -1392,6 +1693,7 @@ void ref_main() {
 				}
 			}
 			sum += furnace ? w0 : nee0 * s_ems + r0c;
+			fg_ld = furnace ? vec3(0.0) : nee0 * s_ems + r0c;
 			continue;
 		}
 		vec3 origin = world_pos + ng * (frame.misc.y * (1.0 + 0.02 * lin_depth));
@@ -1406,6 +1708,8 @@ void ref_main() {
 		const bool no_caustics = (params.rough_skip & 0x20000000u) != 0u;
 		bool from_diffuse = !spec; // this ray left a diffuse bounce
 		vec3 L = nee0 * s_ems;
+		fg_ld = L;
+		fg_dir0 = dir;
 		vec3 x_prev = world_pos; // the previous vertex itself (light pdfs of BSDF hits are measured from it)
 		float width = lin_depth * 0.002; // the camera pixel's footprint at the first surface
 		for (uint b = 0u; b < max_b; b++) {
@@ -1431,6 +1735,10 @@ void ref_main() {
 					}
 				} else {
 					L += T * ref_sky(dir) * s_sky;
+				}
+				if (b == 0u) {
+					fg_kind = 2u;
+					fg_xs = dir;
 				}
 				first_t += b == 0u ? tmax : 0.0;
 				break;
@@ -1502,8 +1810,41 @@ void ref_main() {
 				wem = pl > 0.0 ? (em_dbg == 1u || em_dbg == 3u ? 0.0 : (em_dbg == 2u ? 1.0 : em_mis(pdf_prev, float(EM_K) * pl))) : 1.0;
 			}
 			L += T * m.emission * (gain * hit_emit * wem * s_hem);
-			if ((ddgi.wc_a.x & WC_FLAG_LG) != 0u) {
-				lg_bind(hit, gn, true); // after the hit's MIS pdfs (measured in x_prev's cell), before its light samples
+			if (b == 0u) {
+				fg_ld = L; // the first hit's emission belongs to the pixel's emitter light (MIS partner of nee0)
+				fg_kind = 1u;
+				fg_xs = hit;
+				fg_ns = gn;
+			}
+			if (b == 0u && fh_tmax > 0.0 && t > fh_tmax) {
+				break; // rt_ref_first_tmax: this hit's bounce is not counted
+			}
+			vec3 fh_cell = vec3(0.0); // rt_ref_first_hit: the cache at the hit (x the view scale), read below
+			if (b == 0u && fh_mode != 0u) {
+				int own;
+				uvec2 own_key;
+				vec4 e = wc_bilinear(hit, ns, fh_mode == 1u ? 0u : ((ddgi.wc_a.x & WC_FLAG_FILTER) != 0u ? 2u : 1u), float(ddgi.wc_d.z), 0u, 0.0, own, own_key);
+				bool fresh = false;
+				if (own < 0) {
+					own = wc_find_or_insert(own_key, fresh);
+				}
+				if (own >= 0) {
+					wc_cells.data[own].meta.z = ddgi.wc_a.z;
+					if (fresh) {
+						wc_cells.data[own].anchor.w = uintBitsToFloat(WC_NO_RECORD);
+					}
+					wc_touch(own, hit, ns, WC_NO_RECORD, seed ^ 0x51ed270bu);
+				}
+				const float cw = clamp(e.a * 2.0, 0.0, 1.0);
+				const vec3 vol = frame.misc.w > 0.5 ? ddgi_sample_irradiance(hit, ns, vv).rgb : vec3(0.0);
+				const vec3 cache = e.a > 1e-4 ? e.rgb / e.a : vec3(0.0);
+				if (fh_mode == 1u) {
+					// L_o (reflected only with em_hit; the emission was added above) where the cells cover, the volume's
+					// indirect light where they don't.
+					L += T * mix(cd * vol, cache, cw) * DDGI_VIEW_SCALE(ddgi);
+					break;
+				}
+				fh_cell = mix(vol, cache, cw);
 			}
 			// The continuation's lobe choice (also the light samples' MIS pdf): GGX (VNDF) with probability ~ the Fresnel
 			// share, else cosine-weighted diffuse.
@@ -1517,7 +1858,7 @@ void ref_main() {
 			if (lobe_off) {
 				ps = 0.0;
 			}
-			const bool cont = !far_ddgi && b + 1u < max_b && !(lobe_off && ld <= 1e-4);
+			const bool cont = !far_ddgi && !(b == 0u && fh_mode >= 2u) && b + 1u < max_b && !(lobe_off && ld <= 1e-4);
 			if (em_v1 && em_dbg != 2u && ris_m > 0u && !cont) {
 				// A vertex whose BSDF ray is not traced: M light candidates, one kept, one visibility ray.
 				float wsum = 0.0, phk = 0.0;
@@ -1605,6 +1946,10 @@ void ref_main() {
 				L += T * cd * ddgi_sample_irradiance(hit, ns, vv).rgb * (DDGI_VIEW_SCALE(ddgi) * s_far);
 				break;
 			}
+			if (b == 0u && fh_mode >= 2u) {
+				L += T * cd * fh_cell * (DDGI_VIEW_SCALE(ddgi) * s_far); // rt_ref_first_hit 2 / 3: the hit's direct light (above) + E_ind
+				break;
+			}
 			// Continue (the lobe choice above).
 			if (lobe_off && ld <= 1e-4) {
 				break; // nothing left to scatter
@@ -1653,16 +1998,23 @@ void ref_main() {
 		}
 		// The first surface's reservoir: the kept candidate's contribution (a light candidate takes its visibility ray).
 		if (r0_on && r0_wsum > 0.0 && r0_phat > 0.0) {
+			vec3 r0c = vec3(0.0);
 			if (r0_kind == 1u) {
-				L += r0_f * r0_le * (r0_wsum / r0_phat * gain * s_ems);
+				r0c = r0_f * r0_le * (r0_wsum / r0_phat * gain * s_ems);
 			} else if (r0_kind == 3u) {
-				L += r0_f * r0_le * (r0_wsum / r0_phat * s_sky);
+				r0c = r0_f * r0_le * (r0_wsum / r0_phat * s_sky);
 			} else if (r0_kind == 2u) {
 				if (sky_visible(o_v0, r0_pos, tmax)) {
-					L += r0_f * r0_le * (r0_wsum / r0_phat * s_sky);
+					r0c = r0_f * r0_le * (r0_wsum / r0_phat * s_sky);
 				}
 			} else if (em_visible(o_v0, r0_pos, r0_si)) {
-				L += r0_f * ref_emission(r0_si.x, r0_prim, r0_bary) * (r0_wsum / r0_phat * gain * s_ems);
+				r0c = r0_f * ref_emission(r0_si.x, r0_prim, r0_bary) * (r0_wsum / r0_phat * gain * s_ems);
+			}
+			L += r0c;
+			// rt_diff_rt with rt_ref_em_ris > 0 (sky candidates 0): the reservoir's emitter light (a light sample or the
+			// BSDF ray's emitter hit) is the pixel's direct lamp light, not the reused indirect part.
+			if (rt && !spec && (params.rough_skip & FG_RES) != 0u && (r0_kind == 0u || r0_kind == 1u)) {
+				fg_ld += r0c;
 			}
 		}
 		sum += L;
@@ -1684,8 +2036,35 @@ void ref_main() {
 		if (spec && ((uint(params.step_size) >> 28u) & 1u) != 0u && (uint(frame.prev_cam.w) & 4u) != 0u) {
 			smp = vec3(exact ? 1.0 : 0.0, 1.0, 0.0); // rt_spec_ratio 2 (test): R / G = share of pixels with the exact weights
 		}
+		if (!spec && (params.rough_skip & FG_RES) != 0u) {
+			// rt_diff_rt reservoirs: this frame's sample (M 1, W = 1 / its pdf: pi / cos), the pixel's emitter light apart.
+			FgRes r;
+			r.lo = max(smp - fg_ld, vec3(0.0));
+			r.kind = dot(r.lo, vec3(1.0)) > 0.0 ? fg_kind : 0u;
+			r.xs = fg_xs;
+			r.ns = fg_ns;
+			r.M = 1.0;
+			r.W = r.kind != 0u ? M_PI / max(dot(n, fg_dir0), 1e-4) : 0.0;
+			if (r.kind == 1u) {
+				fg_dir0 = normalize(fg_xs - world_pos); // as the passes measure it (the same direction up to rounding)
+				r.W = M_PI / max(dot(n, fg_dir0), 1e-4);
+			}
+			r.xr = world_pos;
+			r.lin = lin_depth;
+			r.nr = n;
+			fg_store(tp, r);
+			imageStore(fg_em, tp, vec4(fg_ld, lin_depth));
+			return;
+		}
 		imageStore(out_radiance, tp, vec4(smp, lin_depth));
-		imageStore(ref_accum, tp, vec4(first_t / float(spp), 0.0, 0.0, 0.0));
+		if (!spec && (params.rough_skip & 0x1000000u) != 0u) {
+			// rt_diff_rt fg_acc (debug): the raw term's running mean (rgb) and count (a) in the estimator's float slot.
+			vec4 o = imageLoad(ref_accum, tp);
+			float c = o.a + 1.0;
+			imageStore(ref_accum, tp, vec4(o.rgb + (smp - o.rgb) / c, c));
+		} else {
+			imageStore(ref_accum, tp, vec4(first_t / float(spp), 0.0, 0.0, 0.0));
+		}
 		return;
 	}
 	const uint dbg = (uint(params.step_size) >> 25u) & 3u; // rt_ref_debug: 1 = constant 0.5, 2 = 0 / 1 on alternate frames (the mean must read 0.5)
@@ -2044,6 +2423,9 @@ void main() {
 		// wc_screen_distance: beyond the range the volume alone (no cells claimed), faded over its last 20 %.
 		float range_w = 1.0 - smoothstep(0.8 * ddgi.wc_e.y, ddgi.wc_e.y, lin_depth);
 		const bool em_sep = (ddgi.wc_a.x & WC_FLAG_EM_PX_SEP) != 0u;
+		if ((ddgi.wc_a.x & WC_FLAG_RES_OFF) != 0u) {
+			vol = vec3(0.0); // wc_screen_res_off (test): no cache / volume light from this pass
+		}
 		if (range_w <= 0.0) {
 			imageStore(out_radiance, tp, vec4(vol * DDGI_VIEW_SCALE(ddgi), lin_depth));
 			if (em_sep) {
@@ -2073,7 +2455,7 @@ void main() {
 		// Converged cells covering at least half of the bilinear footprint replace the volume.
 		vec3 cache = e.a > 1e-4 ? e.rgb / e.a : vol;
 		float cw = clamp(e.a * 2.0, 0.0, 1.0) * range_w;
-		vec3 res = mix(vol, cache, cw);
+		vec3 res = (ddgi.wc_a.x & WC_FLAG_RES_OFF) != 0u ? vec3(0.0) : mix(vol, cache, cw);
 		vec3 em_raw = vec3(0.0);
 		if ((ddgi.wc_a.x & WC_FLAG_EM_PIXEL) != 0u && cw > 0.0) {
 			// em_pixel: the cells hold the rest; the emitters' direct part per pixel where they are used (the volume
@@ -2235,8 +2617,22 @@ void main() {
 		bool valid = false;
 		vec4 hist = vec4(0.0), mom = vec4(0.0);
 		if (pcs.w > 0.0 && all(greaterThanEqual(q, vec2(0.0))) && all(lessThanEqual(q, vec2(1.0)))) {
+			// rt_gather_nojit: own-texel share wl (1; with rt_gather_nojit 2 it grows with the history's length, a quarter of
+			// the cap -> the cap, so a young history (just uncovered, restarted) keeps the jittered bilinear sharing at qb =
+			// the jittered reprojection, and a long one reads its own texel / the sharp fetch).
+			float wl = 0.0;
+			vec2 qb = q;
+			if (GATHER_NOJIT) {
+				wl = 1.0;
+				if (GATHER_NOJIT_LEN) {
+					const float capn = max(float(params.step_size), 1.0);
+					const ivec2 n0 = clamp(ivec2(round(q * vec2(params.size) - 0.5)), ivec2(0), params.size - 1);
+					wl = smoothstep(0.25 * capn, capn, texelFetch(em_mom_prev, n0, 0).z);
+				}
+				qb = q + (1.0 - wl) * frame.jit_delta.xy;
+			}
 			// Bilinear over the four history texels whose stored depth matches this point's previous depth.
-			const vec2 hq = q * vec2(params.size) - 0.5;
+			const vec2 hq = qb * vec2(params.size) - 0.5;
 			const ivec2 h0 = ivec2(floor(hq));
 			const vec2 hf = hq - vec2(h0);
 			float ws = 0.0;
@@ -2251,6 +2647,23 @@ void main() {
 					hist += texelFetch(history_prev, hc, 0) * w;
 					mom += mq * w;
 					ws += w;
+				}
+			}
+			if (GATHER_NOJIT && wl > 0.0) { // rt_gather_nojit: own texel (history and moments) / sharp fetch, blended by wl
+				vec4 hs;
+				bool own;
+				ivec2 nc;
+				if (hist_sharp(history_prev, em_mom_prev, q, pcs.w, 0.03 * pcs.w + 0.01, hs, own, nc) && texelFetch(em_mom_prev, nc, 0).z > 0.0) {
+					const vec4 mo = own ? texelFetch(em_mom_prev, nc, 0) : vec4(0.0);
+					if (ws > 1e-3) {
+						hist = mix(hist / ws, hs, wl);
+						mom = own ? mix(mom / ws, mo, wl) : mom / ws;
+						ws = 1.0;
+					} else if (own && wl >= 1.0) {
+						hist = hs;
+						mom = mo;
+						ws = 1.0;
+					}
 				}
 			}
 			if (ws > 1e-3) {
@@ -2383,8 +2796,14 @@ void main() {
 			if (nojit && length((q - uv) * vec2(params.size)) < 0.01) {
 				q = uv; // no motion: this texel's own history
 			}
+			// rt_spec_dn_nojit 3 (bit 64): the own-texel share also grows with the history's length (8 -> 32 frames), so a
+			// short history (just uncovered, changed) keeps the jittered bilinear sharing and a long one reads its own texel.
+			float wf = w_lobe;
+			if ((uint(frame.ambient.w) & 64u) != 0u && all(greaterThanEqual(q, vec2(0.0))) && all(lessThanEqual(q, vec2(1.0)))) {
+				wf = max(w_lobe, smoothstep(8.0, 32.0, textureLod(moments_prev, q, 0.0).z));
+			}
 			if (nojit && lobe_mode) {
-				q += (1.0 - w_lobe) * frame.jit_delta.xy; // wide lobes: the jittered reprojection's bilinear sharing
+				q += (1.0 - wf) * frame.jit_delta.xy; // wide lobes: the jittered reprojection's bilinear sharing
 			}
 			vk[k] = false;
 			hk[k] = vec4(0.0);
@@ -2401,7 +2820,7 @@ void main() {
 				if (nojit && q != uv) {
 					vec4 hb = textureLod(history_prev, q, 0.0);
 					hb = vec4(hb.rgb * hr, hb.a >= 0.0 ? hb.a * hr * hr : hb.a);
-					hk[k] = lobe_mode ? mix(hb, hist_cr(q), w_lobe) : hist_cr(q);
+					hk[k] = lobe_mode ? mix(hb, hist_cr(q), wf) : hist_cr(q);
 				} else {
 					hk[k] = textureLod(history_prev, q, 0.0);
 					hk[k] = vec4(hk[k].rgb * hr, hk[k].a >= 0.0 ? hk[k].a * hr * hr : hk[k].a);
@@ -2696,8 +3115,18 @@ void main() {
 		vec2 puv = (pc.xy / pc.w) * 0.5 + 0.5;
 		if (all(greaterThanEqual(puv, vec2(0.0))) && all(lessThanEqual(puv, vec2(1.0)))) {
 			vec4 hist = textureLod(history_prev, puv, 0.0);
-			hist.rgb *= HIST_R; // alpha: the linear depth
 			float prev_lin = pc.w; // view-space distance of this point in the previous frame
+#ifdef GATHER
+			if (GATHER_NOJIT) { // rt_gather_nojit: own texel / sharp fetch instead of the bilinear resample
+				vec4 hs;
+				bool own;
+				ivec2 nc;
+				if (hist_sharp(history_prev, history_prev, puv, prev_lin, 0.05 * prev_lin + 0.02, hs, own, nc)) {
+					hist = hs;
+				}
+			}
+#endif
+			hist.rgb *= HIST_R; // alpha: the linear depth
 			if (hist.a > 0.0 && abs(hist.a - prev_lin) < 0.05 * prev_lin + 0.02) {
 				// Mirrors move with the view: shorter history; rough lobes accumulate longer.
 #ifdef GATHER

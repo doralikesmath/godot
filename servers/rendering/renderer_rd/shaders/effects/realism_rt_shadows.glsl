@@ -855,7 +855,11 @@ void main() {
 		vec3 prev_ndc = prev_clip.xyz / prev_clip.w;
 		vec2 prev_uv = prev_ndc.xy * 0.5 + 0.5;
 		if (all(greaterThanEqual(prev_uv, vec2(0.0))) && all(lessThanEqual(prev_uv, vec2(1.0)))) {
-			vec4 hist = textureLod(history_prev, prev_uv, 0.0);
+			// rt_shadow_nojit (local_flags bit 9): with this frame's jitter in the previous matrix a still surface lands on
+			// its own texel, read as is (no bilinear resampling); off, the bilinear fetch as before.
+			const vec2 hq = prev_uv * vec2(params.size) - 0.5;
+			const ivec2 hn = clamp(ivec2(round(hq)), ivec2(0), params.size - 1);
+			vec4 hist = (params.local_flags & 0x200u) != 0u && length(hq - vec2(hn)) < 0.01 ? texelFetch(history_prev, hn, 0) : textureLod(history_prev, prev_uv, 0.0);
 			float expected = prev_clip.w; // linear depth in the previous view (perspective w = -z_view)
 			if (hist.g > 0.0 && abs(hist.g - expected) < 0.05 * expected + 0.02) {
 				float h = clamp(hist.r, mn - 0.05, mx + 0.05);

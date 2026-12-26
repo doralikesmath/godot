@@ -196,7 +196,11 @@ void main() {
 	if (pc.w > 0.0) {
 		vec2 puv = (pc.xy / pc.w) * 0.5 + 0.5;
 		if (all(greaterThanEqual(puv, vec2(0.0))) && all(lessThanEqual(puv, vec2(1.0)))) {
-			vec4 hist = textureLod(history_prev, puv, 0.0);
+			// rt_ao_nojit (pad0 bit 0): with this frame's jitter in the previous matrix a still surface lands on its own
+			// texel, read as is (no bilinear resampling); off, the bilinear fetch as before.
+			const vec2 hq = puv * vec2(params.size) - 0.5;
+			const ivec2 hn = clamp(ivec2(round(hq)), ivec2(0), params.size - 1);
+			vec4 hist = (params.pad0 & 1u) != 0u && length(hq - vec2(hn)) < 0.01 ? texelFetch(history_prev, hn, 0) : textureLod(history_prev, puv, 0.0);
 			if (hist.g > 0.0 && abs(hist.g - pc.w) < 0.05 * pc.w + 0.02) {
 				result = mix(clamp(hist.r, mn, mx), cur, params.temporal_alpha);
 			}

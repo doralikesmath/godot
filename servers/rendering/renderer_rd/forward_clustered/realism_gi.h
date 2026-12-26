@@ -280,6 +280,11 @@ private:
 	float em_px_acc_value = 0.0f;
 	uint32_t em_px_acc_frames = 0;
 	void _em_px_acc_prepare(const Size2i &p_size);
+	float fg_acc_value = 0.0f; // rt_diff_rt fg_acc (debug): the value its running mean was started for
+	RID fg_dummy32, fg_dummy16; // rt_diff_rt: 1 x 1 storage images for the reservoir set (set 3) of other reference dispatches
+	uint32_t fg_acc_frames = 0;
+	uint32_t fg_rt_frames = 0; // rt_diff_rt: frames its trace ran (stat rtg_diff_rt_frames, for the gates)
+	uint32_t em_px_filter_frames = 0; // em_px filter passes that ran (stat em_px_filter_frames)
 	// lg_mode (realism_lg_inc.glsl): emitter clusters (<= 64 consecutive triangles of one record), the triangles' cluster
 	// and cumulative probability inside it, and the grid (allocated while lg_mode is on, released when off).
 	RID lg_clusters_buffer;

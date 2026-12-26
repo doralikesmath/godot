@@ -44,6 +44,7 @@ struct DDGIParamsData {
 #define WC_FLAG_LG (1u << 20) // lg_mode: the light grid in the reference / screen-pass emitter sampling (realism_lg_inc.glsl)
 #define WC_FLAG_EM_PX_SEP (1u << 21) // em_px_after_ao: the pixel term goes to its own texture, added by the scene shader after AO / SSIL
 #define WC_FLAG_EM_PX_MUTE (1u << 22) // em_px_mute (test): the pixel term is 0 (a step for the response test of its history)
+#define WC_FLAG_RES_OFF (1u << 23) // wc_screen_res_off (test): the screen pass returns no cache / volume light (the pixel term stays)
 #define WC_FLAG_EM_PIXEL (1u << 18) // em_pixel: per-pixel direct emitter light at the screen pass; the cells keep E_ind without it
 #define WC_FLAG_VIS_RR_OFF (1u << 17) // wc_vis_rr 0 (A/B only): cells on screen over the wc_max_visible budget no longer take turns
 

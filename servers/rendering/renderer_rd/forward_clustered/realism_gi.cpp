@@ -216,7 +216,7 @@ bool RealismGI::is_supported() {
 RealismGI::~RealismGI() {
 	RD *rd = RD::get_singleton();
 	_free_volume();
-	for (RID b : { params_ubo, records_buffer, normals_buffer, local_lights_buffer, wc_keys, wc_cells, wc_list, wc_count, lm_records_buffer, lm_tris_buffer, hm_records_buffer, hm_tris_buffer, em_buffer, sky_buffer, em_px_acc[0], em_px_acc[1], em_px_acc[2], em_px_acc[3], em_px_acc[4], lg_clusters_buffer, lg_tri_buffer, lg_grid_buffer }) {
+	for (RID b : { params_ubo, records_buffer, normals_buffer, local_lights_buffer, wc_keys, wc_cells, wc_list, wc_count, lm_records_buffer, lm_tris_buffer, hm_records_buffer, hm_tris_buffer, em_buffer, sky_buffer, em_px_acc[0], em_px_acc[1], em_px_acc[2], em_px_acc[3], em_px_acc[4], fg_dummy32, fg_dummy16, lg_clusters_buffer, lg_tri_buffer, lg_grid_buffer }) {
 		if (b.is_valid()) {
 			rd->free_rid(b);
 		}
@@ -1855,6 +1855,7 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 	u.wc_a[0] |= _em_flags(); // em_hit / em_tex / em_nee / gi_tr_off (read with the cache off too: hits, the reference)
 	u.wc_a[0] |= _p("em_px_acc", 0.0f) > 0.5f ? (1u << 19) : 0u; // WC_FLAG_EM_PX_ACC (debug)
 	u.wc_a[0] |= (_p("lg_mode", 0.0f) > 0.5f && lg_cluster_count > 0) ? (1u << 20) : 0u; // WC_FLAG_LG (realism_lg_inc.glsl)
+	u.wc_a[0] |= _p("wc_screen_res_off", 0.0f) > 0.5f ? (1u << 23) : 0u; // WC_FLAG_RES_OFF (test: the real-time arm without its bounce)
 	u.wc_a[0] |= _p("em_px_mute", 0.0f) > 0.5f ? (1u << 22) : 0u; // WC_FLAG_EM_PX_MUTE (test: the pixel term's step response)
 	u.wc_a[0] |= _p("em_px_after_ao", 0.0f) > 0.5f ? (1u << 21) : 0u; // WC_FLAG_EM_PX_SEP: the pixel term as its own signal, after AO / SSIL
 	u.wc_a[0] |= _p("wc_vis_rr", 1.0f) < 0.5f ? (1u << 17) : 0u; // WC_FLAG_VIS_RR_OFF (A/B: the pre-fix on-screen admission)
@@ -2360,7 +2361,39 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	// The reference estimator's dispatch (realism_rt_reflections.glsl REF_PT): rt_ref_mode's running mean at full
 	// resolution, or rt_spec_rt's per-frame specular samples at the trace resolution (p_out = the noisy texture, p_accum =
 	// the first ray lengths).
-	auto ref_dispatch = [&](RID p_out, RID p_accum, const ReflPushConstant &p_pc, const Size2i &p_threads) {
+	// rt_diff_rt (step 2): the reservoir set (set 3, 17 images: in a-e, out a-e, previous a-e, em_px, moments) for each
+	// dispatch, and the reuse passes that follow the trace in the same compute list.
+	if (fg_dummy32.is_null()) {
+		RD::TextureFormat tf;
+		tf.width = 1;
+		tf.height = 1;
+		tf.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+		tf.format = RD::DATA_FORMAT_R32G32B32A32_SFLOAT;
+		fg_dummy32 = rd->texture_create(tf, RD::TextureView());
+		tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+		fg_dummy16 = rd->texture_create(tf, RD::TextureView());
+	}
+	struct FgSet {
+		RID img[17];
+	};
+	FgSet fg_dummy_set;
+	for (int i = 0; i < 17; i++) {
+		const int k = i < 15 ? i % 5 : (i == 15 ? 1 : 0); // formats: a 32, b 16, c 16, d 32, e 16; em_px 16; moments 32
+		fg_dummy_set.img[i] = (k == 1 || k == 2 || k == 4) ? fg_dummy16 : fg_dummy32;
+	}
+	struct FgPass {
+		ReflPushConstant pc;
+		FgSet set;
+	};
+	auto fg_bind = [&](RD::ComputeListID p_cl, RID p_sh, const FgSet &p_set) {
+		LocalVector<RD::Uniform> us;
+		for (int i = 0; i < 17; i++) {
+			us.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, i, p_set.img[i]));
+		}
+		RID us_rid = cache->get_cache_vec(p_sh, 3, us);
+		rd->compute_list_bind_uniform_set(p_cl, us_rid, 3);
+	};
+	auto ref_dispatch = [&](RID p_out, RID p_accum, const ReflPushConstant &p_pc, const Size2i &p_threads, const FgSet *p_set = nullptr, const LocalVector<FgPass> *p_fg = nullptr) {
 		RID mask_sampler = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED);
 		RID nearest = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 		RID linear_mip = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
@@ -2422,6 +2455,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		RD::Uniform u_lgg(RD::UNIFORM_TYPE_STORAGE_BUFFER, 29, lg_grid_buffer);
 		rd->compute_list_bind_uniform_set(rcl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi, u_gxc, u_local, u_ies, u_acc, u_hmrec, u_hmtri, u_hmtex, u_em, u_sky, u_dfg, u_f0, u_lgc, u_lgt, u_lgg), 1);
 		rd->compute_list_bind_uniform_set(rcl, cache->get_cache(sh, 2, u_wkeys, u_wcells), 2);
+		fg_bind(rcl, sh, p_set ? *p_set : fg_dummy_set);
 		if (lg_live) {
 			// The light grid's refresh (spp 0 + trace_div bit 11): last frame's queued cells get their lists.
 			ReflPushConstant lpc = p_pc;
@@ -2443,6 +2477,14 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		}
 		rd->compute_list_set_push_constant(rcl, &p_pc, sizeof(ReflPushConstant));
 		rd->compute_list_dispatch_threads(rcl, p_threads.x, p_threads.y, 1);
+		if (p_fg) {
+			for (const FgPass &fp : *p_fg) {
+				rd->compute_list_add_barrier(rcl);
+				fg_bind(rcl, sh, fp.set);
+				rd->compute_list_set_push_constant(rcl, &fp.pc, sizeof(ReflPushConstant));
+				rd->compute_list_dispatch_threads(rcl, p_threads.x, p_threads.y, 1);
+			}
+		}
 		rd->compute_list_end();
 		if (lg_live && _p("ddgi_stats_every", 0.0f) > 0.0f && lg_frame % 30u == 0u) {
 			rd->buffer_get_data_async(lg_grid_buffer, callable_mp_static(&RealismGI::_lg_counts_cb), 0, 64);
@@ -2464,7 +2506,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		RefState &st = ref_states[uint64_t(uintptr_t(p_rb.ptr())) * 2u + uint64_t(sig)];
 		if (!p_rb->has_texture(scope, SNAME("ref_accum")) || p_rb->get_texture_format(scope, SNAME("ref_accum")).width != uint32_t(size.x) || p_rb->get_texture_format(scope, SNAME("ref_accum")).height != uint32_t(size.y)) {
 			p_rb->clear_context(scope);
-			const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+			const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT; // copy-from: ref_dump
 			RID a = p_rb->create_texture(scope, SNAME("ref_accum"), RD::DATA_FORMAT_R32G32B32A32_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size, 1, 1, true);
 			rd->texture_clear(a, Color(0, 0, 0, 0), 0, 1, 0, 1);
 			RID o = p_rb->create_texture(scope, SNAME("ref_out"), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size, 1, 1, true);
@@ -2523,7 +2565,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		ReflFrameUBO ubo = {};
 		MaterialStorage::store_camera(p_projection.inverse(), ubo.inv_projection);
 		MaterialStorage::store_transform(p_in.cam_transform, ubo.cam_to_world);
-		{ Projection pp = p_prev_projection; if (!p_gather && _p("rt_spec_rt", 0.0f) > 0.5f && _p("rt_spec_denoise", 0.0f) > 0.5f && _p("rt_spec_dn_nojit", 2.0f) > 0.5f) { pp.columns[2][0] = p_projection.columns[2][0]; pp.columns[2][1] = p_projection.columns[2][1]; } MaterialStorage::store_camera(pp * Projection(p_prev_cam_transform.affine_inverse()), ubo.prev_world_to_clip); } // rt_spec_dn_nojit: the previous matrix with this frame's jitter (motion without the jitter difference)
+		{ Projection pp = p_prev_projection; if ((!p_gather && _p("rt_spec_rt", 0.0f) > 0.5f && _p("rt_spec_denoise", 0.0f) > 0.5f && _p("rt_spec_dn_nojit", 2.0f) > 0.5f) || (p_gather && _p("rt_gather_nojit", 0.0f) > 0.5f)) { pp.columns[2][0] = p_projection.columns[2][0]; pp.columns[2][1] = p_projection.columns[2][1]; } MaterialStorage::store_camera(pp * Projection(p_prev_cam_transform.affine_inverse()), ubo.prev_world_to_clip); } // rt_spec_dn_nojit: the previous matrix with this frame's jitter (motion without the jitter difference)
 	ubo.prev_cam[0] = p_prev_cam_transform.origin.x;
 	ubo.prev_cam[1] = p_prev_cam_transform.origin.y;
 	ubo.prev_cam[2] = p_prev_cam_transform.origin.z;
@@ -2543,6 +2585,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		ubo.ambient[0] = p_in.ambient_color.r;
 		ubo.ambient[1] = p_in.ambient_color.g;
 		ubo.ambient[2] = p_in.ambient_color.b;
+		ubo.ambient[3] = (p_gather && _p("rt_gather_nojit", 0.0f) > 0.5f) ? 32.0f : 0.0f; // rt_gather_nojit (the reservoirs' temporal pass)
 		if (_p("gx_hit_local", 1.0f) > 0.5f) {
 			ubo.gx_ext[0] = gx_local_count;
 			ubo.gx_ext[1] = gx_local_mode;
@@ -2559,6 +2602,8 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		// rt_ref_em_ris M (0: K = 4 MIS samples at the first surface) + 256 x rt_ref_sky_ris (sky candidates, 0 = none).
 		pc.denoise_scale = float(CLAMP(int(_p("rt_ref_em_ris", 0.0f)), 0, 32) + 256 * CLAMP(int(_p("rt_ref_sky_ris", 0.0f)), 0, 32));
 		pc.trace_div |= _p("rt_ref_sky_debug", 0.0f) > 0.5f ? (1u << 10) : 0u; // bit 10: the sky candidates' visible share
+		pc.trace_div |= uint32_t(CLAMP(int(_p("rt_ref_first_hit", 0.0f)), 0, 3)) << 12; // bits 12-13: rt_ref_first_hit (bounce experiment)
+		pc.temporal_alpha = MAX(_p("rt_ref_first_tmax", 0.0f), 0.0f); // REF only (rt mode keeps its own use)
 		pc.max_roughness = MAX(_p("rt_ref_ray_length", 500.0f), 1.0f);
 		const uint32_t spp = uint32_t(CLAMP(int(_p("rt_ref_spp", 1.0f)), 1, 4));
 		const uint32_t bounces = uint32_t(CLAMP(int(_p("rt_ref_bounces", 4.0f)), 1, 16));
@@ -2584,6 +2629,21 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		RID out = p_rb->get_texture(scope, SNAME("ref_out"));
 		ref_dispatch(out, p_rb->get_texture(scope, SNAME("ref_accum")), pc, size);
 		st.count = MIN(st.count + 1, 0x7FFFFFFFu);
+		if (p_gather && _p("ref_dump", 0.0f) > 0.5f && (st.count % 300u) == 0u) {
+			// ref_dump (debug): the diffuse running mean (rgb, count) to <REALISM_EMPX_DUMP>ref<value>.exr every 300 frames
+			// (rt_diff_rt's gate: compared with fg_acc's dump).
+			const String dump = OS::get_singleton()->get_environment("REALISM_EMPX_DUMP");
+			if (!dump.is_empty()) {
+				const String path = dump + "ref" + itos(int64_t(_p("ref_dump", 0.0f))) + ".exr";
+				Vector<uint8_t> d = rd->texture_get_data(p_rb->get_texture(scope, SNAME("ref_accum")), 0);
+				if (d.size() == size.x * size.y * 16) {
+					Ref<Image> im = Image::create_from_data(size.x, size.y, false, Image::FORMAT_RGBAF, d);
+					if (im->save_exr(path, false) == OK) {
+						print_line(vformat("Realism REF dump %s after %d frames (%dx%d)", path.get_file(), st.count, size.x, size.y));
+					}
+				}
+			}
+		}
 		if (Realism *rs = Realism::get_singleton()) {
 			rs->set_stat(p_gather ? "ref_frames_diffuse" : "ref_frames_specular", st.count);
 			rs->set_stat("ref_resets_cam", ref_resets[0]);
@@ -2611,6 +2671,14 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	// roughness, metal), the sun with a shadow ray, the local lights and the hit's emission, the DDGI volume for the light
 	// beyond the hit; then the reflections' own temporal and denoise passes. The gather keeps its own path.
 	const bool spec_rt = !p_gather && ref_pipeline.is_valid() && _p("rt_spec_rt", 0.0f) > 0.5f;
+	// rt_diff_rt 1 (default 0; traced final gather, step 1: the raw term): the real-time diffuse signal traced by the
+	// reference estimator, one cosine ray per trace texel and frame around the pixel's mapped normal; at the hit the
+	// first-hit form 2 (the hit's direct light by sampling: emitters with MIS and the light grid, sun, local lights; plus
+	// albedo x the cache's E_ind there, the cells holding the rest with em_pixel on; the volume where cells are thin); the
+	// sky on a miss. The pixel's own emitter light is the estimator's first-vertex light sampling (MIS with hits on
+	// emitters), so no separate pixel term on this path. Replaces the screen pass; the gather's temporal / denoise passes
+	// follow. Its mean is rt_ref_mode diffuse with rt_ref_first_hit 2 (arm A2).
+	const bool diff_rt = p_gather && gx == 0 && ref_pipeline.is_valid() && _p("rt_diff_rt", 0.0f) > 0.5f;
 	const int sp_r = _p("gx_rays_level", 0.0f) > 0.5f ? 4 : 8;
 	const Size2i sp_grid((size.x + 15) / 16, (size.y + 15) / 16);
 	const Size2i sp_atlas_size(sp_grid.x * sp_r, sp_grid.y * sp_r);
@@ -2650,13 +2718,27 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 			}
 		}
 	}
+	if (diff_rt) {
+		// rt_diff_rt: the estimator's rgba32f slot. fg_acc > 0 (debug): a running mean of the raw term (rgb, count) there,
+		// restarted when fg_acc's value changes, written to <REALISM_EMPX_DUMP>fg<value>.exr every 300 frames.
+		const float fv = _p("fg_acc", 0.0f);
+		if (!p_rb->has_texture(scope, SNAME("fgacc")) || p_rb->get_texture_format(scope, SNAME("fgacc")).width != uint32_t(tsize.x) || p_rb->get_texture_format(scope, SNAME("fgacc")).height != uint32_t(tsize.y) || fv != fg_acc_value) {
+			if (!p_rb->has_texture(scope, SNAME("fgacc")) || p_rb->get_texture_format(scope, SNAME("fgacc")).width != uint32_t(tsize.x) || p_rb->get_texture_format(scope, SNAME("fgacc")).height != uint32_t(tsize.y)) {
+				const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
+				p_rb->create_texture(scope, SNAME("fgacc"), RD::DATA_FORMAT_R32G32B32A32_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, tsize, 1, 1, true);
+			}
+			rd->texture_clear(p_rb->get_texture(scope, SNAME("fgacc")), Color(0, 0, 0, 0), 0, 1, 0, 1);
+			fg_acc_value = fv;
+			fg_acc_frames = 0;
+		}
+	}
 	uint64_t &pass_frame = p_gather ? gather_frame : refl_frame;
 	pass_frame++;
 
 	ReflFrameUBO ubo = {};
 	MaterialStorage::store_camera(p_projection.inverse(), ubo.inv_projection);
 	MaterialStorage::store_transform(p_in.cam_transform, ubo.cam_to_world);
-	{ Projection pp = p_prev_projection; if (!p_gather && _p("rt_spec_rt", 0.0f) > 0.5f && _p("rt_spec_denoise", 0.0f) > 0.5f && _p("rt_spec_dn_nojit", 2.0f) > 0.5f) { pp.columns[2][0] = p_projection.columns[2][0]; pp.columns[2][1] = p_projection.columns[2][1]; } MaterialStorage::store_camera(pp * Projection(p_prev_cam_transform.affine_inverse()), ubo.prev_world_to_clip); } // rt_spec_dn_nojit: the previous matrix with this frame's jitter (motion without the jitter difference)
+	{ Projection pp = p_prev_projection; if ((!p_gather && _p("rt_spec_rt", 0.0f) > 0.5f && _p("rt_spec_denoise", 0.0f) > 0.5f && _p("rt_spec_dn_nojit", 2.0f) > 0.5f) || (p_gather && _p("rt_gather_nojit", 0.0f) > 0.5f)) { pp.columns[2][0] = p_projection.columns[2][0]; pp.columns[2][1] = p_projection.columns[2][1]; } MaterialStorage::store_camera(pp * Projection(p_prev_cam_transform.affine_inverse()), ubo.prev_world_to_clip); } // rt_spec_dn_nojit: the previous matrix with this frame's jitter (motion without the jitter difference)
 	ubo.prev_cam[0] = p_prev_cam_transform.origin.x;
 	ubo.prev_cam[1] = p_prev_cam_transform.origin.y;
 	ubo.prev_cam[2] = p_prev_cam_transform.origin.z;
@@ -2691,11 +2773,15 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	ubo.misc[3] = ready ? 1.0f : 0.0f; // DDGI volume for hit lighting.
 	ubo.ambient[0] = p_in.ambient_color.r;
 	ubo.ambient[1] = p_in.ambient_color.g;
-	ubo.ambient[3] = 0.0f;
+	// rt_gather_nojit 1 (default 0): the gather's histories (its temporal pass, em_px_filter, the rt_diff_temporal
+	// reservoirs) reproject with this frame's jitter in the previous matrix (above) and read the own texel when the surface
+	// has not moved, else one sharp fetch (Catmull-Rom with the depth test, bilinear at edges): no bilinear resampling of
+	// the history every frame under a still, jittered camera. Shader bit 32 of ambient.w.
+	ubo.ambient[3] = (p_gather && _p("rt_gather_nojit", 0.0f) > 0.5f) ? (_p("rt_gather_nojit", 0.0f) > 1.5f ? 160.0f : 32.0f) : 0.0f; // 2: + bit 128 (em_px by history length)
 	ubo.ambient[2] = p_in.ambient_color.b;
 	if (p_gather) {
 		ubo.misc[1] = _p("rt_gather_normal_bias", 0.01f);
-		if ((gx_mode() > 0 || _p("rt_ref_mode", 0.0f) > 0.5f) && _p("gx_hit_local", 1.0f) > 0.5f) {
+		if ((gx_mode() > 0 || _p("rt_ref_mode", 0.0f) > 0.5f || diff_rt) && _p("gx_hit_local", 1.0f) > 0.5f) {
 			// M0: shaded gather hits take the local lights as the world cache's relight does (ddgi_local_lights; none
 			// when it is 0, as for the cache).
 			ubo.gx_ext[0] = gx_local_count;
@@ -2729,7 +2815,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 			// rt_spec_parallax k (0 = off); rt_spec_dn_blend 0 (default; 1 = blended virtual / surface history with the parallax cap: less floor ghost in the dolly, twice the step-to-step noise, unproven) = the earlier history choice, signalled by -1 (parallax
 			// off too). rt_refl_clip_roughness is the old path's.
 			ubo.refl_ext[1] = _p("rt_spec_dn_blend", 0.0f) > 0.5f ? MAX(_p("rt_spec_parallax", 0.5f), 0.0f) : -1.0f;
-			ubo.ambient[3] = (_p("rt_spec_dn_exact", 0.0f) > 0.5f ? 1.0f : 0.0f) + (_p("rt_spec_dn_lowvar", 0.0f) > 0.5f ? 2.0f : 0.0f) + (_p("rt_spec_dn_nojit", 2.0f) > 0.5f ? 4.0f : 0.0f) + (_p("rt_spec_dn_nojit", 2.0f) > 1.5f ? 8.0f : 0.0f) + (_p("rt_spec_dn_fpwide", 0.0f) > 0.5f ? 16.0f : 0.0f);
+			ubo.ambient[3] = (_p("rt_spec_dn_exact", 0.0f) > 0.5f ? 1.0f : 0.0f) + (_p("rt_spec_dn_lowvar", 0.0f) > 0.5f ? 2.0f : 0.0f) + (_p("rt_spec_dn_nojit", 2.0f) > 0.5f ? 4.0f : 0.0f) + (_p("rt_spec_dn_nojit", 2.0f) > 1.5f ? 8.0f : 0.0f) + (_p("rt_spec_dn_fpwide", 0.0f) > 0.5f ? 16.0f : 0.0f) + (_p("rt_spec_dn_nojit", 2.0f) > 2.5f ? 64.0f : 0.0f); // 3: 2 + the own-texel share by history length (bit 64)
 			// bits: rt_spec_dn_exact 1 (0, unproven), rt_spec_dn_lowvar 2 (0, unproven: SVGF short-history variance), rt_spec_dn_nojit
 			// 4 + 8 (default 2: motion without the jitter difference; narrow lobes read their own texel, wide lobes keep the
 			// bilinear sharing by the history blend's lobe weight; 1 = unjittered everywhere, grainy rough floors), rt_spec_dn_fpwide
@@ -2851,7 +2937,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	};
 
 	// wc_screen: the gather's trace becomes the world cache's screen pass (no rays: per-pixel cache lookups).
-	const bool wc_screen = p_gather && gx == 0 && wc_screen_active() && _p("wc_screen", 0.0f) > 0.5f;
+	const bool wc_screen = p_gather && gx == 0 && !diff_rt && wc_screen_active() && _p("wc_screen", 0.0f) > 0.5f;
 	const bool gx_counting = gx > 0 && (pc.rough_skip & 0x400000u) != 0u;
 	if (gx_counting) {
 		rd->buffer_clear(gx_count_buffer, 0, 16);
@@ -2951,8 +3037,146 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		memcpy(&spc.last_step, &g, sizeof(float));
 		ref_dispatch(noisy, p_rb->get_texture(scope, SNAME("hitd32")), spc, tsize);
 	}
+	if (diff_rt) {
+		RENDER_TIMESTAMP("Realism RT Diffuse Trace");
+		fg_rt_frames++;
+		ReflPushConstant dpc = pc;
+		dpc.max_roughness = MAX(_p("rt_ref_ray_length", 500.0f), 1.0f);
+		// spp 1, one bounce (the first-hit form ends the path at the hit), diffuse (bit 24 clear), rt mode (bit 27).
+		dpc.step_size = int32_t(1u | (1u << 8) | (1u << 16) | (1u << 27) | (_p("rt_ref_cycles_side", 0.0f) > 0.5f ? (1u << 29) : 0u));
+		dpc.rough_skip = 0x40000u; // GX_ON with hits H0: shaded hits with the local lights
+		dpc.rough_skip |= _p("rt_ref_ng_strict", 1.0f) > 0.5f ? 0u : 0x2000000u;
+		dpc.rough_skip |= _p("rt_ref_layered", 1.0f) > 0.5f ? 0u : 0x4000000u;
+		dpc.rough_skip |= _p("rt_ref_emission_texel", 1.0f) > 0.5f ? 0u : 0x8000000u;
+		dpc.rough_skip |= _p("rt_ref_emitters", 0.0f) > 0.5f ? 0x80000000u : 0u;
+		dpc.rough_skip |= _p("fg_acc", 0.0f) > 0.5f ? 0x1000000u : 0u; // diffuse rt: the running mean (fg_acc, debug)
+		dpc.denoise_scale = float(CLAMP(int(_p("rt_ref_em_ris", 0.0f)), 0, 32) + 256 * CLAMP(int(_p("rt_ref_sky_ris", 0.0f)), 0, 32));
+		// rt_diff_src_off (0, debug): sources left out of the traced diffuse signal, as rt_spec_src_off (1 sky, 2 hit
+		// emission, 4 emitter samples, 8 sun at the hit, 16 local lights at the hit, 32 the cache / volume at the hit).
+		const uint32_t src_off = uint32_t(CLAMP(int(_p("rt_diff_src_off", 0.0f)), 0, 63));
+		memcpy(&dpc.temporal_alpha, &src_off, sizeof(uint32_t));
+		const float g = p_in.exposure;
+		memcpy(&dpc.last_step, &g, sizeof(float));
+		RID acc = p_rb->get_texture(scope, SNAME("fgacc"));
+		// Step 2: the reservoir pipeline. The trace writes this frame's sample (set T) and the pixel's emitter light (em_px);
+		// rt_diff_temporal 1 merges it with the previous frame's reservoir (H, ping-pong, M cap rt_diff_tcap, 20);
+		// rt_diff_spatial k (0-7) adds k neighbours within rt_diff_radius trace texels (16), normal test rt_diff_ndot (0.8);
+		// the resolve writes the gather slot. With both off the resolve returns the raw estimate (step 1's term).
+		const StringName fs = SNAME("realism_fg");
+		const char *set_names[4] = { "T", "H0", "H1", "S" };
+		const RD::DataFormat fmts[5] = { RD::DATA_FORMAT_R32G32B32A32_SFLOAT, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, RD::DATA_FORMAT_R32G32B32A32_SFLOAT, RD::DATA_FORMAT_R16G16B16A16_SFLOAT };
+		if (!p_rb->has_texture(fs, SNAME("fg_T_0")) || p_rb->get_texture_format(fs, SNAME("fg_T_0")).width != uint32_t(tsize.x) || p_rb->get_texture_format(fs, SNAME("fg_T_0")).height != uint32_t(tsize.y)) {
+			p_rb->clear_context(fs);
+			const uint32_t usage = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+			for (int si = 0; si < 4; si++) {
+				for (int k = 0; k < 5; k++) {
+					RID t = p_rb->create_texture(fs, StringName(vformat("fg_%s_%d", set_names[si], k)), fmts[k], usage, RD::TEXTURE_SAMPLES_1, tsize, 1, 1, true);
+					rd->texture_clear(t, Color(0, 0, 0, 0), 0, 1, 0, 1);
+				}
+			}
+			RID mo = p_rb->create_texture(fs, SNAME("fg_mom"), RD::DATA_FORMAT_R32G32B32A32_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, tsize, 1, 1, true);
+			rd->texture_clear(mo, Color(0, 0, 0, 0), 0, 1, 0, 1);
+			fg_acc_value = -1.0f; // restart the gate's means with the textures
+		}
+		if (fg_acc_frames == 0u) {
+			rd->texture_clear(p_rb->get_texture(fs, SNAME("fg_mom")), Color(0, 0, 0, 0), 0, 1, 0, 1);
+		}
+		if (!p_rb->has_texture(scope, SNAME("em_px")) || p_rb->get_texture_format(scope, SNAME("em_px")).width != uint32_t(tsize.x) || p_rb->get_texture_format(scope, SNAME("em_px")).height != uint32_t(tsize.y)) {
+			const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+			RID t = p_rb->create_texture(scope, SNAME("em_px"), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, tsize, 1, 1, true);
+			rd->texture_clear(t, Color(0, 0, 0, 0), 0, 1, 0, 1);
+		}
+		auto set_of = [&](int si, FgSet &r, int base) {
+			for (int k = 0; k < 5; k++) {
+				r.img[base + k] = p_rb->get_texture(fs, StringName(vformat("fg_%s_%d", set_names[si], k)));
+			}
+		};
+		const RID em_tex = p_rb->get_texture(scope, SNAME("em_px"));
+		const RID mom_tex = p_rb->get_texture(fs, SNAME("fg_mom"));
+		auto base_set = [&]() {
+			FgSet r = fg_dummy_set;
+			r.img[15] = em_tex;
+			r.img[16] = mom_tex;
+			return r;
+		};
+		const int hc = (pass_frame & 1) ? 1 : 2, hp = (pass_frame & 1) ? 2 : 1; // this frame's history set, the previous one's
+		const bool f_t = _p("rt_diff_temporal", 0.0f) > 0.5f;
+		const int f_k = CLAMP(int(_p("rt_diff_spatial", 0.0f)), 0, 7);
+		dpc.rough_skip |= 0x10000000u; // FG_RES
+		dpc.rough_skip &= ~0x1000000u; // the gate's means are taken by the resolve
+		FgSet s_trace = base_set();
+		set_of(0, s_trace, 5); // the trace writes T
+		LocalVector<FgPass> passes;
+		ReflPushConstant ppc = dpc;
+		ppc.step_size = int32_t(uint32_t(dpc.step_size) & ~0xFFu); // spp 0: a pass
+		ppc.denoise_scale = float(CLAMP(int(_p("rt_diff_tcap", 20.0f)), 1, 255) + 256 * f_k + 2048 * CLAMP(int(_p("rt_diff_radius", 16.0f)), 1, 63));
+		const float ndot = _p("rt_diff_ndot", 0.8f);
+		memcpy(&ppc.last_step, &ndot, sizeof(float));
+		int fin = 0; // the set the resolve reads
+		if (f_t) {
+			FgPass fp;
+			fp.pc = ppc;
+			const uint32_t sel = 1u << 8;
+			memcpy(&fp.pc.temporal_alpha, &sel, sizeof(uint32_t));
+			fp.set = base_set();
+			set_of(0, fp.set, 0);
+			set_of(hc, fp.set, 5);
+			set_of(hp, fp.set, 10);
+			passes.push_back(fp);
+			fin = hc;
+		}
+		if (f_k > 0) {
+			FgPass fp;
+			fp.pc = ppc;
+			const uint32_t sel = 2u << 8;
+			memcpy(&fp.pc.temporal_alpha, &sel, sizeof(uint32_t));
+			fp.set = base_set();
+			set_of(fin, fp.set, 0);
+			set_of(3, fp.set, 5);
+			passes.push_back(fp);
+			fin = 3;
+		}
+		{
+			FgPass fp;
+			fp.pc = ppc;
+			const uint32_t sel = 3u << 8;
+			memcpy(&fp.pc.temporal_alpha, &sel, sizeof(uint32_t));
+			fp.pc.rough_skip |= _p("fg_acc", 0.0f) > 0.5f ? 0x1000000u : 0u;
+			fp.pc.rough_skip |= _p("em_px_after_ao", 0.0f) > 0.5f ? 0u : 0x20000000u; // FG_LD_NOISY
+			fp.set = base_set();
+			set_of(fin, fp.set, 0);
+			passes.push_back(fp);
+		}
+		ref_dispatch(noisy, acc, dpc, tsize, &s_trace, &passes);
+		if (_p("fg_acc", 0.0f) > 0.5f) {
+			fg_acc_frames++;
+			const String dump = OS::get_singleton()->get_environment("REALISM_EMPX_DUMP");
+			if (!dump.is_empty() && (fg_acc_frames % 300u) == 0u) {
+				const String path = dump + "fg" + itos(int64_t(_p("fg_acc", 0.0f))) + ".exr";
+				Vector<uint8_t> d = rd->texture_get_data(acc, 0);
+				if (d.size() == tsize.x * tsize.y * 16) {
+					Ref<Image> im = Image::create_from_data(tsize.x, tsize.y, false, Image::FORMAT_RGBAF, d);
+					if (im->save_exr(path, false) == OK) {
+						print_line(vformat("Realism FG_ACC dump %s after %d frames (%dx%d)", path.get_file(), fg_acc_frames, tsize.x, tsize.y));
+					}
+				}
+				Vector<uint8_t> dm = rd->texture_get_data(p_rb->get_texture(SNAME("realism_fg"), SNAME("fg_mom")), 0);
+				if (dm.size() == tsize.x * tsize.y * 16) {
+					Ref<Image> im = Image::create_from_data(tsize.x, tsize.y, false, Image::FORMAT_RGBAF, dm);
+					im->save_exr(dump + "fgm" + itos(int64_t(_p("fg_acc", 0.0f))) + ".exr", false);
+				}
+			}
+		}
+	}
 	if (p_gather) {
 		em_px_tex = RID(); // set again below while the screen pass runs with em_px_after_ao
+		if (diff_rt && _p("em_px_after_ao", 0.0f) > 0.5f) {
+			em_px_tex = p_rb->get_texture(scope, SNAME("em_px")); // rt_diff_rt: the pixel's emitter light, v2's history path
+			// The em_px filter passes bind em_px_acc (1 x 1 while off); the screen pass is what allocates it, and it does not
+			// run on this path, so a launch that starts with rt_diff_rt on had none: every filter dispatch was dropped and the
+			// pixel's lamp light never reached the picture.
+			_em_px_acc_prepare(tsize);
+		}
 	}
 	bool lg_live_s = false;
 	if (wc_screen) {
@@ -2969,8 +3193,8 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		}
 		lg_live_s = _lg_prepare(); // lg_mode: the grid for em_pixel's candidates (refreshed below, before the screen pass)
 	}
-	RD::ComputeListID cl = (gx == 2 || spec_rt) ? RD::ComputeListID() : rd->compute_list_begin();
-	if (gx != 2 && !spec_rt) {
+	RD::ComputeListID cl = (gx == 2 || spec_rt || diff_rt) ? RD::ComputeListID() : rd->compute_list_begin();
+	if (gx != 2 && !spec_rt && !diff_rt) {
 		const int trace_mode = wc_screen ? 2 * int(REFL_MAX) : mode_base + REFL_TRACE;
 		RID sh = refl_shader.version_get_shader(refl_version, trace_mode);
 		RD::Uniform u_tlas(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, tlas);
@@ -3115,7 +3339,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 	// edge-stopping steps): the pixel term's own history at the internal resolution (the depth-aware upsample from the
 	// trace resolution happens in the temporal pass), no neighbourhood clamp, change test, cap em_px_hist_cap.
 	const int em_filter = CLAMP(int(_p("em_px_filter", 0.0f)), 0, 2);
-	if (wc_screen && em_px_tex.is_valid() && em_filter > 0 && em_temporal_pipeline.is_valid()) {
+	if ((wc_screen || diff_rt) && em_px_tex.is_valid() && em_filter > 0 && em_temporal_pipeline.is_valid()) {
 		const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
 		const StringName es = SNAME("realism_em_px"); // its own scope: cleared and rebuilt on a size change
 		if (!p_rb->has_texture(es, SNAME("em_hist_a")) || p_rb->get_texture_format(es, SNAME("em_hist_a")).width != uint32_t(size.x) || p_rb->get_texture_format(es, SNAME("em_hist_a")).height != uint32_t(size.y)) {
@@ -3130,6 +3354,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 			}
 		}
 		em_px_frame++;
+		em_px_filter_frames++;
 		const bool odd = (em_px_frame & 1) != 0;
 		RID h_prev = p_rb->get_texture(es, odd ? SNAME("em_hist_a") : SNAME("em_hist_b"));
 		RID h_cur = p_rb->get_texture(es, odd ? SNAME("em_hist_b") : SNAME("em_hist_a"));
@@ -3196,6 +3421,14 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		rs->set_stat(p_gather ? "rtg_width" : "rtr_width", tsize.x);
 		rs->set_stat(p_gather ? "rtg_height" : "rtr_height", tsize.y);
 		rs->set_stat(p_gather ? "rtg_frames" : "rtr_frames", double(pass_frame));
+		if (p_gather) { // the gates' proof that the traced gather and the pixel term's filter really ran
+			rs->set_stat("rtg_diff_rt_frames", double(fg_rt_frames));
+			rs->set_stat("em_px_filter_frames", double(em_px_filter_frames));
+			const int every = int(_p("ddgi_stats_every", 0.0f)); // also in app runs, which print no capture STATS line
+			if (every > 0 && (pass_frame % uint64_t(every)) == 0u) {
+				print_line(vformat("REALISM GATHER rtg_frames=%d rtg_diff_rt_frames=%d em_px_filter_frames=%d", int64_t(pass_frame), int64_t(fg_rt_frames), int64_t(em_px_filter_frames)));
+			}
+		}
 	}
 	return result;
 }
@@ -3259,7 +3492,16 @@ RID RealismGI::render_ao(RealismRT *p_rt, const Ref<RenderSceneBuffersRD> &p_rb,
 	AOFrameUBO ubo = {};
 	MaterialStorage::store_camera(p_projection.inverse(), ubo.inv_projection);
 	MaterialStorage::store_transform(p_cam_transform, ubo.cam_to_world);
-	MaterialStorage::store_camera(p_prev_projection * Projection(p_prev_cam_transform.affine_inverse()), ubo.prev_world_to_clip);
+	{
+		// rt_ao_nojit 1 (default 0): the previous matrix with this frame's jitter, so a still surface reads its own history
+		// texel instead of a bilinear resample every frame under the TAA / MetalFX jitter.
+		Projection pp = p_prev_projection;
+		if (_p("rt_ao_nojit", 0.0f) > 0.5f) {
+			pp.columns[2][0] = p_projection.columns[2][0];
+			pp.columns[2][1] = p_projection.columns[2][1];
+		}
+		MaterialStorage::store_camera(pp * Projection(p_prev_cam_transform.affine_inverse()), ubo.prev_world_to_clip);
+	}
 	rd->buffer_update(ao_frame_ubo, 0, sizeof(AOFrameUBO), &ubo);
 
 	AOPushConstant pc = {};
@@ -3274,6 +3516,7 @@ RID RealismGI::render_ao(RealismRT *p_rt, const Ref<RenderSceneBuffersRD> &p_rb,
 	pc.temporal_alpha = CLAMP(_p("rt_ao_temporal_alpha", 0.1f), 0.01f, 1.0f);
 	pc.normal_bias = _p("rt_ao_normal_bias", 0.005f);
 	pc.power = MAX(_p("rt_ao_power", 1.0f), 0.1f);
+	pc.pad[0] = _p("rt_ao_nojit", 0.0f) > 0.5f ? 1u : 0u; // rt_ao_nojit (shader pad0 bit 0): own history texel when still
 
 	RID nearest = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 	RID linear = mat_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);

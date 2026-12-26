@@ -1067,7 +1067,16 @@ RID RealismRT::_shadow_mask(bool p_local, const Ref<RenderSceneBuffersRD> &p_rb,
 	FrameUBO ubo;
 	MaterialStorage::store_camera(p_projection.inverse(), ubo.inv_projection);
 	MaterialStorage::store_transform(p_cam_transform, ubo.cam_to_world);
-	MaterialStorage::store_camera(p_prev_projection * Projection(p_prev_cam_transform.affine_inverse()), ubo.prev_world_to_clip);
+	{
+		// rt_shadow_nojit 1 (default 0): the previous matrix with this frame's jitter, so a still surface reads its own
+		// history texel (sun and local shadows) instead of a bilinear resample every frame under the TAA / MetalFX jitter.
+		Projection pp = p_prev_projection;
+		if (realism && realism->get_param("rt_shadow_nojit", 0.0f) > 0.5f) {
+			pp.columns[2][0] = p_projection.columns[2][0];
+			pp.columns[2][1] = p_projection.columns[2][1];
+		}
+		MaterialStorage::store_camera(pp * Projection(p_prev_cam_transform.affine_inverse()), ubo.prev_world_to_clip);
+	}
 	rd->buffer_update(frame_ubo, 0, sizeof(FrameUBO), &ubo);
 
 	PushConstant pc = {};
@@ -1141,6 +1150,10 @@ RID RealismRT::_shadow_mask(bool p_local, const Ref<RenderSceneBuffersRD> &p_rb,
 	// without a ray (Godot's lighting gives them no direct sun anyway; not for back-lit transmittance) (bit 8).
 	if (!p_local && realism && realism->get_param("rt_shadow_backface_skip", 0.0f) > 0.5f) {
 		pc.local_flags |= 0x100u;
+	}
+	// rt_shadow_nojit (default 0, bit 9): the temporal pass reads the own history texel when the surface has not moved.
+	if (realism && realism->get_param("rt_shadow_nojit", 0.0f) > 0.5f) {
+		pc.local_flags |= 0x200u;
 	}
 	// Mobile budget for the filter (the 3 a-trous passes cost more than the trace at 720p on the M5: 2.85 vs 1.80 ms):
 	// rt_denoise_taps 25 (5x5, default) or 9 (3x3); rt_denoise_passes 1-3 (steps 1, 2, 4; default 3).
