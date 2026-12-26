@@ -2328,6 +2328,9 @@ void RealismGI::_gx_wc_counts_cb(const PackedByteArray &p_data, double p_lights)
 }
 
 RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersRD> &p_rb, RID p_depth, RID p_normal_roughness, const FrameInputs &p_in, const Projection &p_projection, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform, bool p_gather) {
+	if (p_gather) {
+		em_px_tex = RID(); // em_px_after_ao: cleared before any early return or the reference path, so the scene never binds a stale texture
+	}
 	if (!reflections_supported() || p_rt == nullptr || p_rb.is_null() || p_depth.is_null() || p_normal_roughness.is_null()) {
 		return RID();
 	}

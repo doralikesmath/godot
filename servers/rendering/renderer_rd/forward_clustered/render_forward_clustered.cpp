@@ -4509,7 +4509,7 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		u.binding = 53;
 		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
 		const RID em_px = (realism_gi != nullptr && realism_rt_gather.is_valid()) ? realism_gi->get_em_px_texture() : RID();
-		const bool use_em_px = em_px.is_valid() && (p_render_list == RENDER_LIST_OPAQUE || p_render_list == RENDER_LIST_MOTION);
+		const bool use_em_px = em_px.is_valid() && RD::get_singleton()->texture_is_valid(em_px) && (p_render_list == RENDER_LIST_OPAQUE || p_render_list == RENDER_LIST_MOTION);
 		u.append_id(use_em_px ? em_px : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
 		uniforms.push_back(u);
 	}
