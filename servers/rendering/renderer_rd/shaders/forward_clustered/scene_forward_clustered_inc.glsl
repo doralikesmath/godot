@@ -535,6 +535,8 @@ layout(set = 1, binding = 51, std430) restrict readonly buffer RealismLightMask 
 realism_light_mask;
 // ies_profiles: the IES profile atlas (realism_ies_inc.glsl); a white placeholder when no light has a profile.
 layout(set = 1, binding = 52) uniform texture2D realism_ies_atlas;
+// em_px_after_ao: the emitters' per-pixel direct light (rgb, x albedo after AO / SSIL), trace resolution; black when off.
+layout(set = 1, binding = 53) uniform texture2D realism_em_px;
 #define REALISM_IES
 #define REALISM_IES_ATLAS realism_ies_atlas
 #define REALISM_IES_SAMPLER SAMPLER_LINEAR_CLAMP

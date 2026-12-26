@@ -51,7 +51,8 @@ static uint32_t _em_flags() {
 
 // em_px_acc (debug, default 0): float running sums of the raw per-pixel emitter term (realism_rt_reflections.glsl
 // em_px_acc_a / _b) at the trace resolution, restarted when the value of em_px_acc changes (give each config its own
-// value); with REALISM_EMPX_DUMP=<prefix> both are written every 300 frames to <prefix><value>_a.exr / _b.exr.
+// value); with REALISM_EMPX_DUMP=<prefix> all three are written every 300 frames to <prefix><value>_a.exr / _b.exr / _c.exr
+// (c: the raw pixel term's luminance and its square, for its frame-to-frame variance).
 void RealismGI::_em_px_acc_prepare(const Size2i &p_size) {
 	RD *rd = RD::get_singleton();
 	const float v = _p("em_px_acc", 0.0f);
@@ -79,8 +80,9 @@ void RealismGI::_em_px_acc_prepare(const Size2i &p_size) {
 	em_px_acc_frames++;
 	const String dump = OS::get_singleton()->get_environment("REALISM_EMPX_DUMP");
 	if (!dump.is_empty() && (em_px_acc_frames % 300u) == 0u) {
-		for (int i = 0; i < 2; i++) {
-			const String path = dump + itos(int64_t(v)) + (i == 0 ? "_a.exr" : "_b.exr");
+		static const char *sfx[5] = { "_a.exr", "_b.exr", "_c.exr", "_f.exr", "_h.exr" };
+		for (int i = 0; i < 5; i++) {
+			const String path = dump + itos(int64_t(v)) + sfx[i];
 			Vector<uint8_t> d = rd->texture_get_data(em_px_acc[i], 0);
 			if (d.size() != want.x * want.y * 16) {
 				ERR_PRINT(vformat("Realism EMPX_ACC: readback of %s returned %d bytes, expected %d; not written.", path, d.size(), want.x * want.y * 16));
@@ -189,6 +191,22 @@ bool RealismGI::is_supported() {
 		sb.resize((33 + 2 * 64 * 32) * sizeof(float));
 		memset(sb.ptrw(), 0, sb.size());
 		sky_buffer = rd->storage_buffer_create(sb.size(), sb);
+		// lg_mode stand-ins: no clusters, a grid without slots (lg_bind returns at once).
+		Vector<uint8_t> lc;
+		lc.resize(3 * 4 * sizeof(float));
+		memset(lc.ptrw(), 0, lc.size());
+		lg_clusters_buffer = rd->storage_buffer_create(lc.size(), lc);
+		lg_clusters_capacity = 1;
+		Vector<uint8_t> lgt0;
+		lgt0.resize(2 * sizeof(uint32_t));
+		memset(lgt0.ptrw(), 0, lgt0.size());
+		lg_tri_buffer = rd->storage_buffer_create(lgt0.size(), lgt0);
+		lg_tri_capacity = 1;
+		Vector<uint8_t> lgd;
+		lgd.resize(16 * sizeof(uint32_t));
+		memset(lgd.ptrw(), 0, lgd.size());
+		lg_grid_buffer = rd->storage_buffer_create(lgd.size(), lgd);
+		lg_slots = 0;
 	}
 	_wc_buffers(8, 1, 1); // World cache stand-ins (one bucket) until wc_enable.
 	print_line("Realism GI: DDGI probe volume ready (ray query).");
@@ -198,7 +216,7 @@ bool RealismGI::is_supported() {
 RealismGI::~RealismGI() {
 	RD *rd = RD::get_singleton();
 	_free_volume();
-	for (RID b : { params_ubo, records_buffer, normals_buffer, local_lights_buffer, wc_keys, wc_cells, wc_list, wc_count, lm_records_buffer, lm_tris_buffer, hm_records_buffer, hm_tris_buffer, em_buffer, sky_buffer, em_px_acc[0], em_px_acc[1] }) {
+	for (RID b : { params_ubo, records_buffer, normals_buffer, local_lights_buffer, wc_keys, wc_cells, wc_list, wc_count, lm_records_buffer, lm_tris_buffer, hm_records_buffer, hm_tris_buffer, em_buffer, sky_buffer, em_px_acc[0], em_px_acc[1], em_px_acc[2], em_px_acc[3], em_px_acc[4], lg_clusters_buffer, lg_tri_buffer, lg_grid_buffer }) {
 		if (b.is_valid()) {
 			rd->free_rid(b);
 		}
@@ -1009,6 +1027,11 @@ void RealismGI::_upload_emitters() {
 	buf[0] = EmTri();
 	buf[0].inst = stats.em_tris;
 	buf[0].p0[0] = float(total); // the total weight: a triangle's mean emission luminance = pdf_a x total
+	LocalVector<float> lg_w; // lg_mode: the selection probabilities before the alias table (a coincident copy: 0)
+	lg_w.resize(n);
+	for (uint32_t i = 0; i < n; i++) {
+		lg_w[i] = total > 0.0 && em_tris[i].dup == 0xFFFFFFFF ? float(double(em_tris[i].pdf_a) / total) : 0.0f;
+	}
 	if (total > 0.0) {
 		LocalVector<double> pr;
 		pr.resize(n);
@@ -1049,6 +1072,140 @@ void RealismGI::_upload_emitters() {
 		em_buffer = rd->storage_buffer_create(em_capacity * sizeof(EmTri));
 	}
 	rd->buffer_update(em_buffer, 0, buf.size() * sizeof(EmTri), buf.ptr());
+	_lg_build_clusters(lg_w);
+}
+
+void RealismGI::_lg_build_clusters(const LocalVector<float> &p_weight) {
+	// Clusters of at most 64 consecutive table triangles of one record: box, selection probability; per triangle its
+	// cluster (a coincident copy: its original's) and the cumulative probability inside its own cluster (copies add 0).
+	const uint32_t n = stats.em_tris > 0 ? em_tris.size() : 0;
+	LocalVector<float> cl; // 12 floats per cluster, [0] = header
+	cl.resize(12);
+	for (float &f : cl) {
+		f = 0.0f;
+	}
+	LocalVector<uint32_t> tri;
+	tri.resize(2 * (n + 1));
+	for (uint32_t &u : tri) {
+		u = 0;
+	}
+	LocalVector<uint32_t> cluster_of;
+	cluster_of.resize(n);
+	uint32_t i = 0;
+	uint32_t nc = 0;
+	while (i < n) {
+		uint32_t j = i;
+		double w = 0.0;
+		Vector3 bmin(1e30f, 1e30f, 1e30f), bmax(-1e30f, -1e30f, -1e30f);
+		while (j < n && j - i < 64 && em_tris[j].inst == em_tris[i].inst) {
+			const EmTri &t = em_tris[j];
+			const Vector3 a(t.p0[0], t.p0[1], t.p0[2]);
+			const Vector3 e1(t.e1[0], t.e1[1], t.e1[2]);
+			const Vector3 e2(t.e2[0], t.e2[1], t.e2[2]);
+			for (const Vector3 &v : { a, a + e1, a + e2 }) {
+				bmin = bmin.min(v);
+				bmax = bmax.max(v);
+			}
+			w += p_weight[j];
+			j++;
+		}
+		nc++;
+		uint32_t last = j - 1; // from the last triangle with weight on, the cumulative value is exactly 1 (zero-weight copies
+		while (last > i && p_weight[last] <= 0.0f) { // after it keep zero width, so they are never picked)
+			last--;
+		}
+		double acc = 0.0;
+		for (uint32_t k = i; k < j; k++) {
+			acc += p_weight[k];
+			cluster_of[k] = nc;
+			tri[2 * (k + 1)] = em_tris[k].dup != 0xFFFFFFFF && em_tris[k].dup < k ? cluster_of[em_tris[k].dup] : nc;
+			const float c = (k >= last) ? 1.0f : (w > 0.0 ? float(acc / w) : float(k - i + 1) / float(j - i));
+			memcpy(&tri[2 * (k + 1) + 1], &c, 4);
+		}
+		const uint32_t first = i + 1, count = j - i;
+		float rec[12] = { bmin.x, bmin.y, bmin.z, 0.0f, bmax.x, bmax.y, bmax.z, 0.0f, float(w), 0.0f, 0.0f, 0.0f };
+		memcpy(&rec[3], &first, 4);
+		memcpy(&rec[7], &count, 4);
+		for (int k = 0; k < 12; k++) {
+			cl.push_back(rec[k]);
+		}
+		i = j;
+	}
+	memcpy(&cl[0], &nc, 4);
+	lg_cluster_count = nc;
+	RD *rd = RD::get_singleton();
+	const uint32_t ncl = cl.size() / 12;
+	if (ncl > lg_clusters_capacity) {
+		rd->free_rid(lg_clusters_buffer);
+		lg_clusters_capacity = Math::next_power_of_2(ncl);
+		lg_clusters_buffer = rd->storage_buffer_create(lg_clusters_capacity * 12 * sizeof(float));
+	}
+	rd->buffer_update(lg_clusters_buffer, 0, cl.size() * sizeof(float), cl.ptr());
+	const uint32_t nt = n + 1;
+	if (nt > lg_tri_capacity) {
+		rd->free_rid(lg_tri_buffer);
+		lg_tri_capacity = Math::next_power_of_2(nt);
+		lg_tri_buffer = rd->storage_buffer_create(lg_tri_capacity * 2 * sizeof(uint32_t));
+	}
+	rd->buffer_update(lg_tri_buffer, 0, tri.size() * sizeof(uint32_t), tri.ptr());
+	lg_clear = true; // the lists name clusters of the old table
+}
+
+bool RealismGI::_lg_prepare() {
+	// lg_mode: the grid (65,536 slots, two refresh queues of 65,536) while on, released when off; cleared when the
+	// emitter table changes. Writes the frame number the shader's queues use. True when the grid is live.
+	RD *rd = RD::get_singleton();
+	const bool on = _p("lg_mode", 0.0f) > 0.5f && lg_cluster_count > 0;
+	const uint32_t slots = on ? 65536u : 0u;
+	if (slots != lg_slots) {
+		rd->free_rid(lg_grid_buffer);
+		const uint32_t words = slots > 0 ? 16u + 2u * slots + slots * (8u + 2u * 32u) : 16u;
+		lg_grid_buffer = rd->storage_buffer_create(words * sizeof(uint32_t));
+		lg_slots = slots;
+		lg_clear = true;
+	}
+	if (lg_clear) {
+		rd->buffer_clear(lg_grid_buffer, 0, (slots > 0 ? 16u + 2u * slots + slots * (8u + 2u * 32u) : 16u) * sizeof(uint32_t));
+		const uint32_t hdr[4] = { slots, 0u, 0u, slots };
+		rd->buffer_update(lg_grid_buffer, 0, sizeof(hdr), hdr);
+		lg_clear = false;
+	}
+	if (!on) {
+		return false;
+	}
+	lg_frame++;
+	rd->buffer_update(lg_grid_buffer, 7 * sizeof(uint32_t), sizeof(uint32_t), &lg_frame);
+	const float alpha = CLAMP(_p("lg_alpha", 0.5f), 0.0f, 0.95f); // the cell strategy's share of the mixture
+	rd->buffer_update(lg_grid_buffer, 10 * sizeof(uint32_t), sizeof(float), &alpha);
+	// header 13: eviction age in grid frames (two per rendered frame with both signals; 0 = never), 15: extra cell levels
+	// past the first surface
+	const uint32_t age = uint32_t(MAX(0.0f, _p("lg_evict_age", 240.0f)));
+	rd->buffer_update(lg_grid_buffer, 13 * sizeof(uint32_t), sizeof(uint32_t), &age);
+	const uint32_t deep = uint32_t(CLAMP(_p("lg_deep_levels", 2.0f), 0.0f, 8.0f));
+	rd->buffer_update(lg_grid_buffer, 15 * sizeof(uint32_t), sizeof(uint32_t), &deep);
+	return true;
+}
+
+void RealismGI::_lg_counts_cb(const PackedByteArray &p_data) {
+	Realism *rs = Realism::get_singleton();
+	if (rs == nullptr || p_data.size() < 32) {
+		return;
+	}
+	const uint32_t *c = (const uint32_t *)p_data.ptr();
+	rs->set_stat("lg_slots", c[0]);
+	rs->set_stat("lg_absent", c[2]);
+	rs->set_stat("lg_inserted", c[4]);
+	if (p_data.size() >= 40) { // lookups and lookups that found a list, counted on one frame in 32 (cumulative)
+		rs->set_stat("lg_lookups", c[8]);
+		rs->set_stat("lg_found", c[9]);
+	}
+	if (p_data.size() >= 52) { // light picks and picks from a list (same frames, cumulative)
+		rs->set_stat("lg_picks_list", c[11]);
+		rs->set_stat("lg_picks", c[12]);
+	}
+	if (p_data.size() >= 60) {
+		rs->set_stat("lg_evicted", c[14]);
+	}
 }
 
 uint32_t RealismGI::_hm_texture_slot(RID p_texture, bool p_srgb) {
@@ -1697,6 +1854,9 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 	u.wc_a[0] = wc_on ? (1u | (_p("wc_probe_hits", 0.0f) > 0.5f ? 2u : 0u) | (_p("wc_refl_hits", 0.0f) > 0.5f ? 4u : 0u) | (wc_screen_on ? 8u : 0u) | (_p("wc_hit_volume", 1.0f) > 0.5f ? 16u : 0u) | (wc_filter > 0 ? 32u : 0u)) : 0u;
 	u.wc_a[0] |= _em_flags(); // em_hit / em_tex / em_nee / gi_tr_off (read with the cache off too: hits, the reference)
 	u.wc_a[0] |= _p("em_px_acc", 0.0f) > 0.5f ? (1u << 19) : 0u; // WC_FLAG_EM_PX_ACC (debug)
+	u.wc_a[0] |= (_p("lg_mode", 0.0f) > 0.5f && lg_cluster_count > 0) ? (1u << 20) : 0u; // WC_FLAG_LG (realism_lg_inc.glsl)
+	u.wc_a[0] |= _p("em_px_mute", 0.0f) > 0.5f ? (1u << 22) : 0u; // WC_FLAG_EM_PX_MUTE (test: the pixel term's step response)
+	u.wc_a[0] |= _p("em_px_after_ao", 0.0f) > 0.5f ? (1u << 21) : 0u; // WC_FLAG_EM_PX_SEP: the pixel term as its own signal, after AO / SSIL
 	u.wc_a[0] |= _p("wc_vis_rr", 1.0f) < 0.5f ? (1u << 17) : 0u; // WC_FLAG_VIS_RR_OFF (A/B: the pre-fix on-screen admission)
 	u.wc_a[1] = wc_capacity;
 	u.wc_a[2] = wc_frame;
@@ -2048,6 +2208,8 @@ bool RealismGI::reflections_supported() {
 	modes.push_back("\n#define MODE_TRACE\n#define GATHER\n#define SP_INTEGRATE\n");
 	modes.push_back("\n#define MODE_TRACE\n#define GATHER\n#define SP_RESOLVE\n");
 	modes.push_back("\n#define MODE_TRACE\n#define GATHER\n#define REF_PT\n"); // 10: rt_ref_mode
+	modes.push_back("\n#define MODE_TEMPORAL\n#define GATHER\n#define EM_PX\n"); // 11-12: em_px_filter (em_pixel v2 step 3)
+	modes.push_back("\n#define MODE_DENOISE\n#define GATHER\n#define EM_PX\n");
 	refl_shader.initialize(modes, octmap_array ? "\n#define USE_RADIANCE_OCTMAP_ARRAY\n" : "");
 	refl_version = refl_shader.version_create();
 	for (int i = 0; i < REFL_MAX; i++) {
@@ -2097,6 +2259,16 @@ bool RealismGI::reflections_supported() {
 			ERR_PRINT("Realism rt_ref_mode: the reference path tracer failed to compile; rt_ref_mode stays off.");
 		} else {
 			ref_pipeline = rd->compute_pipeline_create(s);
+		}
+	}
+	{
+		RID st = refl_shader.version_get_shader(refl_version, 2 * REFL_MAX + 2 + SP_PASS_MAX);
+		RID sd = refl_shader.version_get_shader(refl_version, 2 * REFL_MAX + 3 + SP_PASS_MAX);
+		if (st.is_null() || sd.is_null()) {
+			ERR_PRINT("Realism em_px_filter: the pixel term's filter failed to compile; em_px_filter stays off.");
+		} else {
+			em_temporal_pipeline = rd->compute_pipeline_create(st);
+			em_denoise_pipeline = rd->compute_pipeline_create(sd);
 		}
 	}
 	refl_supported = true;
@@ -2193,6 +2365,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		RID radiance = p_in.radiance_valid && p_in.radiance_texture.is_valid() ? p_in.radiance_texture : ts->texture_rd_get_default(octmap_array ? TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK : TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
 		RID out = p_out;
 		RID accum = p_accum;
+		const bool lg_live = _lg_prepare();
 		RD::ComputeListID rcl = rd->compute_list_begin();
 		RID sh = refl_shader.version_get_shader(refl_version, 2 * REFL_MAX + 1 + SP_PASS_MAX);
 		RD::Uniform u_tlas(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, tlas);
@@ -2241,8 +2414,20 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 			RD::Uniform u_frame(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 2, frame_ubo);
 			rd->compute_list_bind_uniform_set(rcl, cache->get_cache(sh, 0, u_depth, u_nr, u_frame), 0);
 		}
-		rd->compute_list_bind_uniform_set(rcl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi, u_gxc, u_local, u_ies, u_acc, u_hmrec, u_hmtri, u_hmtex, u_em, u_sky, u_dfg, u_f0), 1);
+		RD::Uniform u_lgc(RD::UNIFORM_TYPE_STORAGE_BUFFER, 27, lg_clusters_buffer);
+		RD::Uniform u_lgt(RD::UNIFORM_TYPE_STORAGE_BUFFER, 28, lg_tri_buffer);
+		RD::Uniform u_lgg(RD::UNIFORM_TYPE_STORAGE_BUFFER, 29, lg_grid_buffer);
+		rd->compute_list_bind_uniform_set(rcl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi, u_gxc, u_local, u_ies, u_acc, u_hmrec, u_hmtri, u_hmtex, u_em, u_sky, u_dfg, u_f0, u_lgc, u_lgt, u_lgg), 1);
 		rd->compute_list_bind_uniform_set(rcl, cache->get_cache(sh, 2, u_wkeys, u_wcells), 2);
+		if (lg_live) {
+			// The light grid's refresh (spp 0 + trace_div bit 11): last frame's queued cells get their lists.
+			ReflPushConstant lpc = p_pc;
+			lpc.step_size = int32_t(uint32_t(p_pc.step_size) & ~0xFFu);
+			lpc.trace_div = p_pc.trace_div | (1u << 11);
+			rd->compute_list_set_push_constant(rcl, &lpc, sizeof(ReflPushConstant));
+			rd->compute_list_dispatch_threads(rcl, 256, MAX(1u, lg_slots / 256u), 1);
+			rd->compute_list_add_barrier(rcl);
+		}
 		const bool sky_counting = (p_pc.trace_div & (1u << 10)) != 0u && (uint32_t(p_pc.step_size) & (1u << 27)) == 0u;
 		// rt_sky_build_only 1 (cost test): the table is rebuilt every frame without sky candidates using it.
 		if (((uint32_t(p_pc.denoise_scale + 0.5f) >> 8) & 63u) > 0u || _p("rt_sky_build_only", 0.0f) > 0.5f) {
@@ -2256,6 +2441,9 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		rd->compute_list_set_push_constant(rcl, &p_pc, sizeof(ReflPushConstant));
 		rd->compute_list_dispatch_threads(rcl, p_threads.x, p_threads.y, 1);
 		rd->compute_list_end();
+		if (lg_live && _p("ddgi_stats_every", 0.0f) > 0.0f && lg_frame % 30u == 0u) {
+			rd->buffer_get_data_async(lg_grid_buffer, callable_mp_static(&RealismGI::_lg_counts_cb), 0, 64);
+		}
 		if (sky_counting) { // rt_ref_sky_debug: the sky candidates' visibility counts (cleared after each read)
 			rd->buffer_get_data_async(gx_count_buffer, callable_mp_static(&RealismGI::_sky_counts_cb), 0, 16);
 			rd->buffer_clear(gx_count_buffer, 0, 16);
@@ -2760,8 +2948,23 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		memcpy(&spc.last_step, &g, sizeof(float));
 		ref_dispatch(noisy, p_rb->get_texture(scope, SNAME("hitd32")), spc, tsize);
 	}
+	if (p_gather) {
+		em_px_tex = RID(); // set again below while the screen pass runs with em_px_after_ao
+	}
+	bool lg_live_s = false;
 	if (wc_screen) {
 		_em_px_acc_prepare(tsize); // em_px_acc (debug): allocation, clears and the readback happen outside any compute list
+		// em_px_after_ao: the pixel term's own texture (trace resolution; always bound to the screen pass, used by the scene
+		// shader only while the flag is on).
+		if (!p_rb->has_texture(scope, SNAME("em_px")) || p_rb->get_texture_format(scope, SNAME("em_px")).width != uint32_t(tsize.x) || p_rb->get_texture_format(scope, SNAME("em_px")).height != uint32_t(tsize.y)) {
+			const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+			RID t = p_rb->create_texture(scope, SNAME("em_px"), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, tsize, 1, 1, true);
+			rd->texture_clear(t, Color(0, 0, 0, 0), 0, 1, 0, 1);
+		}
+		if (_p("em_px_after_ao", 0.0f) > 0.5f) {
+			em_px_tex = p_rb->get_texture(scope, SNAME("em_px"));
+		}
+		lg_live_s = _lg_prepare(); // lg_mode: the grid for em_pixel's candidates (refreshed below, before the screen pass)
 	}
 	RD::ComputeListID cl = (gx == 2 || spec_rt) ? RD::ComputeListID() : rd->compute_list_begin();
 	if (gx != 2 && !spec_rt) {
@@ -2801,7 +3004,12 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 				RD::Uniform u_em(RD::UNIFORM_TYPE_STORAGE_BUFFER, 23, em_buffer);
 				RD::Uniform u_acca(RD::UNIFORM_TYPE_IMAGE, 24, em_px_acc[0]);
 				RD::Uniform u_accb(RD::UNIFORM_TYPE_IMAGE, 25, em_px_acc[1]);
-				rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi, u_gxc, u_local, u_ies, u_em, u_acca, u_accb), 1);
+				RD::Uniform u_lgc(RD::UNIFORM_TYPE_STORAGE_BUFFER, 27, lg_clusters_buffer);
+				RD::Uniform u_lgt(RD::UNIFORM_TYPE_STORAGE_BUFFER, 28, lg_tri_buffer);
+				RD::Uniform u_lgg(RD::UNIFORM_TYPE_STORAGE_BUFFER, 29, lg_grid_buffer);
+				RD::Uniform u_empx(RD::UNIFORM_TYPE_IMAGE, 30, p_rb->get_texture(scope, SNAME("em_px")));
+				RD::Uniform u_accc(RD::UNIFORM_TYPE_IMAGE, 31, em_px_acc[2]);
+				rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi, u_gxc, u_local, u_ies, u_em, u_acca, u_accb, u_lgc, u_lgt, u_lgg, u_empx, u_accc), 1);
 			} else {
 				rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi, u_gxc, u_local, u_ies), 1);
 			}
@@ -2810,9 +3018,20 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi, u_hd), 1);
 		}
 		rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 2, u_wkeys, u_wcells), 2);
+		if (lg_live_s) {
+			// lg_mode: the light grid's refresh (trace_div bit 11: last frame's queued cells get their lists), then the pass.
+			ReflPushConstant lpc = pc;
+			lpc.trace_div = pc.trace_div | (1u << 11);
+			rd->compute_list_set_push_constant(cl, &lpc, sizeof(ReflPushConstant));
+			rd->compute_list_dispatch_threads(cl, 256, MAX(1u, lg_slots / 256u), 1);
+			rd->compute_list_add_barrier(cl);
+		}
 		rd->compute_list_set_push_constant(cl, &pc, sizeof(ReflPushConstant));
 		rd->compute_list_dispatch_threads(cl, tsize.x, tsize.y, 1);
 		rd->compute_list_end();
+		if (lg_live_s && _p("ddgi_stats_every", 0.0f) > 0.0f && lg_frame % 30u == 0u) {
+			rd->buffer_get_data_async(lg_grid_buffer, callable_mp_static(&RealismGI::_lg_counts_cb), 0, 64);
+		}
 	}
 	if (gx_counting) {
 		rd->buffer_get_data_async(gx_count_buffer, callable_mp_static(&RealismGI::_gx_counts_cb).bind(double(p_in.directional_light_count), double(stats.rays)), 0, 16);
@@ -2889,6 +3108,87 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		}
 	}
 	rd->compute_list_end();
+	// em_px_filter (em_pixel v2 step 3, with em_px_after_ao; 0 = the raw term, 1 = its own history, 2 = history + two small
+	// edge-stopping steps): the pixel term's own history at the internal resolution (the depth-aware upsample from the
+	// trace resolution happens in the temporal pass), no neighbourhood clamp, change test, cap em_px_hist_cap.
+	const int em_filter = CLAMP(int(_p("em_px_filter", 0.0f)), 0, 2);
+	if (wc_screen && em_px_tex.is_valid() && em_filter > 0 && em_temporal_pipeline.is_valid()) {
+		const uint32_t usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+		const StringName es = SNAME("realism_em_px"); // its own scope: cleared and rebuilt on a size change
+		if (!p_rb->has_texture(es, SNAME("em_hist_a")) || p_rb->get_texture_format(es, SNAME("em_hist_a")).width != uint32_t(size.x) || p_rb->get_texture_format(es, SNAME("em_hist_a")).height != uint32_t(size.y)) {
+			p_rb->clear_context(es);
+			for (const char *name : { "em_hist_a", "em_hist_b", "em_den_a", "em_den_b" }) {
+				RID t = p_rb->create_texture(es, StringName(name), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size, 1, 1, true);
+				rd->texture_clear(t, Color(0, 0, 0, 0), 0, 1, 0, 1);
+			}
+			for (const char *name : { "em_mom_a", "em_mom_b" }) {
+				RID t = p_rb->create_texture(es, StringName(name), RD::DATA_FORMAT_R32G32B32A32_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size, 1, 1, true);
+				rd->texture_clear(t, Color(0, 0, 0, 0), 0, 1, 0, 1);
+			}
+		}
+		em_px_frame++;
+		const bool odd = (em_px_frame & 1) != 0;
+		RID h_prev = p_rb->get_texture(es, odd ? SNAME("em_hist_a") : SNAME("em_hist_b"));
+		RID h_cur = p_rb->get_texture(es, odd ? SNAME("em_hist_b") : SNAME("em_hist_a"));
+		RID m_prev = p_rb->get_texture(es, odd ? SNAME("em_mom_a") : SNAME("em_mom_b"));
+		RID m_cur = p_rb->get_texture(es, odd ? SNAME("em_mom_b") : SNAME("em_mom_a"));
+		RID d_a = p_rb->get_texture(es, SNAME("em_den_a"));
+		RID d_b = p_rb->get_texture(es, SNAME("em_den_b"));
+		auto em_set0 = [&](int p_index) -> RID {
+			RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, p_depth }));
+			RD::Uniform u_nr(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest, p_normal_roughness }));
+			RD::Uniform u_frame(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 2, frame_ubo);
+			return cache->get_cache(refl_shader.version_get_shader(refl_version, p_index), 0, u_depth, u_nr, u_frame);
+		};
+		ReflPushConstant epc = pc;
+		epc.step_size = CLAMP(int(_p("em_px_hist_cap", 12.0f)), 1, 255);
+		epc.denoise_scale = MAX(_p("em_px_change", 3.0f), 0.0f);
+		const bool em_acc_on = _p("em_px_acc", 0.0f) > 0.5f;
+		const uint32_t em_lum_off = _p("em_px_dn_lum", 1.0f) > 0.5f ? 0u : 2u; // em_px_dn_lum 0: the small passes without the luminance term
+		epc.last_step = em_acc_on ? 1u : 0u; // EM_PX flags (pad0): bit 0 accumulate, bit 1 no luminance term
+		RENDER_TIMESTAMP("Realism em_pixel Filter");
+		RD::ComputeListID ecl = rd->compute_list_begin();
+		{
+			const int idx = 2 * REFL_MAX + 2 + SP_PASS_MAX;
+			RID sh = refl_shader.version_get_shader(refl_version, idx);
+			RD::Uniform u_cur(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, em_px_tex }));
+			RD::Uniform u_hp(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest, h_prev }));
+			RD::Uniform u_ho(RD::UNIFORM_TYPE_IMAGE, 2, h_cur);
+			RD::Uniform u_mp(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ nearest, m_prev }));
+			RD::Uniform u_mo(RD::UNIFORM_TYPE_IMAGE, 4, m_cur);
+			RD::Uniform u_ah(RD::UNIFORM_TYPE_IMAGE, 5, em_px_acc[4]); // em_px_acc (debug): the history's sums (1 x 1 while off)
+			rd->compute_list_bind_compute_pipeline(ecl, em_temporal_pipeline);
+			rd->compute_list_bind_uniform_set(ecl, em_set0(idx), 0);
+			rd->compute_list_bind_uniform_set(ecl, cache->get_cache(sh, 1, u_cur, u_hp, u_ho, u_mp, u_mo, u_ah), 1);
+			rd->compute_list_set_push_constant(ecl, &epc, sizeof(ReflPushConstant));
+			rd->compute_list_dispatch_threads(ecl, size.x, size.y, 1);
+			rd->compute_list_add_barrier(ecl);
+		}
+		RID em_out = h_cur;
+		if (em_filter == 2) {
+			const int idx = 2 * REFL_MAX + 3 + SP_PASS_MAX;
+			RID sh = refl_shader.version_get_shader(refl_version, idx);
+			rd->compute_list_bind_compute_pipeline(ecl, em_denoise_pipeline);
+			rd->compute_list_bind_uniform_set(ecl, em_set0(idx), 0);
+			const RID src[2] = { h_cur, d_a };
+			const RID dst[2] = { d_a, d_b };
+			for (int i = 0; i < 2; i++) {
+				RD::Uniform u_in(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, src[i] }));
+				RD::Uniform u_out(RD::UNIFORM_TYPE_IMAGE, 1, dst[i]);
+				RD::Uniform u_mi(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ nearest, m_cur }));
+				RD::Uniform u_af(RD::UNIFORM_TYPE_IMAGE, 3, em_px_acc[3]); // em_px_acc (debug): the output's sums (1 x 1 while off)
+				rd->compute_list_bind_uniform_set(ecl, cache->get_cache(sh, 1, u_in, u_out, u_mi, u_af), 1);
+				epc.step_size = 1 << i;
+				epc.last_step = ((i == 1 && em_acc_on) ? 1u : 0u) | em_lum_off;
+				rd->compute_list_set_push_constant(ecl, &epc, sizeof(ReflPushConstant));
+				rd->compute_list_dispatch_threads(ecl, size.x, size.y, 1);
+				rd->compute_list_add_barrier(ecl);
+			}
+			em_out = d_b;
+		}
+		rd->compute_list_end();
+		em_px_tex = em_out; // the scene shader's binding 53 (internal resolution)
+	}
 	if (Realism *rs = Realism::get_singleton()) {
 		rs->set_stat(p_gather ? "rtg_width" : "rtr_width", tsize.x);
 		rs->set_stat(p_gather ? "rtg_height" : "rtr_height", tsize.y);

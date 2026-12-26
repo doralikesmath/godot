@@ -75,7 +75,11 @@ float em_pdf(uint inst, uint prim, vec3 x_prev, vec3 hitp) { // x_prev: the prev
 	vec3 nl = cross(e.e1.xyz, e.e2.xyz);
 	float nlen = length(nl);
 	float cl = nlen > 1e-12 ? abs(dot(nl / nlen, dir)) : 0.0;
+#ifdef LG_ON
+	return cl > 1e-4 ? lg_mix_area_pdf(i, e.sel.z) * t * t / cl : 0.0; // lg_mode: the light grid's mixture (realism_lg_inc.glsl)
+#else
 	return cl > 1e-4 ? e.sel.z * t * t / cl : 0.0;
+#endif
 }
 
 float em_mis(float a, float b) { // power heuristic, a = this strategy's pdf (x its sample count), b = the other's

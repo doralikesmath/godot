@@ -275,11 +275,26 @@ private:
 	void _hm_material(RID p_material, HMRecord &r_rec);
 	LocalVector<EmTri> em_tris; // 0-based here; uploaded after a header element
 	RID em_buffer;
-	RID em_px_acc[2]; // em_px_acc (debug): float sums of the raw pixel term (a) and the screen result (b)
+	RID em_px_acc[5]; // em_px_acc (debug): float sums of the raw pixel term (a), the screen result (b), source luminance and its square (c), em_px_filter 2 output (f), its history pass output (h)
 	Size2i em_px_acc_size;
 	float em_px_acc_value = 0.0f;
 	uint32_t em_px_acc_frames = 0;
 	void _em_px_acc_prepare(const Size2i &p_size);
+	// lg_mode (realism_lg_inc.glsl): emitter clusters (<= 64 consecutive triangles of one record), the triangles' cluster
+	// and cumulative probability inside it, and the grid (allocated while lg_mode is on, released when off).
+	RID lg_clusters_buffer;
+	RID lg_tri_buffer;
+	RID lg_grid_buffer;
+	RID em_px_tex; // em_px_after_ao: the pixel term's own texture this frame (null while off)
+	uint32_t lg_clusters_capacity = 0;
+	uint32_t lg_tri_capacity = 0;
+	uint32_t lg_cluster_count = 0;
+	uint32_t lg_slots = 0;
+	uint32_t lg_frame = 0;
+	bool lg_clear = true;
+	void _lg_build_clusters(const LocalVector<float> &p_weight);
+	bool _lg_prepare();
+	static void _lg_counts_cb(const PackedByteArray &p_data);
 	RID sky_buffer; // rt_ref_sky_ris / rt_spec_sky_ris: the sky's importance table (realism_rt_reflections.glsl SkyTable)
 	uint32_t em_capacity = 0;
 	HashMap<RID, EmGrid> em_grids;
@@ -404,6 +419,9 @@ private:
 	// (0 = diffuse / the gather slot, 1 = specular / the reflection slot) the accumulation's camera, params serial and
 	// frame count.
 	RID ref_pipeline;
+	RID em_temporal_pipeline; // em_px_filter (em_pixel v2 step 3): the pixel term's history (EM_PX MODE_TEMPORAL)
+	RID em_denoise_pipeline; // its small edge-stopping steps (EM_PX MODE_DENOISE)
+	uint64_t em_px_frame = 0;
 	// rt_ref_mode state per render-buffer set and signal (the main view's mean must not restart when a reflection probe
 	// or another viewport renders with its own camera in between).
 	struct RefState {
@@ -496,6 +514,7 @@ public:
 	RID get_normals_buffer() const { return normals_buffer; }
 	// wc_screen: the world cache's screen pass replaces the gather's rays (render_gather then reads the cache).
 	bool wc_screen_active() const { return wc_active && wc_screen_pipeline.is_valid(); }
+	RID get_em_px_texture() const { return em_px_tex; } // em_px_after_ao (render_forward_clustered: scene binding 53)
 	// M0: gx_mode (0 off; 1 arm P, the per-pixel gather; 2 arm S, reserved until build 1b and treated as off). With it on
 	// the gather runs (whatever ddgi_gather is) and the world cache's screen pass doesn't.
 	int gx_mode() const;

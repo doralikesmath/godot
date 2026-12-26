@@ -2539,6 +2539,16 @@ void fragment_shader(in SceneData scene_data) {
 			ambient_light += ssil.rgb * albedo.rgb;
 		}
 
+		// Realism fork (em_px_after_ao): the emitters' per-pixel direct light, its own signal (black when off), added after
+		// AO and SSIL: its visibility is ray traced, so screen-space occlusion must not darken it again.
+		if (bool(scene_data.flags & SCENE_DATA_FLAGS_REALISM_RT_GATHER)
+#ifdef USE_LIGHTMAP
+				&& !bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP)
+#endif
+		) {
+			ambient_light += textureLod(sampler2D(realism_em_px, SAMPLER_LINEAR_CLAMP), screen_uv, 0.0).rgb * albedo.rgb;
+		}
+
 		//process ssr
 		if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_SSR)) {
 			bool resolve_ssr = bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_RESOLVE_SSR);

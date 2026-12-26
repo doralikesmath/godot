@@ -342,6 +342,15 @@ layout(set = 1, binding = 22) uniform texture2D hm_textures[MAX_HIT_TEXTURES];
 #else
 #define EM_LIGHT_BASE(m_inst) (gi_records.data[m_inst].flags >> 8u)
 #endif
+// lg_mode: the light grid, one half of a defensive mixture with power sampling (REF_PT: every path vertex; WC_SCREEN:
+// em_pixel's candidates at the first surface). Its refresh is a dispatch of the same pass with trace_div bit 11.
+#define LG_ON
+#define LG_REFRESH
+#define LG_CLUSTERS_BINDING 27
+#define LG_TRI_BINDING 28
+#define LG_GRID_BINDING 29
+#define LG_CAMERA (frame.cam_to_world[3].xyz)
+#include "../realism_lg_inc.glsl"
 #include "../realism_em_inc.glsl"
 #endif
 #ifdef REF_PT
@@ -381,6 +390,15 @@ layout(set = 1, binding = 20) uniform texture2D sp_atlas_in; // SP_INTEGRATE: th
 layout(set = 1, binding = 0) uniform sampler2D current_noisy;
 layout(set = 1, binding = 1) uniform sampler2D history_prev;
 layout(rgba16f, set = 1, binding = 2) uniform restrict writeonly image2D history_out;
+#ifdef EM_PX
+// em_px_filter (em_pixel v2 step 3): the pixel term's own history. current_noisy = the screen pass's em_px (trace
+// resolution, a = linear depth, 0 = not written); history rgb = mean, a = short running mean of luminance (change test);
+// moments (rgba32f) = (M1, M2, history length, linear depth).
+layout(set = 1, binding = 3) uniform sampler2D em_mom_prev;
+layout(rgba32f, set = 1, binding = 4) uniform restrict writeonly image2D em_mom_out;
+layout(rgba32f, set = 1, binding = 5) uniform restrict image2D em_acc_h; // em_px_acc (debug): sums of the history's output
+// EM_PX passes: params.pad0 bit 0 = em_px_acc sums on (denoise: its last step), bit 1 = em_px_dn_lum 0 (no luminance term)
+#endif
 #ifndef GATHER
 layout(set = 1, binding = 3) uniform sampler2D moments_prev; // rt_spec_denoise: (M1, M2, history length, linear depth)
 layout(rgba32f, set = 1, binding = 4) uniform restrict writeonly image2D moments_out;
@@ -432,6 +450,10 @@ vec4 hist_cr(vec2 q) {
 #ifdef MODE_DENOISE
 layout(set = 1, binding = 0) uniform sampler2D denoise_in;
 layout(rgba16f, set = 1, binding = 1) uniform restrict writeonly image2D denoise_out;
+#ifdef EM_PX
+layout(set = 1, binding = 2) uniform sampler2D em_mom_in; // em_px_filter: the temporal pass's moments (variance, length)
+layout(rgba32f, set = 1, binding = 3) uniform restrict image2D em_acc_f; // em_px_acc (debug): sums of the filter's output
+#endif
 #ifndef GATHER
 layout(set = 1, binding = 2) uniform sampler2D hit_dist_in; // the trace's ray lengths (trace resolution)
 #endif
@@ -696,44 +718,6 @@ vec3 ref_emission(uint inst, uint prim, vec2 bary) {
 	return h.emission * textureLod(sampler2D(hm_textures[nonuniformEXT(h.emission_tex)], mask_sampler), uv, 0.0).rgb;
 }
 
-// One light sample on the emissive triangles (alias table, uniform point on the triangle): direction, distance, the
-// point's emission (before the exposure gain) and the solid-angle pdf. Emitters shine from both sides, as hits see them.
-bool em_sample(vec3 x, inout uint seed, out vec3 l, out float dist, out vec3 le, out float pdf_sa, out uvec2 s_inst, out vec3 s_pos) {
-	s_inst = uvec2(0xFFFFFFFFu);
-	s_pos = x;
-	l = vec3(0.0, 0.0, 1.0);
-	dist = 0.0;
-	le = vec3(0.0);
-	pdf_sa = 0.0;
-	uint cnt = em_count();
-	uint i = min(uint(ref_rand(seed) * float(cnt)), cnt - 1u);
-	EmTri t = em_tris.data[1u + i];
-	if (ref_rand(seed) >= t.sel.x) {
-		i = min(floatBitsToUint(t.sel.y), cnt - 1u);
-		t = em_tris.data[1u + i];
-	}
-	float r1 = sqrt(ref_rand(seed));
-	float r2 = ref_rand(seed);
-	vec2 b = vec2(r1 * (1.0 - r2), r1 * r2);
-	s_pos = t.p0.xyz + t.e1.xyz * b.x + t.e2.xyz * b.y;
-	vec3 d = s_pos - x;
-	float d2 = dot(d, d);
-	vec3 nl = cross(t.e1.xyz, t.e2.xyz);
-	float nlen = length(nl);
-	if (d2 < 1e-8 || nlen < 1e-12 || t.sel.z <= 0.0) {
-		return false;
-	}
-	dist = sqrt(d2);
-	l = d / dist;
-	float cl = abs(dot(nl / nlen, l));
-	if (cl < 1e-4) {
-		return false;
-	}
-	pdf_sa = t.sel.z * d2 / cl;
-	s_inst = uvec2(floatBitsToUint(t.p0.w), 1u + i); // the record and the table index (never a coincident copy)
-	le = ref_emission(s_inst.x, floatBitsToUint(t.e1.w), b);
-	return dot(le, le) > 0.0;
-}
 
 #endif // REF_PT (reopened below)
 #if defined(REF_PT) || defined(WC_SCREEN)
@@ -749,6 +733,24 @@ uint em_px_pcg(inout uint s) {
 #endif
 #include "../realism_em_sample_inc.glsl" // once for both variants (see the emitter table above)
 #endif
+#ifdef REF_PT
+// One light sample on the emissive triangles through em_cand (the power table, or with lg_mode the light grid's mixture,
+// so its pdf is the one em_pdf gives the MIS partner): direction, distance, the point's emission (before the exposure
+// gain) and the solid-angle pdf. Emitters shine from both sides, as hits see them.
+bool em_sample(vec3 x, inout uint seed, out vec3 l, out float dist, out vec3 le, out float pdf_sa, out uvec2 s_inst, out vec3 s_pos) {
+	dist = 0.0;
+	le = vec3(0.0);
+	float lmean;
+	uint prim;
+	vec2 b;
+	if (!em_cand(x, seed, l, pdf_sa, lmean, s_inst, s_pos, prim, b)) {
+		return false;
+	}
+	dist = distance(s_pos, x);
+	le = ref_emission(s_inst.x, prim, b); // s_inst: the record and the table index (never a coincident copy)
+	return dot(le, le) > 0.0;
+}
+#endif
 #ifdef WC_SCREEN
 // em_pixel: per-pixel direct light from the emitter table at the screen pass (design ue-parity research/
 // 2026-12-25-pixel-emitter-design.md): em_nee_m light candidates by resampled importance sampling (target lum(Le) x
@@ -758,6 +760,10 @@ uint em_px_pcg(inout uint s) {
 // result rgb, share of valid candidates within 1 m of the pixel).
 layout(rgba32f, set = 1, binding = 24) uniform restrict image2D em_px_acc_a;
 layout(rgba32f, set = 1, binding = 25) uniform restrict image2D em_px_acc_b;
+// em_px_after_ao (WC_FLAG_EM_PX_SEP): the pixel term x coverage x view scale at the trace resolution, its own signal; the
+// scene shader adds it x albedo after AO and SSIL (which would otherwise darken light whose visibility is traced).
+layout(rgba16f, set = 1, binding = 30) uniform restrict writeonly image2D em_px_out;
+layout(rgba32f, set = 1, binding = 31) uniform restrict image2D em_px_acc_c; // em_px_acc: (lum, lum^2) of the raw pixel term
 float em_px_near = 0.0; // share of this call's valid candidates within 1 m (em_px_acc)
 
 // The emitters' direct irradiance / pi at x (normal n), in the GI volume's units (as the cells' E_ind).
@@ -767,6 +773,9 @@ vec3 em_px_direct(vec3 x, vec3 n, float bias, uint seed) {
 		return vec3(0.0);
 	}
 	vec3 o = x + n * bias;
+	if ((ddgi.wc_a.x & WC_FLAG_LG) != 0u) {
+		lg_bind(x, n, false); // lg_mode: the pixel's light-grid cell (em_cand's mixture)
+	}
 	float wsum = 0.0;
 	float nnear = 0.0;
 	float nvalid = 0.0;
@@ -1002,7 +1011,11 @@ bool sky_visible(vec3 o, vec3 d, float tmax) {
 
 void ref_main() {
 	if ((uint(params.step_size) & 0xFFu) == 0u) {
-		sky_build(); // spp 0: the sky table (one 8 x 8 group)
+		if ((params.trace_div & (1u << 11u)) != 0u) {
+			lg_refresh(); // spp 0 + trace_div bit 11: the light grid's queued cells
+		} else {
+			sky_build(); // spp 0: the sky table (one 8 x 8 group)
+		}
 		return;
 	}
 	// rt_spec_rt (step_size bit 27): the real-time specular signal from this same estimator (one sample per traced pixel
@@ -1179,6 +1192,9 @@ void ref_main() {
 	const float s_far = (src_off & 32u) != 0u ? 0.0 : 1.0;
 	for (uint s = 0u; s < spp; s++) {
 		uint seed = ref_hash(uint(p.x) * 1973u + uint(p.y) * 9277u + (params.frame_index * 4u + s) * 26699u + (spec ? 0x51ed27u : 0u));
+		if ((ddgi.wc_a.x & WC_FLAG_LG) != 0u) {
+			lg_bind(world_pos, ng, false); // the first surface's light-grid cell (em_cand / em_pdf below)
+		}
 		vec3 dir;
 		vec3 w0 = vec3(1.0); // the first direction's weight (rt_ref_exact: F x G2 / G1; 0: no sample)
 		float spread; // the ray cone's spread (radians) for the texture LOD
@@ -1486,6 +1502,9 @@ void ref_main() {
 				wem = pl > 0.0 ? (em_dbg == 1u || em_dbg == 3u ? 0.0 : (em_dbg == 2u ? 1.0 : em_mis(pdf_prev, float(EM_K) * pl))) : 1.0;
 			}
 			L += T * m.emission * (gain * hit_emit * wem * s_hem);
+			if ((ddgi.wc_a.x & WC_FLAG_LG) != 0u) {
+				lg_bind(hit, gn, true); // after the hit's MIS pdfs (measured in x_prev's cell), before its light samples
+			}
 			// The continuation's lobe choice (also the light samples' MIS pdf): GGX (VNDF) with probability ~ the Fresnel
 			// share, else cosine-weighted diffuse.
 			vec3 fv = ref_fresnel(f0, dot(ns, vv));
@@ -1980,6 +1999,12 @@ void main() {
 	sp_main();
 	return;
 #endif
+#ifdef WC_SCREEN
+	if ((params.trace_div & (1u << 11u)) != 0u) {
+		lg_refresh(); // lg_mode: the light grid's queued cells (a dispatch of this pass before the screen pass)
+		return;
+	}
+#endif
 	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 #ifdef MODE_TRACE
 	ivec2 tp = p;
@@ -2018,8 +2043,12 @@ void main() {
 		vec3 vol = frame.misc.w > 0.5 ? ddgi_sample_irradiance(world_pos, n, v).rgb : vec3(0.0);
 		// wc_screen_distance: beyond the range the volume alone (no cells claimed), faded over its last 20 %.
 		float range_w = 1.0 - smoothstep(0.8 * ddgi.wc_e.y, ddgi.wc_e.y, lin_depth);
+		const bool em_sep = (ddgi.wc_a.x & WC_FLAG_EM_PX_SEP) != 0u;
 		if (range_w <= 0.0) {
 			imageStore(out_radiance, tp, vec4(vol * DDGI_VIEW_SCALE(ddgi), lin_depth));
+			if (em_sep) {
+				imageStore(em_px_out, tp, vec4(0.0));
+			}
 			return;
 		}
 		int own;
@@ -2050,12 +2079,22 @@ void main() {
 			// em_pixel: the cells hold the rest; the emitters' direct part per pixel where they are used (the volume
 			// beyond keeps its own, which contains it).
 			em_raw = em_px_direct(world_pos, n, max(0.01, 0.002 * lin_depth), uint(p.x) * 0x9e3779b9u ^ uint(p.y) * 0x85ebca6bu ^ (ddgi.wc_a.z * 0xc2b2ae35u));
-			res += cw * em_raw;
+			if ((ddgi.wc_a.x & WC_FLAG_EM_PX_MUTE) != 0u) {
+				em_raw = vec3(0.0); // test: computed (the light grid keeps learning), not used
+			}
+			if (!em_sep) {
+				res += cw * em_raw;
+			}
+		}
+		if (em_sep) {
+			imageStore(em_px_out, tp, vec4(cw * em_raw * DDGI_VIEW_SCALE(ddgi), lin_depth)); // a: the filter's depth test
 		}
 		res *= DDGI_VIEW_SCALE(ddgi);
 		if ((ddgi.wc_a.x & WC_FLAG_EM_PX_ACC) != 0u && all(lessThan(tp, imageSize(em_px_acc_a)))) {
 			imageStore(em_px_acc_a, tp, imageLoad(em_px_acc_a, tp) + vec4(em_raw * DDGI_VIEW_SCALE(ddgi), 1.0));
 			imageStore(em_px_acc_b, tp, imageLoad(em_px_acc_b, tp) + vec4(res, em_px_near));
+			const float el = dot(em_raw * DDGI_VIEW_SCALE(ddgi), vec3(0.2126, 0.7152, 0.0722));
+			imageStore(em_px_acc_c, tp, imageLoad(em_px_acc_c, tp) + vec4(el, el * el, cw * el, 1.0)); // z: what em_px_out carries (x cw)
 		}
 		imageStore(out_radiance, tp, vec4(res, lin_depth));
 		return;
@@ -2152,6 +2191,105 @@ void main() {
 #endif // MODE_TRACE
 
 #ifdef MODE_TEMPORAL
+#ifdef EM_PX
+	{
+		// em_px_filter: the pixel term's history. Surface reprojection (the term is diffuse), the history kept where its
+		// stored depth matches; no neighbourhood min / max clamp (it would trim the lamp light again, as TAA did); a lasting
+		// change is found by a short running mean (alpha 1/4, each sample limited to the long mean + 2 sigma inside the test)
+		// against the long mean, and restarts the history at 4 frames. Length cap em_px_hist_cap (params.step_size).
+		// Trace resolution below full: the trace texels around this pixel (at their jittered positions), weighted
+		// bilinearly and by depth (no lamp light across depth edges).
+		const vec3 LW = vec3(0.2126, 0.7152, 0.0722);
+		if (sky) {
+			imageStore(history_out, p, vec4(0.0));
+			imageStore(em_mom_out, p, vec4(0.0));
+			return;
+		}
+		vec3 cur = vec3(0.0);
+		{
+			const int td = int(params.trace_div);
+			const vec2 tq = (vec2(p - trace_jitter()) + 0.5) / float(td) - 0.5; // this pixel in trace texels
+			const ivec2 t0 = ivec2(floor(tq));
+			const vec2 f = tq - vec2(t0);
+			float ws = 0.0;
+			for (int j = 0; j <= 1; j++) {
+				for (int i = 0; i <= 1; i++) {
+					const ivec2 tc = clamp(t0 + ivec2(i, j), ivec2(0), params.trace_size - 1);
+					const vec4 s = texelFetch(current_noisy, tc, 0);
+					if (s.a <= 0.0) {
+						continue;
+					}
+					float w = (i == 1 ? f.x : 1.0 - f.x) * (j == 1 ? f.y : 1.0 - f.y) + 1e-4;
+					w *= exp(-abs(s.a - lin_depth) / (0.01 * lin_depth + 0.005));
+					cur += s.rgb * w;
+					ws += w;
+				}
+			}
+			cur = ws > 1e-6 ? cur / ws : vec3(0.0);
+		}
+		const float lc = dot(cur, LW);
+		const vec3 wp = (frame.cam_to_world * vec4(view_pos, 1.0)).xyz;
+		const vec4 pcs = frame.prev_world_to_clip * vec4(wp, 1.0);
+		const vec2 q = pcs.w > 0.0 ? (pcs.xy / pcs.w) * 0.5 + 0.5 : vec2(-1.0);
+		const float hr = HIST_R;
+		bool valid = false;
+		vec4 hist = vec4(0.0), mom = vec4(0.0);
+		if (pcs.w > 0.0 && all(greaterThanEqual(q, vec2(0.0))) && all(lessThanEqual(q, vec2(1.0)))) {
+			// Bilinear over the four history texels whose stored depth matches this point's previous depth.
+			const vec2 hq = q * vec2(params.size) - 0.5;
+			const ivec2 h0 = ivec2(floor(hq));
+			const vec2 hf = hq - vec2(h0);
+			float ws = 0.0;
+			for (int j = 0; j <= 1; j++) {
+				for (int i = 0; i <= 1; i++) {
+					const ivec2 hc = clamp(h0 + ivec2(i, j), ivec2(0), params.size - 1);
+					const vec4 mq = texelFetch(em_mom_prev, hc, 0);
+					if (mq.z <= 0.0 || abs(mq.w - pcs.w) > 0.03 * pcs.w + 0.01) {
+						continue;
+					}
+					const float w = (i == 1 ? hf.x : 1.0 - hf.x) * (j == 1 ? hf.y : 1.0 - hf.y) + 1e-4;
+					hist += texelFetch(history_prev, hc, 0) * w;
+					mom += mq * w;
+					ws += w;
+				}
+			}
+			if (ws > 1e-3) {
+				hist /= ws;
+				mom /= ws;
+				hist.rgb *= hr;
+				hist.a *= hr;
+				mom.x *= hr;
+				mom.y *= hr * hr;
+				valid = true;
+			}
+		}
+		const float cap = max(float(params.step_size), 1.0);
+		float n = valid ? min(floor(mom.z + 0.5) + 1.0, cap) : 1.0;
+		float m1 = mom.x, m2 = mom.y;
+		float s_new = lc;
+		if (valid) {
+			const float sig_t = sqrt(max(m2 - m1 * m1, 0.0));
+			// The limit keeps single outliers out of the test; its floor (half the mean, 1e-4) lets a rise from a
+			// low-variance or black history through at once.
+			s_new = mix(hist.a, min(lc, m1 + max(2.0 * sig_t, 0.5 * m1) + 1e-4), 0.25);
+			const float thr = params.denoise_scale; // em_px_change (sigmas of the short mean, sigma / sqrt(7))
+			if (thr > 0.0 && mom.z >= 8.0 && abs(s_new - m1) > thr * sig_t * 0.378 + 0.02 * m1 + 1e-5) {
+				n = min(n, 4.0);
+				s_new = lc;
+			}
+		}
+		const float a = 1.0 / n;
+		const vec3 col = valid ? mix(hist.rgb, cur, a) : cur;
+		m1 = valid ? mix(m1, lc, a) : lc;
+		m2 = valid ? mix(m2, lc * lc, a) : lc * lc;
+		imageStore(history_out, p, vec4(col, s_new));
+		imageStore(em_mom_out, p, vec4(m1, m2, n, lin_depth));
+		if ((params.pad0 & 1u) != 0u && all(lessThan(p, imageSize(em_acc_h)))) {
+			imageStore(em_acc_h, p, imageLoad(em_acc_h, p) + vec4(col, 1.0));
+		}
+		return;
+	}
+#endif
 #ifndef GATHER
 	if ((params.rough_skip & RT_SPEC_DN) != 0u) {
 		// rt_spec_denoise: the temporal half of the specular denoiser (after SVGF, Schied et al. 2017, and ReBLUR's
@@ -2595,6 +2733,57 @@ void main() {
 #endif // MODE_TEMPORAL
 
 #ifdef MODE_DENOISE
+#ifdef EM_PX
+	{
+		// em_px_filter 2: one small edge-stopping step (3x3 taps at step_size) on the pixel term's history: the tangent
+		// plane (depth), the normal and the luminance, whose tolerance follows the history's variance of the mean (more
+		// blur while the history is short, little once it is long).
+		const vec3 LW = vec3(0.2126, 0.7152, 0.0722);
+		const vec4 c = texelFetch(denoise_in, p, 0);
+		if (sky) {
+			imageStore(denoise_out, p, vec4(0.0));
+			return;
+		}
+		const vec4 mc = texelFetch(em_mom_in, p, 0);
+		const vec3 nc = normal_roughness_at(p).xyz;
+		const float lcen = dot(c.rgb, LW);
+		const float var_m = max(mc.y - mc.x * mc.x, 0.0) / max(mc.z, 1.0); // variance of the history's mean
+		const float sig_l = 4.0 * sqrt(var_m) + 0.02 * lcen + 1e-5;
+		vec3 acc = c.rgb;
+		float ws = 1.0;
+		const int st = max(params.step_size, 1);
+		for (int y = -1; y <= 1; y++) {
+			for (int x = -1; x <= 1; x++) {
+				if (x == 0 && y == 0) {
+					continue;
+				}
+				const ivec2 q = p + ivec2(x, y) * st;
+				if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, params.size))) {
+					continue;
+				}
+				const float dq = texelFetch(source_depth, q, 0).r;
+				if (dq <= 0.0) {
+					continue;
+				}
+				const vec2 uq = (vec2(q) + 0.5) / vec2(params.size);
+				const float lq = -view_from_depth(uq, dq).z;
+				const float wz = exp(-abs(lq - lin_depth) / (0.01 * lin_depth * float(st) + 0.005));
+				const float wn = pow(max(dot(nc, normal_roughness_at(q).xyz), 0.0), 32.0);
+				const vec4 cq = texelFetch(denoise_in, q, 0);
+				// em_px_dn_lum 0: no luminance term (a linear filter: no darkening of a skewed noisy signal)
+				const float wl = (params.pad0 & 2u) != 0u ? 1.0 : exp(-abs(dot(cq.rgb, LW) - lcen) / sig_l);
+				const float w = wz * wn * wl * ((x == 0 || y == 0) ? 0.5 : 0.25);
+				acc += cq.rgb * w;
+				ws += w;
+			}
+		}
+		imageStore(denoise_out, p, vec4(acc / ws, c.a));
+		if ((params.pad0 & 1u) != 0u && all(lessThan(p, imageSize(em_acc_f)))) { // em_px_acc, last step: the output's sum
+			imageStore(em_acc_f, p, imageLoad(em_acc_f, p) + vec4(acc / ws, 1.0));
+		}
+		return;
+	}
+#endif
 #ifndef GATHER
 	if ((params.rough_skip & RT_SPEC_DN) != 0u) {
 		// rt_spec_denoise: one a-trous step (3x3 taps at step_size), stopped by the tangent plane, normal, roughness and

@@ -4503,6 +4503,16 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		u.append_id(realism_ies_current.is_valid() ? realism_ies_current : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE));
 		uniforms.push_back(u);
 	}
+	{
+		// Realism fork (em_px_after_ao): the emitters' per-pixel direct light for the opaque passes; black when off.
+		RD::Uniform u;
+		u.binding = 53;
+		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		const RID em_px = (realism_gi != nullptr && realism_rt_gather.is_valid()) ? realism_gi->get_em_px_texture() : RID();
+		const bool use_em_px = em_px.is_valid() && (p_render_list == RENDER_LIST_OPAQUE || p_render_list == RENDER_LIST_MOTION);
+		u.append_id(use_em_px ? em_px : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
+		uniforms.push_back(u);
+	}
 	if (realism_scene_rq) {
 		// Realism fork: the RT scene for fragment-stage ray queries (REALISM_RAY_QUERY variants only).
 		RD::Uniform u;
