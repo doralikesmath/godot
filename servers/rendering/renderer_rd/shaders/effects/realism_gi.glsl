@@ -832,8 +832,15 @@ void main() {
 	wc_cells.data[slot].meta.w = 0u; // this frame's anchor candidates
 	bool on_screen = (ddgi.wc_a.x & WC_FLAG_SCREEN) != 0u && wframe - meta.z <= ddgi.wc_b.y;
 	if (on_screen) {
-		// wc_visible_div: cells on screen relit every N frames (round-robin), new ones at once.
-		if (abs(wc_cells.data[slot].eind.a) < 0.5 || ((slot + wframe) % max(ddgi.wc_d.w >> 24u, 1u)) == 0u) {
+		atomicAdd(wc_count.data[12], 1u); // cells on screen this frame (MODE_WC_ARGS keeps it in [9] for the next frame)
+		// wc_visible_div: cells on screen relit every N frames (round-robin), new ones at once. N grows when last frame's
+		// cells on screen outnumber the list (wc_max_visible), so every cell gets its turn instead of the slots the atomic
+		// counter reaches first (cells that lose every frame would keep the light they were created with).
+		uint vdiv = max(ddgi.wc_d.w >> 24u, 1u);
+		if ((ddgi.wc_a.x & WC_FLAG_VIS_RR_OFF) == 0u) {
+			vdiv = max(vdiv, (wc_count.data[9] + ddgi.wc_d.x - 1u) / max(ddgi.wc_d.x, 1u));
+		}
+		if (abs(wc_cells.data[slot].eind.a) < 0.5 || ((slot + wframe) % vdiv) == 0u) {
 			uint i = atomicAdd(wc_count.data[0], 1u);
 			if (i < ddgi.wc_d.x) {
 				wc_list.data[i] = slot;
@@ -855,6 +862,8 @@ void main() {
 	wc_count.data[2] = nv;
 	wc_count.data[3] = no;
 	wc_count.data[8] = wc_count.data[7];
+	wc_count.data[9] = wc_count.data[12];
+	wc_count.data[12] = 0u;
 	wc_count.data[4] = max((nv + no + 63u) / 64u, 1u);
 	wc_count.data[5] = 1u;
 	wc_count.data[6] = 1u;
@@ -893,6 +902,7 @@ void main() {
 	// cache; a cell without samples is shaded inline and inserted): wc_b.x per update for cells on screen, wc_d.w bits
 	// 16-23 for the others (0: the others take the volume).
 	vec3 e = vec3(0.0);
+	vec3 em_px = vec3(0.0); // em_pixel: this update's direct emitter part (not in E_ind)
 	uint nrays = on_screen ? ddgi.wc_b.x : ((ddgi.wc_d.w >> 16u) & 0xFFu);
 	uint source = nrays > 0u ? 1u : 0u;
 	if (source == 1u) {
@@ -1036,7 +1046,11 @@ void main() {
 					em_v = vec3(0.0);
 				}
 			}
-			e += em_v * em_wsum;
+			if ((ddgi.wc_a.x & WC_FLAG_EM_PIXEL) != 0u) {
+				em_px = em_v * em_wsum; // em_pixel: kept out of E_ind (the screen adds it per pixel); L_o still has it
+			} else {
+				e += em_v * em_wsum;
+			}
 		}
 	} else if (ddgi.misc.z > 0u) {
 		e = ddgi_sample_irradiance(p, n, n).rgb * ddgi.trace.y;
@@ -1066,7 +1080,7 @@ void main() {
 	if (need_lo && rec_i < ddgi.wc_b.w) {
 		GIRecord rec = gi_records.data[rec_i];
 		// em_hit: reflected light only (every reader adds the emission of the triangle it hit).
-		vec3 lo = (gi_direct_light(p, n, seed ^ 0x9e3779b9u, gi_lightmapped(rec_i)) + eind) * rec.albedo + ((ddgi.wc_a.x & WC_FLAG_EM_HIT) != 0u ? vec3(0.0) : gi_emission(rec));
+		vec3 lo = (gi_direct_light(p, n, seed ^ 0x9e3779b9u, gi_lightmapped(rec_i)) + eind + em_px) * rec.albedo + ((ddgi.wc_a.x & WC_FLAG_EM_HIT) != 0u ? vec3(0.0) : gi_emission(rec));
 		float nl = c.lo.a;
 		float al = max(1.0 / (nl + 1.0), ddgi.wc_c.z);
 		if (ddgi.wc_c.w > 0.0) {

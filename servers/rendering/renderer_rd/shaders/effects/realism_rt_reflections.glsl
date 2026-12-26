@@ -332,10 +332,19 @@ hm_tris;
 #define MAX_HIT_TEXTURES 256
 #define HM_TRI_UINTS 10u
 layout(set = 1, binding = 22) uniform texture2D hm_textures[MAX_HIT_TEXTURES];
-// rt_ref_emitters: the emitter table (realism_em_inc.glsl).
+#endif // REF_PT (reopened below)
+#if defined(REF_PT) || defined(WC_SCREEN)
+// rt_ref_emitters (REF_PT) / em_pixel (WC_SCREEN): the emitter table (realism_em_inc.glsl). Included at one place for
+// both: the shader builder expands each include file once per shader.
 #define EM_TRIS_BINDING 23
+#ifdef REF_PT
 #define EM_LIGHT_BASE(m_inst) hm_records.data[m_inst].light_base
+#else
+#define EM_LIGHT_BASE(m_inst) (gi_records.data[m_inst].flags >> 8u)
+#endif
 #include "../realism_em_inc.glsl"
+#endif
+#ifdef REF_PT
 // rt_ref_sky_ris / rt_spec_sky_ris: the sky's importance table, rebuilt every frame by a one-group dispatch of this pass
 // (spp 0): SKY_W x SKY_H equal solid-angle cells (azimuth x height y, world space), each the luminance of ref_sky (2x2
 // samples) plus a floor of 2 % of the mean; data[0] = the total, data[1..SKY_H] the rows' cumulative distribution,
@@ -520,6 +529,7 @@ uint gx_local_shadow_rays = 0u; // shadow rays of local lights at this invocatio
 #define REALISM_HIT_EMISSION(m_rec, m_prim) (vec3(unpackHalf2x16(m_rec.emission_rg), unpackHalf2x16(m_rec.emission_b).x) * em_tex_scale(m_rec, m_prim))
 #endif
 #include "realism_hit_inc.glsl"
+
 
 #ifdef REF_PT
 // ---- rt_ref_mode: reference path tracer (design ue-parity research/2026-12-24-specular-emitter-design.md, rev 3) ----
@@ -725,8 +735,101 @@ bool em_sample(vec3 x, inout uint seed, out vec3 l, out float dist, out vec3 le,
 	return dot(le, le) > 0.0;
 }
 
+#endif // REF_PT (reopened below)
+#if defined(REF_PT) || defined(WC_SCREEN)
+#ifdef REF_PT
 #define EM_RAND(m_s) ref_rand(m_s)
-#include "../realism_em_sample_inc.glsl"
+#else
+uint em_px_pcg(inout uint s) {
+	s = s * 747796405u + 2891336453u;
+	uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+	return (w >> 22u) ^ w;
+}
+#define EM_RAND(m_s) (float(em_px_pcg(m_s) >> 8u) * (1.0 / 16777216.0))
+#endif
+#include "../realism_em_sample_inc.glsl" // once for both variants (see the emitter table above)
+#endif
+#ifdef WC_SCREEN
+// em_pixel: per-pixel direct light from the emitter table at the screen pass (design ue-parity research/
+// 2026-12-25-pixel-emitter-design.md): em_nee_m light candidates by resampled importance sampling (target lum(Le) x
+// cos / pi, light samples only) and one visibility ray; the cells then hold the rest (MODE_WC_UPDATE leaves the
+// emitters' direct share out of E_ind), so nothing is counted twice.
+// em_px_acc (debug): running sums at the trace resolution: a = (raw pixel term rgb, frames), b = (the screen pass's
+// result rgb, share of valid candidates within 1 m of the pixel).
+layout(rgba32f, set = 1, binding = 24) uniform restrict image2D em_px_acc_a;
+layout(rgba32f, set = 1, binding = 25) uniform restrict image2D em_px_acc_b;
+float em_px_near = 0.0; // share of this call's valid candidates within 1 m (em_px_acc)
+
+// The emitters' direct irradiance / pi at x (normal n), in the GI volume's units (as the cells' E_ind).
+vec3 em_px_direct(vec3 x, vec3 n, float bias, uint seed) {
+	const uint m = (ddgi.wc_a.x >> WC_EM_M_SHIFT) & 63u;
+	if (m == 0u || ddgi.extra.y <= 0.0 || em_count() == 0u) {
+		return vec3(0.0);
+	}
+	vec3 o = x + n * bias;
+	float wsum = 0.0;
+	float nnear = 0.0;
+	float nvalid = 0.0;
+	vec3 kc = vec3(0.0);
+	uvec2 ksi = uvec2(0xFFFFFFFFu);
+	vec3 ksp = vec3(0.0);
+	for (uint k = 0u; k < m; k++) {
+		vec3 cl;
+		float pl;
+		float lm;
+		uvec2 si;
+		vec3 sp;
+		uint spr;
+		vec2 sb;
+		if (!em_cand(o, seed, cl, pl, lm, si, sp, spr, sb)) {
+			continue;
+		}
+		nvalid += 1.0;
+		nnear += distance(sp, x) < 1.0 ? 1.0 : 0.0;
+		float pc = dot(n, cl) / M_PI;
+		if (pc <= 0.0) {
+			continue;
+		}
+		GIRecord r = gi_records.data[si.x];
+		if ((r.flags & 2u) != 0u) { // RECORD_FLAG_VIEW_EMISSION: diffuse GI doesn't see it
+			continue;
+		}
+		vec3 le = vec3(unpackHalf2x16(r.emission_rg), unpackHalf2x16(r.emission_b).x) * ddgi.extra.y;
+		le *= em_tex_scale(r, spr);
+		float ll = dot(le, vec3(0.2126, 0.7152, 0.0722));
+		float w = ll > 0.0 ? em_ris_w(ll * pc, float(m), pl, 0.0, 0.0) : 0.0;
+		if (w <= 0.0) {
+			continue;
+		}
+		wsum += w;
+		if (EM_RAND(seed) * wsum < w) {
+			kc = le / ll;
+			ksi = si;
+			ksp = sp;
+		}
+	}
+	em_px_near = nvalid > 0.0 ? nnear / nvalid : 0.0;
+	if (wsum <= 0.0) {
+		return vec3(0.0);
+	}
+	vec3 d = ksp - o;
+	float dist = length(d);
+	if (dist < 1e-5) {
+		return vec3(0.0);
+	}
+	rayQueryEXT q;
+	rayQueryInitializeEXT(q, tlas, gl_RayFlagsNoneEXT, 0x05, o, 0.0005, d / dist, dist * 1.002 + 0.005);
+	TRACE_QUERY(q);
+	if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+		return vec3(0.0);
+	}
+	if (!em_hit_is(uint(rayQueryGetIntersectionInstanceIdEXT(q, true)), uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)), ksi)) {
+		return vec3(0.0);
+	}
+	return kc * wsum;
+}
+#endif
+#ifdef REF_PT
 
 // The first surface's signal weight for a light direction l (rgb) and its BSDF pdf (a): cosine / pi for the diffuse
 // signal; the VNDF pdf for the specular one, x F G2 / G1 with rt_ref_exact. 0 below the shading or geometric plane.
@@ -1940,7 +2043,20 @@ void main() {
 		}
 		// Converged cells covering at least half of the bilinear footprint replace the volume.
 		vec3 cache = e.a > 1e-4 ? e.rgb / e.a : vol;
-		vec3 res = mix(vol, cache, clamp(e.a * 2.0, 0.0, 1.0) * range_w) * DDGI_VIEW_SCALE(ddgi);
+		float cw = clamp(e.a * 2.0, 0.0, 1.0) * range_w;
+		vec3 res = mix(vol, cache, cw);
+		vec3 em_raw = vec3(0.0);
+		if ((ddgi.wc_a.x & WC_FLAG_EM_PIXEL) != 0u && cw > 0.0) {
+			// em_pixel: the cells hold the rest; the emitters' direct part per pixel where they are used (the volume
+			// beyond keeps its own, which contains it).
+			em_raw = em_px_direct(world_pos, n, max(0.01, 0.002 * lin_depth), uint(p.x) * 0x9e3779b9u ^ uint(p.y) * 0x85ebca6bu ^ (ddgi.wc_a.z * 0xc2b2ae35u));
+			res += cw * em_raw;
+		}
+		res *= DDGI_VIEW_SCALE(ddgi);
+		if ((ddgi.wc_a.x & WC_FLAG_EM_PX_ACC) != 0u && all(lessThan(tp, imageSize(em_px_acc_a)))) {
+			imageStore(em_px_acc_a, tp, imageLoad(em_px_acc_a, tp) + vec4(em_raw * DDGI_VIEW_SCALE(ddgi), 1.0));
+			imageStore(em_px_acc_b, tp, imageLoad(em_px_acc_b, tp) + vec4(res, em_px_near));
+		}
 		imageStore(out_radiance, tp, vec4(res, lin_depth));
 		return;
 	}

@@ -40,6 +40,9 @@ struct DDGIParamsData {
 #define WC_FLAG_TR_OFF 256u // gi_tr_off (diagnostic): GI rays pass transmissive surfaces undimmed
 #define WC_EM_NEE_SHIFT 9u // em_nee (bits 9-10): 0 off, 1 light samples + cosine rays (MIS in the resampling), 2 rays only, 3 lights only
 #define WC_EM_M_SHIFT 11u // em_nee_m (bits 11-16): light candidates per cell update
+#define WC_FLAG_EM_PX_ACC (1u << 19) // em_px_acc (debug): the screen pass sums the raw pixel term in float (em_px_acc_a / _b)
+#define WC_FLAG_EM_PIXEL (1u << 18) // em_pixel: per-pixel direct emitter light at the screen pass; the cells keep E_ind without it
+#define WC_FLAG_VIS_RR_OFF (1u << 17) // wc_vis_rr 0 (A/B only): cells on screen over the wc_max_visible budget no longer take turns
 
 #define DDGI_FLAG_RELOCATE 1u
 #define DDGI_FLAG_CLASSIFY 2u

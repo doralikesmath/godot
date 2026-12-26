@@ -275,6 +275,11 @@ private:
 	void _hm_material(RID p_material, HMRecord &r_rec);
 	LocalVector<EmTri> em_tris; // 0-based here; uploaded after a header element
 	RID em_buffer;
+	RID em_px_acc[2]; // em_px_acc (debug): float sums of the raw pixel term (a) and the screen result (b)
+	Size2i em_px_acc_size;
+	float em_px_acc_value = 0.0f;
+	uint32_t em_px_acc_frames = 0;
+	void _em_px_acc_prepare(const Size2i &p_size);
 	RID sky_buffer; // rt_ref_sky_ris / rt_spec_sky_ris: the sky's importance table (realism_rt_reflections.glsl SkyTable)
 	uint32_t em_capacity = 0;
 	HashMap<RID, EmGrid> em_grids;

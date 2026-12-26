@@ -38,9 +38,63 @@ static float _p(const char *p_name, float p_default) {
 // only; 3: light samples only), em_nee_m light candidates per update (default 4); em_nee forces em_hit;
 // gi_tr_off 1 (diagnostic): transmissive surfaces pass the GI rays undimmed.
 static uint32_t _em_flags() {
-	const uint32_t nee = uint32_t(CLAMP(int(_p("em_nee", 0.0f)), 0, 3));
+	// em_pixel 1 (default 0): per-pixel direct emitter light at the screen pass (WC_FLAG_EM_PIXEL, bit 18); it needs the
+	// cells' emitter split, so it forces em_nee 1 when em_nee is 0.
+	const bool px = _p("em_pixel", 0.0f) > 0.5f;
+	uint32_t nee = uint32_t(CLAMP(int(_p("em_nee", 0.0f)), 0, 3));
+	if (px && nee == 0) {
+		nee = 1;
+	}
 	const uint32_t m = uint32_t(CLAMP(int(_p("em_nee_m", 4.0f)), 0, 63));
-	return ((_p("em_hit", 0.0f) > 0.5f || nee > 0) ? 64u : 0u) | (_p("em_tex", 0.0f) > 0.5f ? 128u : 0u) | (_p("gi_tr_off", 0.0f) > 0.5f ? 256u : 0u) | (nee << 9) | (nee > 0 ? (m << 11) : 0u);
+	return ((_p("em_hit", 0.0f) > 0.5f || nee > 0) ? 64u : 0u) | (_p("em_tex", 0.0f) > 0.5f ? 128u : 0u) | (_p("gi_tr_off", 0.0f) > 0.5f ? 256u : 0u) | (nee << 9) | (nee > 0 ? (m << 11) : 0u) | (px ? (1u << 18) : 0u);
+}
+
+// em_px_acc (debug, default 0): float running sums of the raw per-pixel emitter term (realism_rt_reflections.glsl
+// em_px_acc_a / _b) at the trace resolution, restarted when the value of em_px_acc changes (give each config its own
+// value); with REALISM_EMPX_DUMP=<prefix> both are written every 300 frames to <prefix><value>_a.exr / _b.exr.
+void RealismGI::_em_px_acc_prepare(const Size2i &p_size) {
+	RD *rd = RD::get_singleton();
+	const float v = _p("em_px_acc", 0.0f);
+	const Size2i want = v > 0.5f ? p_size : Size2i(1, 1);
+	if (em_px_acc[0].is_null() || em_px_acc_size != want || v != em_px_acc_value) {
+		for (RID &t : em_px_acc) {
+			if (t.is_valid()) {
+				rd->free_rid(t);
+			}
+			RD::TextureFormat tf;
+			tf.format = RD::DATA_FORMAT_R32G32B32A32_SFLOAT;
+			tf.width = want.x;
+			tf.height = want.y;
+			tf.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+			t = rd->texture_create(tf, RD::TextureView());
+			rd->texture_clear(t, Color(0, 0, 0, 0), 0, 1, 0, 1);
+		}
+		em_px_acc_size = want;
+		em_px_acc_value = v;
+		em_px_acc_frames = 0;
+	}
+	if (v <= 0.5f) {
+		return;
+	}
+	em_px_acc_frames++;
+	const String dump = OS::get_singleton()->get_environment("REALISM_EMPX_DUMP");
+	if (!dump.is_empty() && (em_px_acc_frames % 300u) == 0u) {
+		for (int i = 0; i < 2; i++) {
+			const String path = dump + itos(int64_t(v)) + (i == 0 ? "_a.exr" : "_b.exr");
+			Vector<uint8_t> d = rd->texture_get_data(em_px_acc[i], 0);
+			if (d.size() != want.x * want.y * 16) {
+				ERR_PRINT(vformat("Realism EMPX_ACC: readback of %s returned %d bytes, expected %d; not written.", path, d.size(), want.x * want.y * 16));
+				continue;
+			}
+			Ref<Image> im = Image::create_from_data(want.x, want.y, false, Image::FORMAT_RGBAF, d);
+			const Error err = im->save_exr(path, false);
+			if (err != OK) {
+				ERR_PRINT(vformat("Realism EMPX_ACC: save_exr(%s) failed (error %d).", path, int(err)));
+				continue;
+			}
+			print_line(vformat("Realism EMPX_ACC dump %s after %d frames (%dx%d)", path.get_file(), em_px_acc_frames, want.x, want.y));
+		}
+	}
 }
 
 static uint32_t _encode_oct(Vector3 p_n) {
@@ -144,7 +198,7 @@ bool RealismGI::is_supported() {
 RealismGI::~RealismGI() {
 	RD *rd = RD::get_singleton();
 	_free_volume();
-	for (RID b : { params_ubo, records_buffer, normals_buffer, local_lights_buffer, wc_keys, wc_cells, wc_list, wc_count, lm_records_buffer, lm_tris_buffer, hm_records_buffer, hm_tris_buffer, em_buffer, sky_buffer }) {
+	for (RID b : { params_ubo, records_buffer, normals_buffer, local_lights_buffer, wc_keys, wc_cells, wc_list, wc_count, lm_records_buffer, lm_tris_buffer, hm_records_buffer, hm_tris_buffer, em_buffer, sky_buffer, em_px_acc[0], em_px_acc[1] }) {
 		if (b.is_valid()) {
 			rd->free_rid(b);
 		}
@@ -1172,7 +1226,7 @@ void RealismGI::_update_records(RealismRT *p_rt) {
 		records_pending = true;
 	}
 	// Reference paths (and rt_spec_rt) read the full material at every hit; em_tex / em_nee read the emitter table.
-	const bool hm_on = _p("rt_ref_mode", 0.0f) > 0.5f || _p("rt_spec_rt", 0.0f) > 0.5f || _p("em_tex", 0.0f) > 0.5f || _p("em_nee", 0.0f) > 0.5f;
+	const bool hm_on = _p("rt_ref_mode", 0.0f) > 0.5f || _p("rt_spec_rt", 0.0f) > 0.5f || _p("em_tex", 0.0f) > 0.5f || _p("em_nee", 0.0f) > 0.5f || _p("em_pixel", 0.0f) > 0.5f;
 	if (hm_on != hm_on_built) {
 		records_pending = true;
 	}
@@ -1642,6 +1696,8 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 	const int wc_filter = wc_screen_on ? CLAMP(int(_p("wc_filter", 0.0f)), 0, 3) : 0;
 	u.wc_a[0] = wc_on ? (1u | (_p("wc_probe_hits", 0.0f) > 0.5f ? 2u : 0u) | (_p("wc_refl_hits", 0.0f) > 0.5f ? 4u : 0u) | (wc_screen_on ? 8u : 0u) | (_p("wc_hit_volume", 1.0f) > 0.5f ? 16u : 0u) | (wc_filter > 0 ? 32u : 0u)) : 0u;
 	u.wc_a[0] |= _em_flags(); // em_hit / em_tex / em_nee / gi_tr_off (read with the cache off too: hits, the reference)
+	u.wc_a[0] |= _p("em_px_acc", 0.0f) > 0.5f ? (1u << 19) : 0u; // WC_FLAG_EM_PX_ACC (debug)
+	u.wc_a[0] |= _p("wc_vis_rr", 1.0f) < 0.5f ? (1u << 17) : 0u; // WC_FLAG_VIS_RR_OFF (A/B: the pre-fix on-screen admission)
 	u.wc_a[1] = wc_capacity;
 	u.wc_a[2] = wc_frame;
 	u.wc_a[3] = uint32_t(CLAMP(int(_p("wc_evict_frames", 300.0f)), 2, 100000));
@@ -1884,6 +1940,8 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 	if (Realism *rs = Realism::get_singleton()) {
 		rs->set_stat("gi_probes", stats.probes);
 		rs->set_stat("gi_em_flags", double(_em_flags())); // em_hit 64, em_tex 128, gi_tr_off 256, em_nee << 9, em_nee_m << 11
+		rs->set_stat("gi_em_tris", stats.em_tris); // the emitter table as built (every path, not only the reference)
+		rs->set_stat("gi_em_records", stats.em_records);
 		rs->set_stat("gi_grid_x", grid_counts.x);
 		rs->set_stat("gi_grid_y", grid_counts.y);
 		rs->set_stat("gi_grid_z", grid_counts.z);
@@ -1931,6 +1989,14 @@ bool RealismGI::update(RealismRT *p_rt, const FrameInputs &p_in) {
 					rs->set_stat("wc_listed_visible", w[0]);
 					rs->set_stat("wc_listed_other", w[1]);
 					rs->set_stat("wc_slots", wc_capacity);
+					if (c.size() >= 40) { // On-screen cells (last frame) against the relight budget: cells over it take turns.
+						rs->set_stat("wc_onscreen", w[9]);
+						rs->set_stat("wc_vis_budget", wc_list_visible);
+						rs->set_stat("wc_vis_over", w[0] > wc_list_visible ? 1.0 : 0.0);
+						if (w[0] > wc_list_visible) {
+							print_line(vformat("Realism WC WARNING: %d on-screen relight candidates over the budget of %d (wc_max_visible); %d cells on screen.", w[0], wc_list_visible, w[9]));
+						}
+					}
 					print_line(vformat("Realism WC: %d live cells of %d slots, relit %d on screen + %d others (frame %d).", w[7], wc_capacity, MIN(w[0], wc_list_visible), MIN(w[1], wc_list_capacity - wc_list_visible), wc_frame));
 				}
 				// REALISM_WC_DUMP=<path prefix>: the whole table (header, keys, cells) for offline analysis.
@@ -2694,6 +2760,9 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		memcpy(&spc.last_step, &g, sizeof(float));
 		ref_dispatch(noisy, p_rb->get_texture(scope, SNAME("hitd32")), spc, tsize);
 	}
+	if (wc_screen) {
+		_em_px_acc_prepare(tsize); // em_px_acc (debug): allocation, clears and the readback happen outside any compute list
+	}
 	RD::ComputeListID cl = (gx == 2 || spec_rt) ? RD::ComputeListID() : rd->compute_list_begin();
 	if (gx != 2 && !spec_rt) {
 		const int trace_mode = wc_screen ? 2 * int(REFL_MAX) : mode_base + REFL_TRACE;
@@ -2728,7 +2797,14 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 			RD::Uniform u_local(RD::UNIFORM_TYPE_STORAGE_BUFFER, 17, local_lights_buffer.is_valid() ? local_lights_buffer : records_buffer); // gx shaded hits
 			const RID ies = p_rt->get_ies_atlas();
 			RD::Uniform u_ies(RD::UNIFORM_TYPE_TEXTURE, 18, ies.is_valid() ? ies : ts->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE));
-			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi, u_gxc, u_local, u_ies), 1);
+			if (wc_screen) { // + the emitter table (em_pixel) and the em_px_acc sums (debug)
+				RD::Uniform u_em(RD::UNIFORM_TYPE_STORAGE_BUFFER, 23, em_buffer);
+				RD::Uniform u_acca(RD::UNIFORM_TYPE_IMAGE, 24, em_px_acc[0]);
+				RD::Uniform u_accb(RD::UNIFORM_TYPE_IMAGE, 25, em_px_acc[1]);
+				rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi, u_gxc, u_local, u_ies, u_em, u_acca, u_accb), 1);
+			} else {
+				rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi, u_gxc, u_local, u_ies), 1);
+			}
 		} else {
 			RD::Uniform u_hd(RD::UNIFORM_TYPE_IMAGE, 16, p_rb->get_texture(scope, SNAME("hitd")));
 			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_tlas, u_out, u_rec, u_nrm, u_midx, u_muv, u_mrec, u_mtex, u_msamp, u_irr, u_dist, u_pd, u_lin, u_rad, u_lights, u_ddgi, u_hd), 1);
