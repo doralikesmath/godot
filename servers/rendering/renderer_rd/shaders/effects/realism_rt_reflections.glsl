@@ -1201,6 +1201,9 @@ void fg_pass(uint pass) {
 	const uint ub = (enc >> 17u) & 3u;
 	// rt_diff_jrej 0 (bit 19; test): no Jacobian ratio rejection (only the grazing guard).
 	const bool jrej = ((enc >> 19u) & 1u) == 0u;
+	// rt_diff_sp_mmax (bits 20-23; test, 0 = off): the spatial pass only where the temporal history is short (this texel's
+	// M below the value: just uncovered areas, after a cut); elsewhere the reservoir passes through.
+	const float sp_mmax = float((enc >> 20u) & 15u);
 	const float ndot = uintBitsToFloat(params.pad0); // last_step on the C++ side
 	uint seed = ref_hash(uint(tp.x) * 1973u + uint(tp.y) * 9277u + params.frame_index * 26699u + pass * 0x9e3779b9u);
 	fg_jrej = jrej;
@@ -1230,7 +1233,7 @@ void fg_pass(uint pass) {
 		}
 		return;
 	}
-	if (c.lin <= 0.0) {
+	if (c.lin <= 0.0 || (pass == 2u && sp_mmax > 0.0 && c.M >= sp_mmax)) {
 		fg_store(tp, c);
 		return;
 	}

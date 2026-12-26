@@ -3115,10 +3115,11 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		ppc.step_size = int32_t(uint32_t(dpc.step_size) & ~0xFFu); // spp 0: a pass
 		// rt_diff_unbiased (0; test): 1 = the unbiased combination (1 / Z: only candidates whose receiver could have kept the
 		// sample count, visibility rays included: k more rays per pixel in the spatial pass), 2 = 1 / Z without those rays.
-		// rt_diff_jrej 0 (test): no Jacobian ratio rejection.
+		// rt_diff_jrej 0 (test): no Jacobian ratio rejection. rt_diff_sp_mmax n (0 = off, 1-15; test): the spatial pass only
+		// where the temporal reservoir's M is below n (short history).
 		const int f_ub = CLAMP(int(_p("rt_diff_unbiased", 0.0f)), 0, 2);
 		const int f_nojr = _p("rt_diff_jrej", 1.0f) < 0.5f ? 1 : 0;
-		ppc.denoise_scale = float(CLAMP(int(_p("rt_diff_tcap", 20.0f)), 1, 255) + 256 * f_k + 2048 * CLAMP(int(_p("rt_diff_radius", 16.0f)), 1, 63) + 131072 * f_ub + 524288 * f_nojr);
+		ppc.denoise_scale = float(CLAMP(int(_p("rt_diff_tcap", 20.0f)), 1, 255) + 256 * f_k + 2048 * CLAMP(int(_p("rt_diff_radius", 16.0f)), 1, 63) + 131072 * f_ub + 524288 * f_nojr + 1048576 * CLAMP(int(_p("rt_diff_sp_mmax", 0.0f)), 0, 15));
 		const float ndot = _p("rt_diff_ndot", 0.8f);
 		memcpy(&ppc.last_step, &ndot, sizeof(float));
 		int fin = 0; // the set the resolve reads
