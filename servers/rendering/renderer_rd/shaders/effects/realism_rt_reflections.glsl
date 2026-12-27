@@ -419,6 +419,16 @@ layout(rgba16f, set = 1, binding = 2) uniform restrict writeonly image2D history
 // on it (no resampling at all); otherwise a 4x4 Catmull-Rom over the texels whose stored linear depth (dt's alpha) lies
 // within tol of prev_lin, all four channels clamped to the inner 2x2's range (no ringing). False when an inner texel fails
 // the depth test (an edge): the caller keeps its bilinear path.
+#if defined(GATHER) && !defined(EM_PX)
+// rt_diff_fasthist (rough_skip bit 25, the gather's temporal pass): a fast history (alpha 1 / N, N in bits 12-15; rgb, a =
+// linear depth) beside the slow one; the slow history is clamped to the range of the reprojected fast history's 3 x 3
+// neighbourhood (and this pixel's new fast value), widened by k sigma of it (k in bits 16-17: 0, 0.5, 1, 2), instead of
+// the 4 x 4 ring of this frame's trace texels: their min / max at one sample is biased low for a skewed signal (rare bright
+// gather hits), the fast history's much less (NRD's fast history clamping; A-SVGF's temporal gradient idea).
+layout(set = 1, binding = 3) uniform sampler2D fast_prev;
+layout(rgba16f, set = 1, binding = 4) uniform restrict writeonly image2D fast_out;
+#define GATHER_FAST 0x2000000u
+#endif
 #define GATHER_NOJIT ((uint(frame.ambient.w) & 32u) != 0u)
 #define GATHER_NOJIT_LEN ((uint(frame.ambient.w) & 128u) != 0u) // rt_gather_nojit 2: em_px's own-texel share by history length
 bool hist_sharp(sampler2D h, sampler2D dt, vec2 q, float prev_lin, float tol, out vec4 r, out bool own, out ivec2 nc) {
@@ -3169,6 +3179,50 @@ void main() {
 	vec3 result = cur;
 	vec3 world_pos = (frame.cam_to_world * vec4(view_pos, 1.0)).xyz;
 	vec4 pc = frame.prev_world_to_clip * vec4(world_pos, 1.0);
+#if defined(GATHER) && !defined(EM_PX)
+	const bool fast_on = (params.rough_skip & GATHER_FAST) != 0u;
+	vec3 hf = cur, f_lo = cur, f_hi = cur;
+	if (fast_on && pc.w > 0.0) {
+		const vec2 fuv = (pc.xy / pc.w) * 0.5 + 0.5;
+		if (all(greaterThanEqual(fuv, vec2(0.0))) && all(lessThanEqual(fuv, vec2(1.0)))) {
+			const float fpl = pc.w, ftol = 0.05 * pc.w + 0.02;
+			const float fa = 1.0 / float(max((params.rough_skip >> 12u) & 15u, 1u));
+			const uint fki = (params.rough_skip >> 16u) & 3u;
+			const float fk = fki == 0u ? 0.0 : (fki == 1u ? 0.5 : (fki == 2u ? 1.0 : 2.0));
+			const ivec2 c0 = clamp(ivec2(floor(fuv * vec2(params.size))), ivec2(0), params.size - 1);
+			vec3 s1 = vec3(0.0), s2 = vec3(0.0), lo = vec3(1e30), hi = vec3(-1e30);
+			float fn = 0.0;
+			for (int j = -1; j <= 1; j++) {
+				for (int i = -1; i <= 1; i++) {
+					const vec4 f = texelFetch(fast_prev, clamp(c0 + ivec2(i, j), ivec2(0), params.size - 1), 0);
+					if (f.a > 0.0 && abs(f.a - fpl) < ftol) {
+						s1 += f.rgb;
+						s2 += f.rgb * f.rgb;
+						lo = min(lo, f.rgb);
+						hi = max(hi, f.rgb);
+						fn += 1.0;
+					}
+				}
+			}
+			const vec4 fo = texelFetch(fast_prev, c0, 0);
+			if (fo.a > 0.0 && abs(fo.a - fpl) < ftol) {
+				hf = mix(fo.rgb, cur, fa);
+			}
+			if (fn > 0.0) {
+				const vec3 mu = s1 / fn;
+				const vec3 sd = sqrt(max(s2 / fn - mu * mu, vec3(0.0)));
+				f_lo = max(min(lo, hf) - fk * sd, vec3(0.0));
+				f_hi = max(hi, hf) + fk * sd;
+			} else {
+				f_lo = hf;
+				f_hi = hf;
+			}
+		}
+	}
+	if (fast_on) {
+		imageStore(fast_out, p, vec4(hf, lin_depth));
+	}
+#endif
 	if (pc.w > 0.0) {
 		vec2 puv = (pc.xy / pc.w) * 0.5 + 0.5;
 		if (all(greaterThanEqual(puv, vec2(0.0))) && all(lessThanEqual(puv, vec2(1.0)))) {
@@ -3197,6 +3251,11 @@ void main() {
 				if ((params.rough_skip & GX_NOCLAMP) != 0u) {
 					h = hist.rgb; // gx_clamp_p = 0
 				}
+#ifndef EM_PX
+				else if (fast_on) {
+					h = clamp(hist.rgb, f_lo, f_hi); // rt_diff_fasthist: the fast history's range
+				}
+#endif
 #else
 				// rt_refl_clip_k (default 0 = off): rough lobes traced at 1 spp hit a small bright source (a window)
 				// in few texels; the 4x4 min / max then drops it wherever none of them hit this frame, which cuts the

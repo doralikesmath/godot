@@ -2707,6 +2707,12 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 			RID t = p_rb->create_texture(scope, StringName(name), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size, 1, 1, true);
 			rd->texture_clear(t, Color(0, 0, 0, 0), 0, 1, 0, 1);
 		}
+		if (p_gather) { // rt_diff_fasthist: the gather's fast history (rgb, linear depth), ping-pong with the history
+			for (const char *name : { "fast_a", "fast_b" }) {
+				RID t = p_rb->create_texture(scope, StringName(name), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size, 1, 1, true);
+				rd->texture_clear(t, Color(0, 0, 0, 0), 0, 1, 0, 1);
+			}
+		}
 		if (!p_gather) { // rt_spec_denoise: (M1, M2, history length, linear depth)
 			for (const char *name : { "moments_a", "moments_b" }) {
 				RID t = p_rb->create_texture(scope, StringName(name), RD::DATA_FORMAT_R32G32B32A32_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size, 1, 1, true);
@@ -2890,6 +2896,12 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		pc.denoise_scale = CLAMP(_p("rt_gather_denoise", 1.0f), 0.0f, 8.0f);
 		if (diff_rt && _p("rt_diff_clamp", 1.0f) < 0.5f) {
 			pc.rough_skip |= 0x800000u; // rt_diff_clamp 0 (test): the gather's history unclamped (GX_NOCLAMP), as gx_clamp_p 0
+		} else if (diff_rt && _p("rt_diff_fasthist", 0.0f) > 0.5f) {
+			// rt_diff_fasthist 1 (test): the slow history clamped to the fast history's neighbourhood (rt_diff_fast_n frames,
+			// 4; widened by rt_diff_fast_k sigma: 0 / 0.5 / 1 / 2, default 1) instead of this frame's trace texels.
+			const float fk = _p("rt_diff_fast_k", 1.0f);
+			const uint32_t ki = fk < 0.25f ? 0u : (fk < 0.75f ? 1u : (fk < 1.5f ? 2u : 3u));
+			pc.rough_skip |= 0x2000000u | (uint32_t(CLAMP(int(_p("rt_diff_fast_n", 4.0f)), 1, 15)) << 12) | (ki << 16);
 		}
 		if (gx == 0 && wc_screen_active() && _p("wc_screen", 0.0f) > 0.5f) {
 			// The cache's screen pass is smooth (cells blended bilinearly, no ray noise): a faster history.
@@ -3291,7 +3303,9 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		rd->compute_list_bind_compute_pipeline(cl, pipelines[REFL_TEMPORAL]);
 		rd->compute_list_bind_uniform_set(cl, set0(REFL_TEMPORAL), 0);
 		if (p_gather) {
-			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_cur, u_prev, u_out), 1);
+			RD::Uniform u_fprev(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ nearest, p_rb->get_texture(scope, (pass_frame & 1) ? SNAME("fast_a") : SNAME("fast_b")) }));
+			RD::Uniform u_fout(RD::UNIFORM_TYPE_IMAGE, 4, p_rb->get_texture(scope, (pass_frame & 1) ? SNAME("fast_b") : SNAME("fast_a")));
+			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_cur, u_prev, u_out, u_fprev, u_fout), 1);
 		} else {
 			// rt_spec_denoise's moments (ping-pong with the history) and the trace's ray lengths.
 			RD::Uniform u_mprev(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear, p_rb->get_texture(scope, (pass_frame & 1) ? SNAME("moments_a") : SNAME("moments_b")) }));
