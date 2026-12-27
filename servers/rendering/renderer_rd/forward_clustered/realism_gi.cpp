@@ -2707,12 +2707,6 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 			RID t = p_rb->create_texture(scope, StringName(name), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size, 1, 1, true);
 			rd->texture_clear(t, Color(0, 0, 0, 0), 0, 1, 0, 1);
 		}
-		if (p_gather) { // rt_diff_fasthist: the gather's fast history (rgb, linear depth), ping-pong with the history
-			for (const char *name : { "fast_a", "fast_b" }) {
-				RID t = p_rb->create_texture(scope, StringName(name), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size, 1, 1, true);
-				rd->texture_clear(t, Color(0, 0, 0, 0), 0, 1, 0, 1);
-			}
-		}
 		if (!p_gather) { // rt_spec_denoise: (M1, M2, history length, linear depth)
 			for (const char *name : { "moments_a", "moments_b" }) {
 				RID t = p_rb->create_texture(scope, StringName(name), RD::DATA_FORMAT_R32G32B32A32_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size, 1, 1, true);
@@ -2806,11 +2800,9 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 			ubo.gx_ext[1] = gx_local_mode;
 		}
 		// rt_spec_denoise's settings: rt_spec_hist_max (64, rough lobes) / rt_spec_hist_min (8, near-mirror) history
-		// lengths, rt_spec_dn_sigma (4) the a-trous luminance tolerance in standard deviations of the history's mean,
-		// rt_spec_dn_debug (0; 1 history length, 2 change test / clamp / disocclusion masks), rt_spec_dn_change (3; 0 = off)
+		// lengths, rt_spec_dn_debug (0; 1 history length, 2 change test / clamp / disocclusion masks), rt_spec_dn_change (3; 0 = off)
 		// the change test's threshold in standard deviations of the short mean, rt_spec_clip_k (-1 = off) the old clamp.
 		ubo.gx_ext[2] = uint32_t(CLAMP(int(_p("rt_spec_hist_max", 64.0f)), 1, 255)) | (uint32_t(CLAMP(int(_p("rt_spec_hist_min", 8.0f)), 1, 255)) << 8) |
-				(uint32_t(CLAMP(int(Math::round(_p("rt_spec_dn_sigma", 4.0f) * 4.0f)), 1, 255)) << 16) |
 				(uint32_t(CLAMP(int(_p("rt_spec_dn_debug", 0.0f)), 0, 3)) << 24) |
 				(uint32_t(CLAMP(int(Math::round(_p("rt_spec_dn_change", 3.0f) * 4.0f)), 0, 63)) << 26);
 		// rt_spec_dn_area 1 (default 0: unproven, it misses whole-floor lamp switches in the lag test): the area change
@@ -2821,8 +2813,8 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 			// rt_spec_parallax k (0 = off); rt_spec_dn_blend 0 (default; 1 = blended virtual / surface history with the parallax cap: less floor ghost in the dolly, twice the step-to-step noise, unproven) = the earlier history choice, signalled by -1 (parallax
 			// off too). rt_refl_clip_roughness is the old path's.
 			ubo.refl_ext[1] = _p("rt_spec_dn_blend", 0.0f) > 0.5f ? MAX(_p("rt_spec_parallax", 0.5f), 0.0f) : -1.0f;
-			ubo.ambient[3] = (_p("rt_spec_dn_exact", 0.0f) > 0.5f ? 1.0f : 0.0f) + (_p("rt_spec_dn_lowvar", 0.0f) > 0.5f ? 2.0f : 0.0f) + (_p("rt_spec_dn_nojit", 2.0f) > 0.5f ? 4.0f : 0.0f) + (_p("rt_spec_dn_nojit", 2.0f) > 1.5f ? 8.0f : 0.0f) + (_p("rt_spec_dn_fpwide", 0.0f) > 0.5f ? 16.0f : 0.0f) + (_p("rt_spec_dn_nojit", 2.0f) > 2.5f ? 64.0f : 0.0f); // 3: 2 + the own-texel share by history length (bit 64)
-			// bits: rt_spec_dn_exact 1 (0, unproven), rt_spec_dn_lowvar 2 (0, unproven: SVGF short-history variance), rt_spec_dn_nojit
+			ubo.ambient[3] = (_p("rt_spec_dn_exact", 0.0f) > 0.5f ? 1.0f : 0.0f) + (_p("rt_spec_dn_nojit", 2.0f) > 0.5f ? 4.0f : 0.0f) + (_p("rt_spec_dn_nojit", 2.0f) > 1.5f ? 8.0f : 0.0f) + (_p("rt_spec_dn_fpwide", 0.0f) > 0.5f ? 16.0f : 0.0f) + (_p("rt_spec_dn_nojit", 2.0f) > 2.5f ? 64.0f : 0.0f); // 3: 2 + the own-texel share by history length (bit 64)
+			// bits: rt_spec_dn_exact 1 (0, unproven), rt_spec_dn_nojit
 			// 4 + 8 (default 2: motion without the jitter difference; narrow lobes read their own texel, wide lobes keep the
 			// bilinear sharing by the history blend's lobe weight; 1 = unjittered everywhere, grainy rough floors), rt_spec_dn_fpwide
 			// 16 (0, rejected: a-trous radius from the lobe footprint).
@@ -2896,12 +2888,6 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		pc.denoise_scale = CLAMP(_p("rt_gather_denoise", 1.0f), 0.0f, 8.0f);
 		if (diff_rt && _p("rt_diff_clamp", 1.0f) < 0.5f) {
 			pc.rough_skip |= 0x800000u; // rt_diff_clamp 0 (test): the gather's history unclamped (GX_NOCLAMP), as gx_clamp_p 0
-		} else if (diff_rt && _p("rt_diff_fasthist", 0.0f) > 0.5f) {
-			// rt_diff_fasthist 1 (test): the slow history clamped to the fast history's neighbourhood (rt_diff_fast_n frames,
-			// 4; widened by rt_diff_fast_k sigma: 0 / 0.5 / 1 / 2, default 1) instead of this frame's trace texels.
-			const float fk = _p("rt_diff_fast_k", 1.0f);
-			const uint32_t ki = fk < 0.25f ? 0u : (fk < 0.75f ? 1u : (fk < 1.5f ? 2u : 3u));
-			pc.rough_skip |= 0x2000000u | (uint32_t(CLAMP(int(_p("rt_diff_fast_n", 4.0f)), 1, 15)) << 12) | (ki << 16);
 		}
 		if (gx == 0 && wc_screen_active() && _p("wc_screen", 0.0f) > 0.5f) {
 			// The cache's screen pass is smooth (cells blended bilinearly, no ray noise): a faster history.
@@ -3303,9 +3289,7 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 		rd->compute_list_bind_compute_pipeline(cl, pipelines[REFL_TEMPORAL]);
 		rd->compute_list_bind_uniform_set(cl, set0(REFL_TEMPORAL), 0);
 		if (p_gather) {
-			RD::Uniform u_fprev(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ nearest, p_rb->get_texture(scope, (pass_frame & 1) ? SNAME("fast_a") : SNAME("fast_b")) }));
-			RD::Uniform u_fout(RD::UNIFORM_TYPE_IMAGE, 4, p_rb->get_texture(scope, (pass_frame & 1) ? SNAME("fast_b") : SNAME("fast_a")));
-			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_cur, u_prev, u_out, u_fprev, u_fout), 1);
+			rd->compute_list_bind_uniform_set(cl, cache->get_cache(sh, 1, u_cur, u_prev, u_out), 1);
 		} else {
 			// rt_spec_denoise's moments (ping-pong with the history) and the trace's ray lengths.
 			RD::Uniform u_mprev(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ linear, p_rb->get_texture(scope, (pass_frame & 1) ? SNAME("moments_a") : SNAME("moments_b")) }));
@@ -3451,6 +3435,9 @@ RID RealismGI::render_reflections(RealismRT *p_rt, const Ref<RenderSceneBuffersR
 			const int every = int(_p("ddgi_stats_every", 0.0f)); // also in app runs, which print no capture STATS line
 			if (every > 0 && (pass_frame % uint64_t(every)) == 0u) {
 				print_line(vformat("REALISM GATHER rtg_frames=%d rtg_diff_rt_frames=%d em_px_filter_frames=%d", int64_t(pass_frame), int64_t(fg_rt_frames), int64_t(em_px_filter_frames)));
+				// The switches this run actually has (test runs prove which arm they ran).
+				print_line(vformat("REALISM SWITCHES rt_diff_rt=%s rt_diff_temporal=%s rt_diff_spatial=%s rt_diff_unbiased=%s rt_diff_clamp=%s rt_spec_rt=%s rt_spec_denoise=%s rt_spec_hist_max=%s",
+						_p("rt_diff_rt", 0.0f), _p("rt_diff_temporal", 0.0f), _p("rt_diff_spatial", 0.0f), _p("rt_diff_unbiased", 0.0f), _p("rt_diff_clamp", 1.0f), _p("rt_spec_rt", 0.0f), _p("rt_spec_denoise", 0.0f), _p("rt_spec_hist_max", 64.0f)));
 			}
 		}
 	}

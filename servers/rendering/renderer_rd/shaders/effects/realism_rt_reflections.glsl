@@ -419,16 +419,6 @@ layout(rgba16f, set = 1, binding = 2) uniform restrict writeonly image2D history
 // on it (no resampling at all); otherwise a 4x4 Catmull-Rom over the texels whose stored linear depth (dt's alpha) lies
 // within tol of prev_lin, all four channels clamped to the inner 2x2's range (no ringing). False when an inner texel fails
 // the depth test (an edge): the caller keeps its bilinear path.
-#if defined(GATHER) && !defined(EM_PX)
-// rt_diff_fasthist (rough_skip bit 25, the gather's temporal pass): a fast history (alpha 1 / N, N in bits 12-15; rgb, a =
-// linear depth) beside the slow one; the slow history is clamped to the range of the reprojected fast history's 3 x 3
-// neighbourhood (and this pixel's new fast value), widened by k sigma of it (k in bits 16-17: 0, 0.5, 1, 2), instead of
-// the 4 x 4 ring of this frame's trace texels: their min / max at one sample is biased low for a skewed signal (rare bright
-// gather hits), the fast history's much less (NRD's fast history clamping; A-SVGF's temporal gradient idea).
-layout(set = 1, binding = 3) uniform sampler2D fast_prev;
-layout(rgba16f, set = 1, binding = 4) uniform restrict writeonly image2D fast_out;
-#define GATHER_FAST 0x2000000u
-#endif
 #define GATHER_NOJIT ((uint(frame.ambient.w) & 32u) != 0u)
 #define GATHER_NOJIT_LEN ((uint(frame.ambient.w) & 128u) != 0u) // rt_gather_nojit 2: em_px's own-texel share by history length
 bool hist_sharp(sampler2D h, sampler2D dt, vec2 q, float prev_lin, float tol, out vec4 r, out bool own, out ivec2 nc) {
@@ -2818,21 +2808,6 @@ void main() {
 			}
 		}
 		vec3 mu = sc > 0.0 ? s1 / sc : cur;
-		const bool lowvar = (uint(frame.ambient.w) & 2u) != 0u; // rt_spec_dn_lowvar
-		float ws1 = 0.0, ws2 = 0.0, wsc = 0.0;
-		if (lowvar) {
-			for (int y = -2; y <= 2; y++) {
-				for (int x = -2; x <= 2; x++) {
-					vec4 s = texelFetch(current_noisy, clamp(tc + ivec2(x, y) * 2, ivec2(0), params.trace_size - 1), 0);
-					if (s.a > 0.0 && abs(s.a - lin_depth) < 0.02 * lin_depth + 0.01) {
-						float l = dot(s.rgb, vec3(0.2126, 0.7152, 0.0722));
-						ws1 += l;
-						ws2 += l * l;
-						wsc += 1.0;
-					}
-				}
-			}
-		}
 		vec3 sd = sc > 0.0 ? sqrt(max(s2 / sc - mu * mu, vec3(0.0))) : vec3(0.0);
 		float lc = dot(cur, LW);
 		// Reprojection: the surface's own motion (rough lobes), or the reflected image's (glossy: the point the reflection
@@ -3009,14 +2984,6 @@ void main() {
 		m2 = valid ? mix(m2, lc * lc, a) : lc * lc;
 		float ls = dot(sd, LW);
 		float var = n >= 4.0 ? max(m2 - m1 * m1, 0.0) : ls * ls;
-		if (lowvar && wsc > 1.0) {
-			// rt_spec_dn_lowvar: count-weighted pool of the temporal (n samples) and wide spatial (wsc samples) variances.
-			float var_t = (valid && n >= 2.0) ? max(m2 - m1 * m1, 0.0) : 0.0;
-			float mws = ws1 / wsc;
-			float var_s = max(ws2 / wsc - mws * mws, 0.0) * wsc / (wsc - 1.0);
-			float nt = (valid && n >= 2.0) ? n : 0.0;
-			var = (nt * var_t + wsc * var_s) / (nt + wsc);
-		}
 		uint dbg = (frame.gx_ext.z >> 24u) & 3u;
 		if (dbg == 1u) {
 			col = vec3(n / max(hmax, 1.0));
@@ -3179,50 +3146,6 @@ void main() {
 	vec3 result = cur;
 	vec3 world_pos = (frame.cam_to_world * vec4(view_pos, 1.0)).xyz;
 	vec4 pc = frame.prev_world_to_clip * vec4(world_pos, 1.0);
-#if defined(GATHER) && !defined(EM_PX)
-	const bool fast_on = (params.rough_skip & GATHER_FAST) != 0u;
-	vec3 hf = cur, f_lo = cur, f_hi = cur;
-	if (fast_on && pc.w > 0.0) {
-		const vec2 fuv = (pc.xy / pc.w) * 0.5 + 0.5;
-		if (all(greaterThanEqual(fuv, vec2(0.0))) && all(lessThanEqual(fuv, vec2(1.0)))) {
-			const float fpl = pc.w, ftol = 0.05 * pc.w + 0.02;
-			const float fa = 1.0 / float(max((params.rough_skip >> 12u) & 15u, 1u));
-			const uint fki = (params.rough_skip >> 16u) & 3u;
-			const float fk = fki == 0u ? 0.0 : (fki == 1u ? 0.5 : (fki == 2u ? 1.0 : 2.0));
-			const ivec2 c0 = clamp(ivec2(floor(fuv * vec2(params.size))), ivec2(0), params.size - 1);
-			vec3 s1 = vec3(0.0), s2 = vec3(0.0), lo = vec3(1e30), hi = vec3(-1e30);
-			float fn = 0.0;
-			for (int j = -1; j <= 1; j++) {
-				for (int i = -1; i <= 1; i++) {
-					const vec4 f = texelFetch(fast_prev, clamp(c0 + ivec2(i, j), ivec2(0), params.size - 1), 0);
-					if (f.a > 0.0 && abs(f.a - fpl) < ftol) {
-						s1 += f.rgb;
-						s2 += f.rgb * f.rgb;
-						lo = min(lo, f.rgb);
-						hi = max(hi, f.rgb);
-						fn += 1.0;
-					}
-				}
-			}
-			const vec4 fo = texelFetch(fast_prev, c0, 0);
-			if (fo.a > 0.0 && abs(fo.a - fpl) < ftol) {
-				hf = mix(fo.rgb, cur, fa);
-			}
-			if (fn > 0.0) {
-				const vec3 mu = s1 / fn;
-				const vec3 sd = sqrt(max(s2 / fn - mu * mu, vec3(0.0)));
-				f_lo = max(min(lo, hf) - fk * sd, vec3(0.0));
-				f_hi = max(hi, hf) + fk * sd;
-			} else {
-				f_lo = hf;
-				f_hi = hf;
-			}
-		}
-	}
-	if (fast_on) {
-		imageStore(fast_out, p, vec4(hf, lin_depth));
-	}
-#endif
 	if (pc.w > 0.0) {
 		vec2 puv = (pc.xy / pc.w) * 0.5 + 0.5;
 		if (all(greaterThanEqual(puv, vec2(0.0))) && all(lessThanEqual(puv, vec2(1.0)))) {
@@ -3251,11 +3174,6 @@ void main() {
 				if ((params.rough_skip & GX_NOCLAMP) != 0u) {
 					h = hist.rgb; // gx_clamp_p = 0
 				}
-#ifndef EM_PX
-				else if (fast_on) {
-					h = clamp(hist.rgb, f_lo, f_hi); // rt_diff_fasthist: the fast history's range
-				}
-#endif
 #else
 				// rt_refl_clip_k (default 0 = off): rough lobes traced at 1 spp hit a small bright source (a window)
 				// in few texels; the 4x4 min / max then drops it wherever none of them hit this frame, which cuts the
@@ -3332,10 +3250,8 @@ void main() {
 #endif
 #ifndef GATHER
 	if ((params.rough_skip & RT_SPEC_DN) != 0u) {
-		// rt_spec_denoise: one a-trous step (3x3 taps at step_size), stopped by the tangent plane, normal, roughness and
-		// luminance, the luminance's tolerance from the variance of the history's mean (blurred 3x3); alpha carries the
-		// filtered variance between steps, the blend weight after the last.
-		const vec3 LW = vec3(0.2126, 0.7152, 0.0722);
+		// rt_spec_denoise: one a-trous step (3x3 taps at step_size), stopped by the tangent plane, normal and roughness;
+		// alpha carries the filtered variance between steps, the blend weight after the last.
 		bool last = params.pad0 == 1u;
 		vec4 c = texelFetch(denoise_in, p, 0);
 		if (sky || c.a < 0.0) {
@@ -3366,36 +3282,9 @@ void main() {
 			imageStore(denoise_out, p, vec4(c.rgb, last ? wgt : c.a));
 			return;
 		}
-		float vb = 0.0, vbw = 0.0;
-		for (int y = -1; y <= 1; y++) {
-			for (int x = -1; x <= 1; x++) {
-				float va = texelFetch(denoise_in, clamp(p + ivec2(x, y), ivec2(0), params.size - 1), 0).a;
-				if (va >= 0.0) {
-					float k = (x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0);
-					vb += va * k;
-					vbw += k;
-				}
-			}
-		}
-		float sigma_l = float((frame.gx_ext.z >> 16u) & 0xFFu) * 0.25;
-		float tol_l = sigma_l * sqrt(max(vb / max(vbw, 1.0), 0.0)) + 1e-4;
-		float lp = dot(c.rgb, LW);
-		if ((uint(frame.ambient.w) & 2u) != 0u) {
-			// rt_spec_dn_lowvar: the edge-stop's centre luminance is 3x3-prefiltered (same surface taps only).
-			float lsum = 0.0, lw = 0.0;
-			for (int y = -1; y <= 1; y++) {
-				for (int x = -1; x <= 1; x++) {
-					ivec2 q = clamp(p + ivec2(x, y), ivec2(0), params.size - 1);
-					vec4 s = texelFetch(denoise_in, q, 0);
-					if (s.a >= 0.0 && texelFetch(source_depth, q, 0).r > 0.0) {
-						float k = (x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0);
-						lsum += dot(s.rgb, LW) * k;
-						lw += k;
-					}
-				}
-			}
-			lp = lsum / max(lw, 1e-6);
-		}
+		// No luminance edge-stopping weight: a weight that depends on the samples' own values is non-linear in the signal
+		// and darkens noisy, skewed inputs (bright reflection samples get rejected; measured ~4 % on a glossy floor at a
+		// 64-frame history, ~8 % at 8 frames). The geometric weights (plane, normal, roughness) keep edges.
 		vec3 wp = (frame.cam_to_world * vec4(view_pos, 1.0)).xyz;
 		float plane_tol = 0.01 * lin_depth + 0.005;
 		vec3 acc = c.rgb;
@@ -3417,9 +3306,8 @@ void main() {
 				float wz = exp(-abs(dot(nr.xyz, wq - wp)) / plane_tol);
 				float wn = pow(max(dot(nr.xyz, nq.xyz), 0.0), 64.0);
 				float wr = exp(-abs(nq.w - nr.w) * 20.0);
-				float wl = exp(-abs(dot(s.rgb, LW) - lp) / tol_l);
 				float ws = (x == 0 || y == 0) ? 0.5 : 0.25;
-				float w = ws * wz * wn * wr * wl;
+				float w = ws * wz * wn * wr;
 				acc += s.rgb * w;
 				vacc += s.a * w * w;
 				wsum += w;
