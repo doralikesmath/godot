@@ -47,6 +47,15 @@
 class ImporterMesh : public Resource {
 	GDCLASS(ImporterMesh, Resource)
 
+public:
+	// What LOD generation may do with open edges (edges used by a single triangle).
+	enum LODBorderMode {
+		LOD_BORDER_LOCKED, // Never move them. No gaps between separately simplified pieces, but the LOD chain ends where only borders are left.
+		LOD_BORDER_AUTO, // Move them, except where another piece may meet them: borders shared with another surface or mesh, and borders on a side of the mesh's bounding box.
+		LOD_BORDER_FREE, // Move all of them.
+	};
+
+private:
 	struct Surface {
 		Mesh::PrimitiveType primitive;
 		Array arrays;
@@ -78,6 +87,13 @@ class ImporterMesh : public Resource {
 	Ref<ImporterMesh> shadow_mesh;
 
 	Size2i lightmap_size_hint;
+
+	LODBorderMode lod_border_mode = LOD_BORDER_LOCKED;
+	LocalVector<LocalVector<uint8_t>> lod_shared_borders; // Per surface and vertex; only between find_shared_lod_borders() and generate_lods().
+	bool lod_shared_borders_valid = false;
+
+	static void _find_open_edges(const int *p_position_ids, uint32_t p_position_count, const int *p_indices, uint32_t p_index_count, LocalVector<uint8_t> &r_open);
+	AABB _get_triangles_aabb(int p_surface = -1) const;
 
 protected:
 	void _set_data(const Dictionary &p_data);
@@ -119,6 +135,11 @@ public:
 
 	void generate_lods(float p_normal_merge_angle, Array p_skin_pose_transform_array);
 
+	void set_lod_border_mode(LODBorderMode p_mode);
+	LODBorderMode get_lod_border_mode() const;
+	// Marks the open borders that touch each other, among all surfaces of all given instances. The marks are used up by the next generate_lods().
+	static void find_shared_lod_borders(const LocalVector<Pair<Ref<ImporterMesh>, Transform3D>> &p_instances);
+
 	void create_shadow_mesh();
 	Ref<ImporterMesh> get_shadow_mesh() const;
 
@@ -139,3 +160,5 @@ public:
 	static Ref<ImporterMesh> from_mesh(const Ref<Mesh> &p_mesh);
 	void clear();
 };
+
+VARIANT_ENUM_CAST(ImporterMesh::LODBorderMode);
